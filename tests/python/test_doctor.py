@@ -9,7 +9,7 @@ import nautilus_trader
 import pytest
 
 from futu_opend_nt import __version__
-from futu_opend_nt.cli import main
+from futu_opend_nt.cli import _version_support, main
 from futu_opend_nt.parsing.market_data import HAS_OPTION_GREEKS
 from tests.integration.test_connect import main as check_connection
 from tests.python.fake_opend import FakeOpenD, error_response, f_bytes, f_str, f_varint
@@ -163,12 +163,12 @@ def test_invalid_options_do_not_connect(args, monkeypatch):
     factory.assert_not_called()
 
 
-def _instrument(code="AAPL"):
+def _instrument(code="AAPL", *, lot=1):
     sec = f_varint(1, 11) + f_str(2, code)
     basic = (
         f_bytes(1, sec)
         + f_varint(2, 123)
-        + f_varint(3, 1)
+        + f_varint(3, lot)
         + f_varint(4, 3)
         + f_str(5, "private-company")
         + f_str(6, "1980-12-12")
@@ -277,3 +277,80 @@ def test_optional_market_inspection_stays_read_only_and_redacted(gateway, capsys
     else:
         assert ("OVERNIGHT (37)" in out.out) == (failure != "market_state")
         assert ("Scheduled days 3  Half days 1  Unknown types 1" in out.out) == (failure != "calendar")
+
+
+@pytest.mark.parametrize(
+    "version,build,sessions,periods",
+    [
+        (0, 0, None, None),
+        (901, 5000, False, False),
+        (902, 4206, False, False),
+        (902, 4207, True, False),
+        (904, 5418, True, False),
+        (1005, 0, True, None),
+        (1005, 6507, True, False),
+        (1005, 6508, True, True),
+        (1006, 0, True, True),
+    ],
+)
+def test_version_hints_use_known_builds_and_distinguish_unknowns(version, build, sessions, periods):
+    assert _version_support(version, build) == {"us_quote_sessions": sessions, "bars_10m_2h_3h_4h": periods}
+
+
+@pytest.mark.parametrize("failure", [None, "snapshot", "instrument_changed", "quote_login"])
+def test_quote_reconnect_compares_metadata_without_accounts_subscriptions_or_history(gateway, capsys, failure):
+    from nautilus_trader.model.objects import QUANTITY_MAX
+
+    def reconnected():
+        # connection_count counts live sockets. Count handshakes across both sockets.
+        return sum(proto == 1001 for proto, _ in gateway.received) == 2
+
+    gateway.handlers[1002] = lambda _: _state(quote=failure != "quote_login" or not reconnected(), trade=False)
+    gateway.handlers[3202] = lambda _: _instrument(
+        lot=100 if failure == "instrument_changed" and reconnected() else 1,
+    )[0]
+    gateway.handlers[3203] = lambda _: (
+        error_response("private") if failure == "snapshot" and reconnected() else _instrument()[1]
+    )
+    rc = main(["doctor", "--port", str(gateway.port), "--check-reconnect", "--instrument", "AAPL.NASDAQ", "--json"])
+    out = capsys.readouterr()
+    assert rc == int(bool(failure)) and not out.err
+    assert not any(value in out.out for value in ("private", "AAPL", "paper_accounts"))
+    result = json.loads(out.out)
+    assert result["reconnected"] == (failure is None)
+    assert result["quantity_max"] == int(QUANTITY_MAX)
+    assert result["version_support"] == {"us_quote_sessions": True, "bars_10m_2h_3h_4h": True}
+    if failure:
+        assert failure in result["errors"]
+    else:
+        assert not result["errors"]
+    assert [p for p, _ in gateway.received if p != 1004] == [1001, 1002, 3003, 3202, 3203] * 2
+
+
+def test_reconnect_does_not_repeat_a_failed_initial_probe(gateway, capsys):
+    gateway.handlers[1002] = lambda _: _state(quote=False)
+    assert main(["doctor", "--check-reconnect", "--port", str(gateway.port), "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert "reconnected" not in report and report["errors"] == ["quote_login"]
+    assert [p for p, _ in gateway.received if p != 1004] == [1001, 1002, 3003]
+
+
+def test_reconnect_requires_new_generation_and_retains_encryption(monkeypatch, capsys):
+    for generations, encrypted, failure in (
+        ([1, 1], [True, True], "reconnect"),
+        ([1, 2], [True, False], "encryption"),
+    ):
+        client = MagicMock()
+        client.connection_generation.side_effect = generations
+        client.is_encrypted.side_effect = encrypted
+        client.get_global_state.return_value = dict(server_ver=904, server_build_no=5418, qot_logined=True, trd_logined=False)
+        client.get_sub_info.return_value = dict(total_used_quota=0, remain_quota=300)
+        monkeypatch.setattr(rust, "PyFutuClient", lambda c=client: c)
+        assert main(["doctor", "--check-reconnect", "--rsa-key-path", "private.pem"]) == 1
+        out = capsys.readouterr()
+        assert failure in out.out and "private" not in out.out + out.err
+        assert "10m/2h/3h/4h bars no" in out.out and "US quote sessions yes" in out.out
+        assert "Quote reconnect verified  False" in out.out
+        assert client.disconnect.call_count == client.connect.call_count == 2
+        assert client.get_sub_info.call_count == sum(encrypted)
+        client.get_acc_list.assert_not_called()

@@ -24,6 +24,8 @@ _MESSAGES = {
     "snapshot": "OpenD did not return a matching snapshot. Check the symbol and quote permissions.",
     "market_state": "OpenD did not return a matching market state.",
     "calendar": "Cannot read the requested trading calendar. Check the date range and permissions.",
+    "reconnect": "The diagnostic connection could not be re-established and verified.",
+    "instrument_changed": "Instrument identity, currency, lot or precision changed after reconnect.",
     "disconnect": "OpenD disconnect failed.",
 }
 
@@ -43,7 +45,7 @@ def _instrument_id(value: str) -> Any:
     return instrument_id
 
 
-def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> None:
+def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> tuple | None:
     from futu_opend_nt.common import instrument_id_to_futu_security
     from futu_opend_nt.markets import FutuMarketState, calendar_request, market_state_rows, trading_days
     from futu_opend_nt.parsing.instruments import parse_futu_instrument
@@ -52,6 +54,7 @@ def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> 
     security = instrument_id_to_futu_security(instrument_id)
     details: dict[str, Any] = {"metadata": False, "snapshot": False}
     report["instrument"] = details
+    identity = None
     try:
         (row,) = client.get_static_info([security])
         if (row["market"], row["code"]) != security:
@@ -59,6 +62,11 @@ def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> 
         instrument = parse_futu_instrument(row, requested_id=instrument_id)
         if instrument is None:
             raise ValueError
+        # Used only for a local comparison. Keep identifiers out of reports.
+        identity = (
+            instrument.id, type(instrument), instrument.quote_currency, instrument.lot_size,
+            instrument.price_precision, instrument.size_precision, instrument.price_increment, instrument.size_increment,
+        )
         details.update(metadata=True, kind=type(instrument).__name__)
     except Exception:
         report["errors"].append("instrument")
@@ -88,6 +96,21 @@ def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> 
             }
         except Exception:
             report["errors"].append("calendar")
+    return identity
+
+
+def _version_support(version: int, build: int) -> dict[str, bool | None]:
+    from futu_opend_nt.constants import FUTU_EXTENDED_KL_RELEASE, FUTU_QUOTE_SESSION_RELEASE
+
+    def meets(minimum: tuple[int, int]) -> bool | None:
+        if version <= 0 or (version == minimum[0] and build <= 0):
+            return None
+        return (version, build) >= minimum
+
+    return {
+        "us_quote_sessions": meets(FUTU_QUOTE_SESSION_RELEASE),
+        "bars_10m_2h_3h_4h": meets(FUTU_EXTENDED_KL_RELEASE),
+    }
 
 
 def _paper_summary(accounts: list[dict]) -> dict[str, int]:
@@ -116,7 +139,7 @@ def _paper_summary(accounts: list[dict]) -> dict[str, int]:
     }
 
 
-def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> None:
+def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> tuple | None:
     errors = report["errors"]
     try:
         client.connect(
@@ -131,10 +154,10 @@ def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> Non
         report["encrypted"] = client.is_encrypted()
     except Exception as exc:
         errors.append("timeout" if "timed out" in str(exc).lower() else "connect")
-        return
+        return None
     if args.rsa_key_path and not report["encrypted"]:
         errors.append("encryption")
-        return
+        return None
 
     # Only allow-listed values enter the report. Raw OpenD errors and responses
     # can include account numbers, connection identifiers and user file paths.
@@ -146,6 +169,7 @@ def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> Non
             "quote_login": state["qot_logined"],
             "trade_login": state["trd_logined"],
         }
+        report["version_support"] = _version_support(state["server_ver"], state["server_build_no"])
         for key in ("quote_login",) if args.quotes_only else ("quote_login", "trade_login"):
             if not report["opend"][key]:
                 errors.append(key)
@@ -161,14 +185,34 @@ def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> Non
         }
     except Exception:
         errors.append("quota")
-    if args.instrument is not None:
-        _inspect_instrument(client, args, report)
+    identity = _inspect_instrument(client, args, report) if args.instrument is not None else None
     if args.quotes_only:
-        return
+        return identity
     try:
         report["paper_accounts"] = _paper_summary(client.get_acc_list(None, True))
     except Exception:
         errors.append("accounts")
+    return identity
+
+
+def _check_reconnect(client: Any, args: argparse.Namespace, report: dict, identity: tuple | None) -> None:
+    """Repeat successful, read-only diagnostics on a fresh TCP connection."""
+    report["reconnected"] = False
+    try:
+        generation = client.connection_generation()
+        client.disconnect()
+        second: dict[str, Any] = {"errors": []}
+        after = _inspect_gateway(client, args, second)
+        if second["errors"]:
+            report["errors"].extend(["reconnect", *second["errors"]])
+        elif client.connection_generation() <= generation or second["encrypted"] != report["encrypted"]:
+            report["errors"].append("reconnect")
+        elif identity != after:
+            report["errors"].append("instrument_changed")
+        else:
+            report["reconnected"] = True
+    except Exception:
+        report["errors"].append("reconnect")
 
 
 def _doctor(args: argparse.Namespace) -> dict[str, Any]:
@@ -180,18 +224,22 @@ def _doctor(args: argparse.Namespace) -> dict[str, Any]:
     }
     try:
         import nautilus_trader
+        from nautilus_trader.model.objects import QUANTITY_MAX
 
         from futu_opend_nt._rust import PyFutuClient
         from futu_opend_nt.parsing.market_data import HAS_OPTION_GREEKS
 
         report["nautilus_trader"] = nautilus_trader.__version__
+        report["quantity_max"] = int(QUANTITY_MAX)
         report["native_option_greeks"] = HAS_OPTION_GREEKS
         client = PyFutuClient()
     except (ImportError, OSError, RuntimeError):
         report["errors"].append("runtime")
         return report
     try:
-        _inspect_gateway(client, args, report)
+        identity = _inspect_gateway(client, args, report)
+        if args.check_reconnect and not report["errors"]:
+            _check_reconnect(client, args, report, identity)
     finally:
         try:
             client.disconnect()
@@ -204,6 +252,7 @@ def _print_report(report: dict[str, Any]) -> None:
     print(f"futu-opend-nt {report['adapter']}  Python {report['python']}")
     if "nautilus_trader" in report:
         print(f"NautilusTrader {report['nautilus_trader']}  Native OptionGreeks {report['native_option_greeks']}")
+        print(f"Maximum Quantity {report['quantity_max']}")
     if report["connected"]:
         print(f"OpenD connected  Encrypted {report.get('encrypted', 'unknown')}")
     if state := report.get("opend"):
@@ -217,6 +266,14 @@ def _print_report(report: dict[str, Any]) -> None:
         print(
             f"Options  {used if used is not None else 'unknown'} used  {remaining if remaining is not None else 'unknown'} remaining"
         )
+    if support := report.get("version_support"):
+        labels = {True: "yes", False: "no", None: "unknown"}
+        print(
+            f"OpenD version support  US quote sessions {labels[support['us_quote_sessions']]}  "
+            f"10m/2h/3h/4h bars {labels[support['bars_10m_2h_3h_4h']]}"
+        )
+    if "reconnected" in report:
+        print(f"Quote reconnect verified  {report['reconnected']}")
     if paper := report.get("paper_accounts"):
         print(
             f"Paper accounts  {paper['active']} active  {paper['us']} US  {paper['us_option_type']} US option-capable types  "
@@ -246,6 +303,10 @@ def main(argv: list[str] | None = None) -> int:
     doctor.add_argument("--rsa-key-path", help="PEM key for encrypted OpenD connections")
     doctor.add_argument("--quotes-only", action="store_true", help="Skip account queries and trading login checks")
     doctor.add_argument(
+        "--check-reconnect", action="store_true",
+        help="Repeat quote checks on a fresh connection and compare instrument metadata (implies --quotes-only)",
+    )
+    doctor.add_argument(
         "--instrument", type=_instrument_id, metavar="CODE.VENUE", help="Check metadata and one snapshot"
     )
     doctor.add_argument("--market-state", action="store_true", help="Check the market phase for --instrument")
@@ -255,6 +316,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     doctor.add_argument("--json", action="store_true", help="Print a redacted JSON report")
     args = parser.parse_args(argv)
+    if args.check_reconnect:
+        args.quotes_only = True
     if not 0 < args.port <= 65535:
         doctor.error("port must be in 1..65535")
     if not 0 < args.timeout <= 2**64 - 1:

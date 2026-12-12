@@ -30,6 +30,7 @@ from futu_opend_nt.common import (
 from futu_opend_nt.config import FutuDataClientConfig
 from futu_opend_nt.connection import FutuConnectionManager, QuoteKey, settle_task
 from futu_opend_nt.constants import (
+    FUTU_EXTENDED_KL_RELEASE,
     FUTU_KL_TYPE_TO_SUB_TYPE,
     FUTU_KL_TYPES_SINCE_10_5,
     FUTU_PROTO_BASIC_QOT,
@@ -39,6 +40,7 @@ from futu_opend_nt.constants import (
     FUTU_PROTO_TICKER,
     FUTU_QOT_MARKET_TO_TZ,
     FUTU_QOT_MARKET_US,
+    FUTU_QUOTE_SESSION_RELEASE,
     FUTU_QUOTE_SESSIONS,
     FUTU_REHAB_TYPE_FORWARD,
     FUTU_SESSION_KL_TYPES,
@@ -583,25 +585,27 @@ class FutuLiveDataClient(LiveMarketDataClient):
             return False
         return True
 
-    def _require_quote_version(self, minimum: int, feature: str, release: str) -> None:
+    def _require_quote_version(self, release: tuple[int, int], feature: str) -> None:
         # The handshake carries major and minor only. Let OpenD decide when
         # the build is unknown or a legacy transport has no version accessor.
         getter = getattr(self._client, "server_version", None)
         version = getter() if callable(getter) else None
+        minimum, build = release
         if type(version) is int and 0 < version < minimum:
+            required = f"{minimum // 100}.{minimum % 100}.{build}"
             raise _UnsupportedQuoteFeature(
-                f"{feature} requires OpenD {release} or later, connected to {version // 100}.{version % 100}"
+                f"{feature} requires OpenD {required} or later, connected to {version // 100}.{version % 100}"
             )
 
     def _session_options(self, market: int, kl_type: int | None) -> dict[str, int]:
         if kl_type in FUTU_KL_TYPES_SINCE_10_5:
-            self._require_quote_version(1005, "10-minute and 2/3/4-hour K-lines", "10.5.6508")
+            self._require_quote_version(FUTU_EXTENDED_KL_RELEASE, "10-minute and 2/3/4-hour K-lines")
         # A missing K-line type denotes the ticker stream, never level-1/depth.
         if market != FUTU_QOT_MARKET_US or (kl_type is not None and kl_type not in FUTU_SESSION_KL_TYPES):
             return {}
         session = FUTU_QUOTE_SESSIONS[self._config.us_session]
         if session:
-            self._require_quote_version(902, "US quote session selection", "9.2.4207")
+            self._require_quote_version(FUTU_QUOTE_SESSION_RELEASE, "US quote session selection")
         return {"session": session} if session else {}
 
     def _subscription_options(self, market: int, sub_type: int) -> dict[str, int]:

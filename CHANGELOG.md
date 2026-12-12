@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a quote-only `doctor --check-reconnect` probe for fresh connections and stable instrument metadata. Display the local quantity maximum and version requirements for quote sessions and K-line periods.
 - Check the negotiated OpenD version before requesting newer K-line periods or US quote sessions. Report oversized historical volume as `futu_error=volume_out_of_range` without clipping or returning partial data.
 - Share rolling limits for quote snapshots, history, plate membership, option chains and expirations. Stop queued requests and listing pagination when the original session ends.
 - Expose the existing trailing parameters of `PyFutuClient.modify_order` in the Python type stubs. Check public parameter names, calling conventions and defaults against the installed Rust extension.
