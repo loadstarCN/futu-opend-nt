@@ -437,3 +437,29 @@ def test_load_all_commits_markets_plates_and_options_only_after_final_response(h
         "00005.HKEX",
         call["code"] + ".NASDAQ",
     }
+
+
+@pytest.mark.parametrize("phase", ["filter_wait", "page", "static"])
+def test_retired_owner_stops_instrument_pagination_on_a_still_connected_socket(h, phase):
+    def retire():
+        h.client._quote_owner = object()
+
+    def first_page(*args):
+        if phase == "page":
+            retire()
+            return page(security(), total=2, last=False)
+        return page(*(security(f"{i:05d}") for i in range(101)))
+
+    def first_static(batch):
+        retire()
+        return equities(batch)
+
+    if phase == "filter_wait":
+        h.client._instrument_provider._stock_filter_limit.acquire = AsyncMock(side_effect=retire)
+    h.rust.stock_filter.side_effect = first_page
+    h.rust.get_static_info.side_effect = first_static
+    result = collect(h, "instruments", request_for(h, "instruments"))
+    assert not result.data and result.params["futu_error"] == "query_failed"
+    assert h.rust.stock_filter.call_count == (phase != "filter_wait")
+    assert h.rust.get_static_info.call_count == (phase == "static")
+    assert not h.client._instrument_provider.list_all()

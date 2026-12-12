@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Check the negotiated OpenD version before requesting newer K-line periods or US quote sessions. Report oversized historical volume as `futu_error=volume_out_of_range` without clipping or returning partial data.
+- Share rolling limits for quote snapshots, history, plate membership, option chains and expirations. Stop queued requests and listing pagination when the original session ends.
 - Expose the existing trailing parameters of `PyFutuClient.modify_order` in the Python type stubs. Check public parameter names, calling conventions and defaults against the installed Rust extension.
 - Reject late quotes, trades, books and bars after a reconnect or data-client restart. Surface missing response bodies. Instrument providers now propagate gateway failures for plates and option chains and stage combined loads before updating cached definitions.
 - Support NautilusTrader instrument subscriptions with an initial static snapshot and refresh on reconnect. Scope bulk subscriptions to loaded instruments at the requested venue. Discard replies after unsubscription.

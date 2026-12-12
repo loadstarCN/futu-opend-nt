@@ -172,6 +172,7 @@ def test_instrument_updates_after_reconnect_without_a_quote_subscription():
             updates = []
             h.bus.subscribe(topic="data.instrument.*", handler=updates.append)
             providers = h.data._instrument_provider, h.execution._instrument_provider
+            assert providers[0]._limits is providers[1]._limits is h.data._conn.instrument_limits
             assert providers[0]._stock_filter_limit is providers[1]._stock_filter_limit
             args = dict(instrument_id=IID, client_id=h.data.id, venue=IID.venue, ts_init=1)
             h.server.handlers[3202] = lambda _: static_equity_response(100)

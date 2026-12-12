@@ -278,6 +278,17 @@ impl PyFutuClient {
         self.generation.load(Ordering::SeqCst)
     }
 
+    /// OpenD major * 100 + minor from the current InitConnect handshake.
+    /// A disconnected client has no negotiated version. Never query the wire.
+    fn server_version(&self) -> Option<i32> {
+        self.client
+            .lock()
+            .as_ref()
+            .filter(|c| c.is_connected())
+            .and_then(|c| c.init_response().map(|r| r.server_ver))
+            .filter(|version| *version > 0)
+    }
+
     /// Check if the client is connected to Futu OpenD *and* the connection is
     /// still alive (recv loop running).
     fn is_connected(&self) -> bool {

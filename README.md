@@ -90,6 +90,7 @@ git remote set-url origin git@github.com:loadstarCN/futu-opend-nt.git
 
 - `load_plate_async`、`load_option_chain_async` 和批量静态资料查询遇到网关错误会抛出异常。请分别处理查询失败和成功返回空列表。一次 `load_all_async` 配置的市场、板块和期权链查询全部成功后才写入合约缓存。
 - 行情连接发生变化或数据客户端重启后，未完成的旧查询会被丢弃。收到 `futu_error=query_failed` 可在连接恢复后重新查询。未支持的市场和组合合约的直接行情请求返回 `futu_error=unsupported`。
+- 升级前检查 [K 线周期和成交量上限](#k-线周期)。旧版 OpenD 可能缺少某些周期。大成交量的长周期 K 线也可能超出当前 NautilusTrader 构建的数量范围。
 - [无法传递给网关的委托约束](#策略中可用的操作)会在本地明确拒绝。订单超时意味着结果待核实，请通过[订单与账户恢复](#订单与账户恢复)了解回查和成交更正的处理方式。
 
 ## 快速上手
@@ -277,7 +278,16 @@ async def inspect_market(data_client):
 
 单次报价和盘口请求读取当前快照，逐笔查询读取已订阅标的的最近成交（最多 1,000 条）。适配器会按请求的起止时间过滤报价、逐笔和 K 线。历史盘口深度及增量没有可用的 OpenD 接口，请求返回空列表。
 
-通过 NautilusTrader 消息总线请求行情失败时，适配器会记录错误，并用原请求 ID 返回空结果。适配器发出的响应参数中，`futu_error=query_failed` 表示查询失败，`unsupported` 表示不支持该请求。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
+适配器会记录请求失败原因，并用原请求 ID 返回空结果。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
+
+| 响应参数 `futu_error` | 含义 |
+|---|---|
+| 未设置 | 查询成功，指定范围内可能没有数据 |
+| `query_failed` | 查询失败或原会话已经结束 |
+| `unsupported` | 适配器或已知的网关版本不支持请求 |
+| `volume_out_of_range` | 历史 K 线成交量超过本机 NautilusTrader 数量上限，整批拒绝转换 |
+
+同一连接上的客户端按接口共享滚动 30 秒的请求额度。[快照](https://openapi.futunn.com/futu-api-doc/quote/get-market-snapshot.html)、[历史 K 线首页](https://openapi.futunn.com/futu-api-doc/quote/request-history-kline.html)和[期权到期日](https://openapi.futunn.com/futu-api-doc/quote/get-option-expiration-date.html)各 60 次，[板块成分](https://openapi.futunn.com/futu-api-doc/quote/get-plate-stock.html)和[期权链](https://openapi.futunn.com/futu-api-doc/quote/get-option-chain.html)各 10 次。超出后等待可用额度。历史翻页不重复计数。其他连接、独立进程和直接调用 `PyFutuClient` 的流量不计入这些本地计数器，网关仍可能拒绝请求。
 
 ### 逐笔成交与重放（尚未发布）
 
@@ -310,7 +320,11 @@ data_config = FutuDataClientConfig(us_session="ETH", rehab_type=0)
 | `DAY`、`WEEK`、`YEAR` | 1 |
 | `MONTH` | 1（月线）、3（季线） |
 
-下一根 K 线到达时，客户端会发出上一根完成的 K 线。没有后续推送时，日线及更长周期按市场当地的日历边界结束，保留 2 秒宽限。该边界不会预测交易所的休市或提前收盘时间。
+10 分钟和 2、3、4 小时周期需要 [OpenD 10.5.6508](https://openapi.futunn.com/futu-api-doc/changelog/changelog.html) 或更新版本。适配器按连接握手提供的主、次版本检查。版本过低时拒绝对应订阅和历史请求，不会自动改用其他周期。握手未提供补丁号，具体构建和权限仍以网关响应为准。
+
+K 线的 `ts_event` 保留 OpenD 的时间标签。分钟线可能以周期末尾标记，例如美股常规时段第一根一分钟线可能标为纽约时间 09:31。下一根 K 线到达时，客户端会发出上一根完成的 K 线。没有后续推送时，分钟线和小时线保守地从标签时间再等待一个周期，日线及更长周期按市场当地的日历边界结束，另保留 2 秒宽限。该边界不会预测交易所的休市或提前收盘时间。
+
+长周期的成交量可能超过 `nautilus_trader.model.objects.QUANTITY_MAX`。例如[标准精度构建](https://nautilustrader.io/docs/latest/concepts/overview/)的上限为 18,446,744,073。适配器不会截断、缩放或静默跳过超限 K 线。可以改查较短周期，或用 `PyFutuClient.get_history_kl()` 读取未经 `Quantity` 转换的原始成交量。
 
 ### 十档盘口
 

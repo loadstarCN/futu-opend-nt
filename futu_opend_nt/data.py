@@ -31,6 +31,7 @@ from futu_opend_nt.config import FutuDataClientConfig
 from futu_opend_nt.connection import FutuConnectionManager, QuoteKey, settle_task
 from futu_opend_nt.constants import (
     FUTU_KL_TYPE_TO_SUB_TYPE,
+    FUTU_KL_TYPES_SINCE_10_5,
     FUTU_PROTO_BASIC_QOT,
     FUTU_PROTO_KL,
     FUTU_PROTO_NOTIFY,
@@ -47,6 +48,7 @@ from futu_opend_nt.constants import (
     FUTU_SUB_TYPE_TO_KL_TYPE,
     FUTU_VENUE,
 )
+from futu_opend_nt.limits import RequestWindow
 from futu_opend_nt.markets import (
     FutuMarketState,
     FutuTradingDay,
@@ -58,6 +60,7 @@ from futu_opend_nt.markets import (
 from futu_opend_nt.parsing.combo import is_spread_id, spread_legs
 from futu_opend_nt.parsing.market_data import (
     HAS_OPTION_GREEKS,
+    BarVolumeOutOfRange,
     bar_spec_duration_ns,
     bar_spec_to_futu_kl_type,
     parse_futu_bar,
@@ -91,6 +94,10 @@ _DEFAULT_LOOKBACK = {
     BarAggregation.MONTH: timedelta(days=7300),
     BarAggregation.YEAR: timedelta(days=7300),
 }
+
+
+class _UnsupportedQuoteFeature(ValueError):
+    """The negotiated OpenD release predates a requested wire feature."""
 
 
 @dataclass(slots=True)
@@ -188,6 +195,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._restore_task: asyncio.Task | None = None
         self._stream_generation = -1
         self._active_streams: set[QuoteKey] = set()
+        self._incompatible_streams: set[QuoteKey] = set()
         self._quote_owner: object | None = object()
         self._stream_lock = asyncio.Lock()
         self._push_task: asyncio.Task | None = None
@@ -369,16 +377,19 @@ class FutuLiveDataClient(LiveMarketDataClient):
         for key, iid in self._desired_streams().items():
             if generation != self._conn.generation:
                 return
-            await self._futu_subscribe(iid, key[2], True, restoring=True)
+            if key not in self._incompatible_streams:
+                await self._futu_subscribe(iid, key[2], True, restoring=True)
         if self._instrument_watches and generation == self._conn.generation:
             await self._refresh_instrument_watches()
-        if generation == self._conn.generation and self._desired_streams().keys() <= self._active_streams:
+        pending = self._desired_streams().keys() - self._active_streams - self._incompatible_streams
+        if generation == self._conn.generation and not pending:
             self._restored_generation = generation
-            self._log.info(f"Restored subscriptions for generation {generation}")
+            self._log.info(f"Restored compatible subscriptions for generation {generation}")
 
     def _sync_stream_generation(self, generation: int) -> None:
         if generation != self._stream_generation:
             self._active_streams.clear()
+            self._incompatible_streams.clear()
             self._partial_bars.clear()
             self._stream_generation = generation
 
@@ -572,11 +583,25 @@ class FutuLiveDataClient(LiveMarketDataClient):
             return False
         return True
 
+    def _require_quote_version(self, minimum: int, feature: str, release: str) -> None:
+        # The handshake carries major and minor only. Let OpenD decide when
+        # the build is unknown or a legacy transport has no version accessor.
+        getter = getattr(self._client, "server_version", None)
+        version = getter() if callable(getter) else None
+        if type(version) is int and 0 < version < minimum:
+            raise _UnsupportedQuoteFeature(
+                f"{feature} requires OpenD {release} or later, connected to {version // 100}.{version % 100}"
+            )
+
     def _session_options(self, market: int, kl_type: int | None) -> dict[str, int]:
+        if kl_type in FUTU_KL_TYPES_SINCE_10_5:
+            self._require_quote_version(1005, "10-minute and 2/3/4-hour K-lines", "10.5.6508")
         # A missing K-line type denotes the ticker stream, never level-1/depth.
         if market != FUTU_QOT_MARKET_US or (kl_type is not None and kl_type not in FUTU_SESSION_KL_TYPES):
             return {}
         session = FUTU_QUOTE_SESSIONS[self._config.us_session]
+        if session:
+            self._require_quote_version(902, "US quote session selection", "9.2.4207")
         return {"session": session} if session else {}
 
     def _subscription_options(self, market: int, sub_type: int) -> dict[str, int]:
@@ -626,6 +651,10 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 if generation != self._conn.generation:
                     self._sync_stream_generation(self._conn.generation)
                     return True  # the new session restores current demand
+                if restoring and isinstance(e, _UnsupportedQuoteFeature):
+                    # Keep demand for a later upgrade, without retrying a
+                    # permanent version mismatch on the current connection.
+                    self._incompatible_streams.add(key)
                 action = "subscribe" if is_sub else "unsubscribe"
                 self._log.error(f"Failed to {action} sub_type={sub_type} for {instrument_id}: {e}")
                 return False
@@ -960,9 +989,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
         session = self._check_quote_session()
         states = {}
         for batch in batched(securities, 400):
-            await self._conn.market_state_limit.acquire()
             self._check_quote_session(session)
-            rows = await self._read_quote(self._client.get_market_state, list(batch))
+            rows = await self._read_quote(self._client.get_market_state, list(batch), window=self._conn.market_state_limit)
             states.update(market_state_rows(rows, batch))
         return [FutuMarketState(iid, *states[key]) for iid, key in requests]
 
@@ -979,10 +1007,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
         Both dates are inclusive. OpenD's calendar does not reflect unscheduled closures.
         """
         calendar, first, last, security = calendar_request(start, end, market, instrument_id)
-        session = self._check_quote_session()
-        await self._conn.trading_days_limit.acquire()
-        self._check_quote_session(session)
-        rows = await self._read_quote(self._client.request_trade_date, calendar, first, last, security)
+        rows = await self._read_quote(
+            self._client.request_trade_date, calendar, first, last, security, window=self._conn.trading_days_limit,
+        )
         return trading_days(rows, start, end)
 
     def _check_quote_session(self, expected: tuple[int, object] | None = None) -> tuple[int, object]:
@@ -994,8 +1021,13 @@ class FutuLiveDataClient(LiveMarketDataClient):
             raise ConnectionError("OpenD quote session changed during query")
         return current
 
-    async def _read_quote[T](self, method: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+    async def _read_quote[T](
+        self, method: Callable[..., T], /, *args: Any, window: RequestWindow | None = None, **kwargs: Any,
+    ) -> T:
         session = self._check_quote_session()
+        if window is not None:
+            await window.acquire()
+            self._check_quote_session(session)
         result = await asyncio.to_thread(method, *args, **kwargs)
         self._check_quote_session(session)
         return result
@@ -1007,7 +1039,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
 
     async def _fresh_instruments(self, ids: list[InstrumentId]) -> dict[InstrumentId, Instrument]:
         session = self._check_quote_session()
-        instruments = await self._instrument_provider.fetch_ids_async(ids, ts_init=self._clock.timestamp_ns())
+        instruments = await self._instrument_provider.fetch_ids_async(
+            ids, ts_init=self._clock.timestamp_ns(), check_owner=lambda: self._check_quote_session(session),
+        )
         self._check_quote_session(session)
         return {instrument.id: instrument for instrument in instruments}
 
@@ -1044,7 +1078,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
         params = request.params
         try:
             session = self._check_quote_session()
-            instruments = await self._instrument_provider.fetch_venue_async(venue, ts_init=self._clock.timestamp_ns())
+            instruments = await self._instrument_provider.fetch_venue_async(
+                venue, ts_init=self._clock.timestamp_ns(), check_owner=lambda: self._check_quote_session(session),
+            )
             self._check_quote_session(session)
             for instrument in instruments:
                 self._instrument_provider.add(instrument)
@@ -1061,7 +1097,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
         if self._supports_market_data(iid):
             security = instrument_id_to_futu_security(iid)
             try:
-                rows = await self._read_quote(self._client.get_security_snapshot, [security])
+                rows = await self._read_quote(
+                    self._client.get_security_snapshot, [security], window=self._conn.snapshot_limit,
+                )
                 instrument = self._instrument_for(iid)
                 ts_init = self._clock.timestamp_ns()
                 if any((row["market"], row["code"]) != security for row in rows):
@@ -1135,13 +1173,21 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 result = await self._read_quote(
                     self._client.get_history_kl,
                     market, code, rehab_type, kl_type, begin_str, end_str, limit,
+                    # Only the initial page counts. Rust follows all cursors.
+                    window=self._conn.history_limit,
                     **self._session_options(market, kl_type),
                 )
                 parsed = parse_futu_bars(result, bar_type, self._instrument_for(instrument_id))
-                # Adjacent pages can share an opening time. Use the later revision.
+                # Adjacent pages can share a timestamp. Use the later revision.
                 by_time = {bar.ts_event: bar for bar in _in_time_range(parsed, request)}
                 bars = [by_time[ts] for ts in sorted(by_time)]
                 self._log.info(f"Received {len(bars)} bars from Futu for {bar_type} [{begin_str} .. {end_str}]")
+            except _UnsupportedQuoteFeature as e:
+                self._log.warning(f"Unsupported bar request for {bar_type}: {e}")
+                params = _error_params(request, "unsupported")
+            except BarVolumeOutOfRange as e:
+                self._log.error(f"Cannot represent {bar_type}: {e}")
+                params = _error_params(request, "volume_out_of_range")
             except Exception as e:
                 self._log.error(f"Failed to request bars for {bar_type}: {e}")
                 params = _error_params(request)

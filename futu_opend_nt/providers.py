@@ -14,7 +14,7 @@ from nautilus_trader.model.instruments import Instrument, OptionContract
 
 from futu_opend_nt.common import futu_security_to_instrument_id, instrument_id_to_futu_security
 from futu_opend_nt.constants import FUTU_QOT_MARKET_CNSH, FUTU_QOT_MARKET_CNSZ, VENUE_TO_FUTU_MARKET
-from futu_opend_nt.limits import RequestWindow
+from futu_opend_nt.limits import InstrumentRequestLimits, RequestWindow
 from futu_opend_nt.markets import Security, requested_security
 from futu_opend_nt.parsing.combo import is_spread_id, make_option_spread, spread_legs
 from futu_opend_nt.parsing.instruments import parse_futu_instrument, parse_option_chain
@@ -24,6 +24,7 @@ STATIC_INFO_BATCH_SIZE = 100
 # Page size for Qot_StockFilter when enumerating a whole market.
 STOCK_FILTER_PAGE_SIZE = 200
 _CN_MARKETS = frozenset({FUTU_QOT_MARKET_CNSH, FUTU_QOT_MARKET_CNSZ})
+type _CheckOwner = Callable[[], object] | None
 
 
 def _security_key(item: Any) -> Security:
@@ -60,25 +61,31 @@ class FutuInstrumentProvider(InstrumentProvider):
         config: InstrumentProviderConfig | None = None,
         *,
         stock_filter_limit: RequestWindow | None = None,
+        limits: InstrumentRequestLimits | None = None,
     ) -> None:
         super().__init__(config=config)
         self._client = client
-        self._stock_filter_limit = stock_filter_limit or RequestWindow(10)
+        self._limits = limits or InstrumentRequestLimits()
+        self._stock_filter_limit = stock_filter_limit or self._limits.stock_filter
 
     def _generation(self) -> int:
         # Lightweight standalone providers may not have a connection manager.
         generation = getattr(self._client, "connection_generation", None)
         return int(generation()) if generation is not None else 0
 
-    def _check_session(self, generation: int) -> None:
+    def _check_session(self, generation: int, check_owner: _CheckOwner = None) -> None:
+        if check_owner is not None:
+            check_owner()
         connected = getattr(self._client, "is_connected", None)
         if self._generation() != generation or (connected is not None and not connected()):
             raise ConnectionError("OpenD session changed during instrument query")
 
     async def _rows(
-        self, method: Callable[..., Any], *args: Any, **kwargs: Any,
+        self, window: RequestWindow, method: Callable[..., Any], /, *args: Any, **kwargs: Any,
     ) -> list[dict[str, Any]]:
         generation = self._generation()
+        self._check_session(generation)
+        await window.acquire()
         self._check_session(generation)
         rows = await asyncio.to_thread(method, *args, **kwargs)
         self._check_session(generation)
@@ -142,7 +149,7 @@ class FutuInstrumentProvider(InstrumentProvider):
             self.add(instrument)
 
     async def fetch_ids_async(
-        self, instrument_ids: list[InstrumentId], *, ts_init: int = 0,
+        self, instrument_ids: list[InstrumentId], *, ts_init: int = 0, check_owner: _CheckOwner = None,
     ) -> list[Instrument]:
         """Return fresh leg definitions followed by complete spreads, without touching the cache."""
         requested: dict[Security, set[InstrumentId]] = {}
@@ -158,7 +165,9 @@ class FutuInstrumentProvider(InstrumentProvider):
                 spreads[iid] = ids
             for leg in ids:
                 requested.setdefault(requested_security(leg), set()).add(leg)
-        loaded = await self._fetch_securities(list(requested), requested=requested, ts_init=ts_init)
+        loaded = await self._fetch_securities(
+            list(requested), requested=requested, ts_init=ts_init, check_owner=check_owner,
+        )
         found = {inst.id for inst in loaded}
         options = {inst.id: inst for inst in loaded if isinstance(inst, OptionContract)}
         for iid, ids in spreads.items():
@@ -186,14 +195,18 @@ class FutuInstrumentProvider(InstrumentProvider):
     # Futu-specific helpers
     # ------------------------------------------------------------------
 
-    async def fetch_venue_async(self, venue: Venue, *, ts_init: int = 0) -> list[Instrument]:
+    async def fetch_venue_async(
+        self, venue: Venue, *, ts_init: int = 0, check_owner: _CheckOwner = None,
+    ) -> list[Instrument]:
         """Fetch a complete venue result independently of existing provider entries."""
         market = VENUE_TO_FUTU_MARKET.get(venue)
         if market is None:
             raise ValueError(f"Unknown venue for Futu: {venue}")
-        return await self._fetch_markets({market: {venue}}, ts_init=ts_init)
+        return await self._fetch_markets({market: {venue}}, ts_init=ts_init, check_owner=check_owner)
 
-    async def _fetch_markets(self, venues: dict[int, set[Venue]], *, ts_init: int = 0) -> list[Instrument]:
+    async def _fetch_markets(
+        self, venues: dict[int, set[Venue]], *, ts_init: int = 0, check_owner: _CheckOwner = None,
+    ) -> list[Instrument]:
         requested: dict[Security, set[InstrumentId]] = {}
         enumerated: set[int] = set()
         for market in venues:
@@ -203,13 +216,15 @@ class FutuInstrumentProvider(InstrumentProvider):
             # pagination, then select only the requested exchanges.
             if market in _CN_MARKETS:
                 enumerated.update(_CN_MARKETS)
-            for key in await self._enumerate_market(market):
+            for key in await self._enumerate_market(market, check_owner):
                 actual, code = key
                 if actual not in venues:
                     continue
                 primary = futu_security_to_instrument_id(actual, code)
                 requested[key] = {InstrumentId(primary.symbol, venue) for venue in venues[actual]} or {primary}
-        return await self._fetch_securities(list(requested), requested=requested, ts_init=ts_init, require_all=True)
+        return await self._fetch_securities(
+            list(requested), requested=requested, ts_init=ts_init, require_all=True, check_owner=check_owner,
+        )
 
     async def load_securities_async(
         self, securities: list[Security], *,
@@ -226,13 +241,14 @@ class FutuInstrumentProvider(InstrumentProvider):
         requested: dict[Security, set[InstrumentId]] | None = None,
         ts_init: int = 0,
         require_all: bool = False,
+        check_owner: _CheckOwner = None,
     ) -> list[Instrument]:
         generation = self._generation()
         instruments: list[Instrument] = []
         for batch in batched(securities, STATIC_INFO_BATCH_SIZE):
-            self._check_session(generation)
+            self._check_session(generation, check_owner)
             rows = await asyncio.to_thread(self._client.get_static_info, list(batch))
-            self._check_session(generation)
+            self._check_session(generation, check_owner)
             if not isinstance(rows, list):
                 raise ValueError("Invalid OpenD static information response")
             pending = set(batch)
@@ -264,7 +280,9 @@ class FutuInstrumentProvider(InstrumentProvider):
         return instruments
 
     async def _fetch_plate(self, plate_market: int, plate_code: str) -> list[Instrument]:
-        static_info = await self._rows(self._client.get_plate_security, plate_market, plate_code)
+        static_info = await self._rows(
+            self._limits.plate_security, self._client.get_plate_security, plate_market, plate_code,
+        )
         instruments: list[Instrument] = []
         seen = set()
         for info in static_info:
@@ -289,7 +307,9 @@ class FutuInstrumentProvider(InstrumentProvider):
         market, code = instrument_id_to_futu_security(underlying)
         if not market or is_spread_id(underlying):
             raise ValueError(f"Expected an OpenD underlying security, got {underlying}")
-        return await self._rows(self._client.get_option_expiration_date, market, code, index_option_type)
+        return await self._rows(
+            self._limits.option_expiration, self._client.get_option_expiration_date, market, code, index_option_type,
+        )
 
     async def load_option_chain_async(
         self,
@@ -315,22 +335,23 @@ class FutuInstrumentProvider(InstrumentProvider):
         if not market or is_spread_id(underlying):
             raise ValueError(f"Expected an OpenD underlying security, got {underlying}")
         chain = await self._rows(
-            self._client.get_option_chain, market, code, begin, end, option_type,
+            self._limits.option_chain, self._client.get_option_chain, market, code, begin, end, option_type,
             condition=condition, index_option_type=index_option_type,
         )
         return parse_option_chain(chain, market, code, venue=underlying.venue)
 
-    async def _enumerate_market(self, market: int) -> list[tuple[int, str]]:
+    async def _enumerate_market(self, market: int, check_owner: _CheckOwner = None) -> list[tuple[int, str]]:
         """Read one consistent stock-filter result, including both mainland exchanges for A shares."""
         generation = self._generation()
         allowed = _CN_MARKETS if market in _CN_MARKETS else {market}
         securities: dict[Security, None] = {}
         total = None
         while True:
+            self._check_session(generation, check_owner)
             await self._stock_filter_limit.acquire()
-            self._check_session(generation)
+            self._check_session(generation, check_owner)
             page = await asyncio.to_thread(self._client.stock_filter, market, len(securities), STOCK_FILTER_PAGE_SIZE)
-            self._check_session(generation)
+            self._check_session(generation, check_owner)
             if not isinstance(page, dict):
                 raise ValueError("Invalid OpenD stock-filter response")
             count, last, data = page.get("all_count"), page.get("last_page"), page.get("data")

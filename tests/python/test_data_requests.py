@@ -14,19 +14,22 @@ from nautilus_trader.data.engine import DataEngine
 from nautilus_trader.model.data import BarSpecification, BarType, OrderBookDeltas
 from nautilus_trader.model.enums import AggregationSource, BarAggregation, PriceType
 from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.model.objects import QUANTITY_MAX
 
 from futu_opend_nt.data import _bar_period_end_ns
 from futu_opend_nt.parsing.market_data import (
+    BarVolumeOutOfRange,
     bar_spec_to_futu_kl_type,
     bar_spec_to_futu_sub_type,
     futu_kl_type_to_bar_spec,
     futu_sub_type_to_kl_type,
+    parse_futu_bar,
     parse_futu_quote_tick,
     parse_order_book_depth,
     parse_order_book_to_quote_tick,
     parse_push_order_book,
 )
-from tests.python.fake_opend import FakeOpenD, basic_qot_push, f_bytes, f_double, f_str, f_varint
+from tests.python.fake_opend import FakeOpenD, basic_qot_push, f_bytes, f_double, f_str, f_varint, init_connect_response
 from tests.python.test_data_live import HK, IID, Harness, book_push, kl_push
 
 START = pd.Timestamp("2024-06-14T01:30:00Z")
@@ -520,3 +523,76 @@ def test_unsupported_market_requests_complete_without_contacting_gateway(h, kind
     result = collect(h, method, request_for(h, kind, iid=InstrumentId.from_str(symbol)))
     assert result.data == [] and result.params["futu_error"] == "unsupported"
     assert not h.rust.method_calls
+
+
+def test_server_version_follows_handshake_without_an_extra_request():
+    raw = pytest.importorskip("futu_opend_nt._rust").PyFutuClient()
+    server = FakeOpenD().start()
+    try:
+        for version in (904, 1005, 0):
+            assert raw.server_version() is None
+            server.handlers[1001] = lambda _, v=version: init_connect_response(version=v)
+            raw.connect("127.0.0.1", server.port, "version-test", 100, request_timeout_secs=2)
+            assert raw.server_version() == (version or None)
+            raw.disconnect()
+        assert [proto for proto, _ in server.received if proto != 1004] == [1001] * 3
+    finally:
+        raw.disconnect()
+        server.stop()
+
+
+@pytest.mark.parametrize("period", ["10-MINUTE", "2-HOUR", "3-HOUR", "4-HOUR"])
+def test_native_periods_require_compatible_gateway_before_subscribing_or_querying(h, period):
+    bt = BarType.from_str(f"{IID}-{period}-LAST-EXTERNAL")
+    req = messages.RequestBars(bt, START, END, 10, h.client.id, IID.venue, None, UUID4(), h.clock.timestamp_ns(), {})
+    h.rust.server_version.return_value = 904
+    h.run(h.client._subscribe_bars(bt))
+    assert not h.client._subscribed_bars and not h.client._active_streams
+    result = collect(h, "bars", req)
+    assert result.data == [] and result.params["futu_error"] == "unsupported"
+    h.rust.get_history_kl.assert_not_called()
+    h.rust.subscribe.assert_not_called()
+    h.rust.server_version.return_value = 1005
+    h.rust.get_history_kl.return_value = []
+    h.run(h.client._subscribe_bars(bt))
+    assert "futu_error" not in collect(h, "bars", req).params
+    assert len(h.client._active_streams) == 1
+    h.rust.get_history_kl.assert_called_once()
+    h.rust.subscribe.assert_called_once()
+
+
+def test_downgrade_keeps_demand_but_never_retries_an_incompatible_period_until_reconnect(h):
+    bt = BarType.from_str(f"{IID}-2-HOUR-LAST-EXTERNAL")
+    h.rust.server_version.return_value = 1005
+    h.rust.connection_generation.return_value = 1
+    h.run(h.client._subscribe_bars(bt))
+    h.run(h.client._subscribe_trade_ticks(IID))
+    h.rust.connection_generation.return_value = 2
+    h.rust.server_version.return_value = 904
+    h.rust.subscribe.reset_mock()
+    h.run(h.client._restore_subscriptions())
+    assert h.client._restored_generation == 2
+    assert h.client._active_streams == {(1, "00700", 4)}
+    assert h.client._incompatible_streams == {(1, "00700", 19)}
+    h.rust.subscribe.assert_called_once_with([(1, "00700")], [4], True)
+    h.rust.connection_generation.return_value = 3
+    h.rust.server_version.return_value = 1006
+    h.run(h.client._restore_subscriptions())
+    assert h.client._restored_generation == 3 and not h.client._incompatible_streams
+    assert h.client._active_streams == {(1, "00700", 4), (1, "00700", 19)}
+
+
+def test_oversized_bar_never_clips_or_silently_truncates_history(h):
+    req = request_for(h, "bars", limit=0)
+    row = dict(timestamp=START.timestamp(), high_price=110, open_price=95, low_price=90, close_price=100, volume=1)
+    huge = dict(row, timestamp=END.timestamp(), volume=int(QUANTITY_MAX) + 1)
+    with pytest.raises(BarVolumeOutOfRange, match=f"QUANTITY_MAX={int(QUANTITY_MAX)}"):
+        parse_futu_bar(huge, req.bar_type)
+    h.rust.get_history_kl.return_value = [row, huge]
+    response = collect(h, "bars", req)
+    assert response.data == [] and response.params["futu_error"] == "volume_out_of_range"
+    assert huge["volume"] == int(QUANTITY_MAX) + 1
+    # An explicit fractional feed overrides even an unrepresentable integer fallback.
+    assert float(parse_futu_bar(dict(huge, hp_volume=1.5), req.bar_type).volume) == 1.5
+    with pytest.raises(BarVolumeOutOfRange):
+        parse_futu_bar(dict(row, hp_volume=QUANTITY_MAX + 1.0), req.bar_type)

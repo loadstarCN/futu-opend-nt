@@ -33,7 +33,7 @@ from nautilus_trader.model.enums import (
 )
 from nautilus_trader.model.identifiers import InstrumentId, TradeId
 from nautilus_trader.model.instruments import Instrument
-from nautilus_trader.model.objects import Price, Quantity
+from nautilus_trader.model.objects import QUANTITY_MAX, Price, Quantity
 
 from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
@@ -442,6 +442,10 @@ def parse_futu_trade_tick(
 # ---------------------------------------------------------------------------
 
 
+class BarVolumeOutOfRange(ValueError):
+    """OpenD volume exceeds this NautilusTrader build's Quantity range."""
+
+
 def parse_futu_bar(
     kl: dict[str, Any],
     bar_type: BarType,
@@ -451,17 +455,23 @@ def parse_futu_bar(
 ) -> Bar | None:
     """Parse one Futu K-line dict to a ``Bar`` (``None`` for blank placeholders).
 
-    ``ts_event`` is the K-line's own timestamp (bar open time in Futu's
-    convention); ``ts_init`` defaults to the same value for historical data.
+    Preserve OpenD's own timestamp, which may label a period end for
+    intraday data. Historical ``ts_init`` defaults to the same value.
     """
     if kl.get("is_blank", False):
         return None
 
     if not all(_finite_number(kl.get(field)) for field in ("open_price", "high_price", "low_price", "close_price")):
         raise ValueError("Missing or invalid OpenD OHLC prices")
-    volume = _market_volume(kl, instrument)
-    if volume is None:
+    value = _volume_value(kl)
+    if not _finite_number(value) or value < 0:
         raise ValueError("Missing or invalid OpenD K-line volume")
+    if value > QUANTITY_MAX:
+        raise BarVolumeOutOfRange(
+            f"OpenD K-line volume {value} at {kl.get('time') or kl.get('timestamp')} exceeds "
+            f"NautilusTrader QUANTITY_MAX={int(QUANTITY_MAX)}. Use a shorter period or raw get_history_kl()."
+        )
+    volume = make_qty(value, instrument)
     ts_ns = event_time_ns(kl, bar_type.instrument_id, 0)
 
     return Bar(

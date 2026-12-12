@@ -61,9 +61,9 @@ def f_double(tag: int, value: float) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def init_connect_response(conn_id: int = 7, user_id: int = 42, keepalive: int = 1) -> bytes:
+def init_connect_response(conn_id: int = 7, user_id: int = 42, keepalive: int = 1, *, version: int = 900) -> bytes:
     s2c = (
-        f_varint(1, 900)  # serverVer
+        f_varint(1, version)  # serverVer
         + f_varint(2, user_id)  # loginUserID
         + f_varint(3, conn_id)  # connID
         + f_str(4, "")  # connAESKey

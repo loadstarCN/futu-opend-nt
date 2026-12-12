@@ -181,6 +181,14 @@ FUTU_KL_TYPE_120MIN = 13
 FUTU_KL_TYPE_180MIN = 14
 FUTU_KL_TYPE_240MIN = 15
 
+# OpenD 10.5.6508 added these four periods together.
+FUTU_KL_TYPES_SINCE_10_5 = frozenset({
+    FUTU_KL_TYPE_10MIN,
+    FUTU_KL_TYPE_120MIN,
+    FUTU_KL_TYPE_180MIN,
+    FUTU_KL_TYPE_240MIN,
+})
+
 # SubType (subscription) <-> KLType (K-line push payload) for K-line streams
 FUTU_SUB_TYPE_TO_KL_TYPE: dict[int, int] = {
     FUTU_SUB_TYPE_KL_1MIN: FUTU_KL_TYPE_1MIN,

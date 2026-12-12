@@ -28,3 +28,13 @@ class RequestWindow:
     async def acquire(self) -> None:
         while delay := self.reserve_or_delay():
             await asyncio.sleep(delay)
+
+
+class InstrumentRequestLimits:
+    """Independent endpoint budgets shared by providers on one connection."""
+
+    def __init__(self) -> None:
+        self.stock_filter = RequestWindow(10)
+        self.plate_security = RequestWindow(10)
+        self.option_chain = RequestWindow(10)
+        self.option_expiration = RequestWindow(60)

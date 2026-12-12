@@ -152,3 +152,20 @@ def test_invalid_low_level_modes_do_not_reach_opend(gateway):
         with pytest.raises(ValueError, match="session"):
             client.get_history_kl(market, "AAPL", 1, period, "2026-05-04", "2026-05-05", session=session)
     assert all(proto in (1001, 1004) for proto, _ in server.received)
+
+
+@pytest.mark.parametrize("h", [{"us_session": "ALL"}], indirect=True)
+def test_explicit_us_session_never_silently_falls_back_on_old_opend(h):
+    h.rust.server_version.return_value = 901
+    h.run(h.client._subscribe_trade_ticks(US))
+    h.run(h.client._subscribe_bars(US_BAR))
+    req = SimpleNamespace(bar_type=US_BAR, params={}, limit=1, id="test", start=START, end=END)
+    h.client._handle_bars = MagicMock()
+    h.run(h.client._request_bars(req))
+    assert h.client._handle_bars.call_args.args[-1]["futu_error"] == "unsupported"
+    h.rust.get_history_kl.assert_not_called()
+    h.rust.subscribe.assert_not_called()
+    h.run(h.client._subscribe_quote_ticks(US))
+    h.rust.subscribe.assert_called_once_with([(11, "AAPL")], [2], True)
+    h.rust.server_version.return_value = 902
+    assert history(h, US_BAR).kwargs == {"session": 3}

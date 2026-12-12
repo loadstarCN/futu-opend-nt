@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from futu_opend_nt.limits import RequestWindow
+from futu_opend_nt.limits import InstrumentRequestLimits, RequestWindow
 
 _LOG = logging.getLogger(__name__)
 # OpenD rejects removal within the first minute. Bound retries even if a
@@ -99,8 +99,10 @@ class FutuConnectionManager:
         self._quotes: dict[QuoteKey, _QuoteStream] = {}
         self._retire_lock = asyncio.Lock()
         self.market_state_limit = RequestWindow(10)
-        self.stock_filter_limit = RequestWindow(10)
         self.trading_days_limit = RequestWindow(30)
+        self.snapshot_limit = RequestWindow(60)
+        self.history_limit = RequestWindow(60)
+        self.instrument_limits = InstrumentRequestLimits()
 
     @property
     def refcount(self) -> int:
