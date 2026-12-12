@@ -10,6 +10,7 @@ from datetime import datetime
 from decimal import Decimal
 from itertools import batched
 from math import isfinite
+from string import hexdigits
 from time import monotonic
 from typing import Any
 
@@ -390,7 +391,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 protos = _EXEC_PUSH_PROTOS + ([FUTU_PROTO_NOTIFY] if created else [])
                 self._push_channel_id = await self._conn.start_push(protos)
             await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id])
-            self._log.info(f"Subscribed to trade push for acc_id={self._acc_id}")
+            self._log.info("Subscribed to OpenD account updates")
 
             await self._update_account_state(initial=True)
             if generation != self._conn.generation or not self._conn.is_connected:
@@ -443,14 +444,17 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._log.info(f"Authorized markets: {self._trd_market_auth_list}")
 
     async def _unlock_if_configured(self) -> None:
-        if not self._config.unlock_pwd_md5:
+        digest = self._config.unlock_pwd_md5
+        # Trd_UnlockTrade has no environment selector. A paper client must
+        # never issue this gateway-wide command, including during recovery.
+        if self._trd_env != FUTU_TRD_ENV_REAL or not digest:
             return
-        await asyncio.to_thread(
-            self._client.unlock_trade,
-            True,
-            self._config.unlock_pwd_md5,
-            self._config.security_firm,
-        )
+        if not isinstance(digest, str) or len(digest) != 32 or any(c not in hexdigits for c in digest):
+            raise ValueError("unlock_pwd_md5 must contain exactly 32 hexadecimal characters")
+        try:
+            await asyncio.to_thread(self._client.unlock_trade, True, digest.lower(), self._config.security_firm)
+        except Exception:
+            raise RuntimeError("OpenD trade unlock failed, check the gateway") from None
         self._log.info("Trade unlocked")
 
     async def _disconnect(self) -> None:
@@ -603,8 +607,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             reported=True,
             ts_event=self._clock.timestamp_ns(),
         )
-        for b in balances:
-            self._log.info(f"Account balance: {b.currency} total={b.total} free={b.free} locked={b.locked}")
+        self._log.debug(f"Updated OpenD balances for {len(balances)} currencies")
 
     async def _get_account_balance(self) -> list[AccountBalance]:
         """Backwards-compatible wrapper returning balances only (empty on failure)."""

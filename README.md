@@ -118,7 +118,7 @@ config = TradingNodeConfig(
             trd_env=0,           # 0=模拟, 1=真实
             trd_market=1,        # 默认交易市场：1=港股, 2=美股, 4=沪深港通
             account_type="CASH", # 或 "MARGIN"
-            unlock_pwd_md5="",   # 真实交易需要填写
+            unlock_pwd_md5="",   # 留空不调用解锁接口，模拟环境始终跳过解锁
         ),
     },
 )
@@ -421,6 +421,8 @@ self.subscribe_option_chain(series, strike_range=strikes)
 | `order_book_depth` | 盘口档位上限（港股/美股 10，A 股 5） |
 | `allow_synthetic_quotes` | 默认 `False`。仅在明确接受估算报价时设为 `True`，允许用最新价、价差和当日累计成交量构造报价。估算量不代表一档可成交数量。 |
 | `acc_id` | 默认为 0，仅自动选择唯一匹配交易环境及市场的活跃账户。有多个匹配账户时必须显式指定。 |
+| `trd_env` | 仅接受整数 `0`（模拟，默认）或 `1`（实盘）。布尔值、浮点数和字符串会在构造配置时报错。 |
+| `unlock_pwd_md5` | 模拟环境始终忽略此项。实盘留空时由用户在 OpenD 中[手动解锁](https://openapi.futunn.com/futu-api-doc/trade/unlock.html)。只有显式配置 32 位十六进制摘要时才会请求自动解锁。不要提交或分享含有摘要的配置文件。 |
 | `account_type` | `CASH` 或 `MARGIN`，需与富途账户类型一致 |
 | `set_specific_venue` | 把 FUTU 账户注册为所有 venue 的账户（同节点跑其它适配器时关闭） |
 | `account_refresh_interval` | 定时刷新资金秒数（0 关闭；订单/成交推送后总会刷新） |

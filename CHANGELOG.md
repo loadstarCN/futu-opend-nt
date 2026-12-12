@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep simulated sessions from calling the gateway-wide trade unlock endpoint. Validate environment and account identifiers at configuration time and redact unlock credentials from configuration representations and unlock errors.
 - Add opt-in local `FutuBarUpdate` notifications for provisional K-lines. With `publish_bar_updates=True` and `handle_revised_bars=False`, only completed bars reach the data engine even when it validates data sequences. Keep the existing native revision mode available.
 - Publish a local `FutuDataRequestFailure` before completing a failed market data request, including the parent correlation ID for grouped responses. Select the latest in-range K-line revision before converting volumes. Filter book and basic quote pushes by subscription owner.
 - Distinguish OpenD timeout, disconnect and unknown return codes from definite order rejections, even with localized messages. Verify socket ownership before retiring a quote subscription whose acknowledgement was lost.

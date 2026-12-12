@@ -111,7 +111,8 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
         Default trading market: 1=HK, 2=US, 3=CN, 4=HKCC, 5=Futures.  Orders
         for other authorized markets are routed by the instrument's venue.
     unlock_pwd_md5 : str, default ""
-        MD5 hash of trading unlock password (required for real trading).
+        Optional 32-digit hexadecimal digest for automatic live unlock.
+        Simulated sessions never issue an unlock request.
     security_firm : int, default 1
         Futu security firm for unlock: 1=FutuSecurities (HK), 2=FutuInc (US),
         3=FutuSG, 4=FutuAU.
@@ -154,3 +155,21 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
     reconnect: bool = True
     reconnect_interval: float = 5.0
     routing: RoutingConfig = FUTU_DEFAULT_ROUTING
+
+    def __post_init__(self) -> None:
+        # Direct construction of msgspec structs does not check annotations.
+        # In particular, True compares equal to the real trading environment.
+        if type(self.trd_env) is not int or self.trd_env not in (0, 1):
+            raise ValueError("trd_env must be the integer 0 (simulate) or 1 (real)")
+        if type(self.acc_id) is not int or not 0 <= self.acc_id < 2**64:
+            raise ValueError("acc_id must be a uint64, with 0 for automatic selection")
+        if type(self.trd_market) is not int or not 0 < self.trd_market < 2**31:
+            raise ValueError("trd_market must be a positive int32")
+
+    def __repr__(self) -> str:
+        if not self.unlock_pwd_md5:
+            return super().__repr__()
+        return (
+            f"{type(self).__name__}(trd_env={self.trd_env}, trd_market={self.trd_market}, "
+            "unlock_pwd_md5=<redacted>, ...)"
+        )
