@@ -1,11 +1,11 @@
 """Tests for Futu common utilities."""
 
 
-from nautilus_futu.common import (
+from futu_opend_nt.common import (
     futu_security_to_instrument_id,
     instrument_id_to_futu_security,
 )
-from nautilus_futu.constants import FUTU_VENUE, HKEX_VENUE, NYSE_VENUE, SSE_VENUE
+from futu_opend_nt.constants import FUTU_VENUE, HKEX_VENUE, NYSE_VENUE, SSE_VENUE
 
 
 class TestSymbolConversion:
@@ -57,14 +57,14 @@ class TestSymbolConversionExtended:
         assert instrument_id.venue == HKEX_VENUE
 
     def test_cn_sz_security_to_instrument_id(self):
-        from nautilus_futu.constants import SZSE_VENUE
+        from futu_opend_nt.constants import SZSE_VENUE
 
         instrument_id = futu_security_to_instrument_id(22, "000001")
         assert instrument_id.symbol.value == "000001"
         assert instrument_id.venue == SZSE_VENUE
 
     def test_sg_security_to_instrument_id(self):
-        from nautilus_futu.constants import SGX_VENUE
+        from futu_opend_nt.constants import SGX_VENUE
 
         instrument_id = futu_security_to_instrument_id(31, "D05")
         assert instrument_id.symbol.value == "D05"
@@ -73,7 +73,7 @@ class TestSymbolConversionExtended:
     def test_instrument_id_to_futu_cn_sz(self):
         from nautilus_trader.model.identifiers import InstrumentId, Symbol
 
-        from nautilus_futu.constants import SZSE_VENUE
+        from futu_opend_nt.constants import SZSE_VENUE
 
         instrument_id = InstrumentId(Symbol("000001"), SZSE_VENUE)
         market, code = instrument_id_to_futu_security(instrument_id)
@@ -83,7 +83,7 @@ class TestSymbolConversionExtended:
     def test_instrument_id_to_futu_sg(self):
         from nautilus_trader.model.identifiers import InstrumentId, Symbol
 
-        from nautilus_futu.constants import SGX_VENUE
+        from futu_opend_nt.constants import SGX_VENUE
 
         instrument_id = InstrumentId(Symbol("D05"), SGX_VENUE)
         market, code = instrument_id_to_futu_security(instrument_id)
@@ -94,7 +94,7 @@ class TestSymbolConversionExtended:
         """NASDAQ venue should also map to market=11 (US)."""
         from nautilus_trader.model.identifiers import InstrumentId, Symbol
 
-        from nautilus_futu.constants import NASDAQ_VENUE
+        from futu_opend_nt.constants import NASDAQ_VENUE
 
         instrument_id = InstrumentId(Symbol("TSLA"), NASDAQ_VENUE)
         market, code = instrument_id_to_futu_security(instrument_id)

@@ -1,4 +1,4 @@
-"""Type stubs for the Rust extension module ``nautilus_futu._rust``."""
+"""Type stubs for the Rust extension module ``futu_opend_nt._rust``."""
 
 from __future__ import annotations
 

@@ -34,7 +34,7 @@ class FutuConnectionManager:
         client: Any,
         host: str,
         port: int,
-        client_id: str = "nautilus_futu",
+        client_id: str = "futu_opend_nt",
         client_ver: int = 100,
         rsa_key_path: str | None = None,
         request_timeout: float = 15.0,

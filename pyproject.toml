@@ -3,9 +3,9 @@ requires = ["maturin>=1.0,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "nautilus-futu"
-version = "0.5.1"
-description = "Futu OpenD adapter for NautilusTrader"
+name = "futu-opend-nt"
+version = "0.6.0"
+description = "Independent Futu OpenD adapter compatible with NautilusTrader"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.12"
@@ -33,13 +33,13 @@ dev = [
 ]
 
 [project.urls]
-Repository = "https://github.com/loadstarCN/nautilus-futu"
+Repository = "https://github.com/loadstarCN/futu-opend-nt"
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
 manifest-path = "crates/futu/Cargo.toml"
-module-name = "nautilus_futu._rust"
-include = ["nautilus_futu/_rust.pyi", "nautilus_futu/py.typed"]
+module-name = "futu_opend_nt._rust"
+include = ["futu_opend_nt/_rust.pyi", "futu_opend_nt/py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
@@ -61,11 +61,11 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-known-first-party = ["nautilus_futu"]
+known-first-party = ["futu_opend_nt"]
 
 [tool.mypy]
 python_version = "3.12"
-packages = ["nautilus_futu"]
+packages = ["futu_opend_nt"]
 ignore_missing_imports = true
 warn_unused_ignores = true
 check_untyped_defs = true

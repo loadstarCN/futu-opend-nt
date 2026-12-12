@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-nautilus-futu 完整功能示例
+futu-opend-nt 完整功能示例
 ========================
 
-本文件演示 nautilus-futu 适配器的所有功能，包括：
+本文件演示 futu-opend-nt 适配器的所有功能，包括：
 
   1. 底层 Rust 客户端 (PyFutuClient) 直接调用
      - 连接/断开
@@ -50,7 +50,7 @@ def demo_rust_client():
     # ------------------------------------------------------------------
     # 1.1 创建客户端并连接
     # ------------------------------------------------------------------
-    from nautilus_futu._rust import PyFutuClient
+    from futu_opend_nt._rust import PyFutuClient
 
     client = PyFutuClient()
 
@@ -422,7 +422,7 @@ def demo_nautilus_config():
 
     from nautilus_trader.config import InstrumentProviderConfig, TradingNodeConfig
 
-    from nautilus_futu.config import FutuDataClientConfig, FutuExecClientConfig
+    from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
 
     # ------------------------------------------------------------------
     # 2.1 行情客户端配置
@@ -515,8 +515,8 @@ def demo_nautilus_node():
     )
     from nautilus_trader.live.node import TradingNode
 
-    from nautilus_futu.config import FutuDataClientConfig, FutuExecClientConfig
-    from nautilus_futu.factories import FutuLiveDataClientFactory, FutuLiveExecClientFactory
+    from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
+    from futu_opend_nt.factories import FutuLiveDataClientFactory, FutuLiveExecClientFactory
 
     # ------------------------------------------------------------------
     # 2.3 TradingNode 配置
@@ -767,7 +767,7 @@ def demo_connection_sharing():
     这解决了 Futu OpenD 的并发连接数限制问题。
     """
 
-    from nautilus_futu.factories import _get_shared_client, _shared_clients
+    from futu_opend_nt.factories import _get_shared_client, _shared_clients
 
     # 清空缓存（仅演示用）
     _shared_clients.clear()
@@ -798,7 +798,7 @@ def print_reference_tables():
 
     print("""
 ╔══════════════════════════════════════════════════════════════╗
-║                  nautilus-futu 代码速查表                     ║
+║                  futu-opend-nt 代码速查表                     ║
 ╠══════════════════════════════════════════════════════════════╣
 ║                                                              ║
 ║  === QotMarket（行情市场代码）===                              ║
@@ -887,7 +887,7 @@ if __name__ == "__main__":
     import sys
 
     print("=" * 60)
-    print("  nautilus-futu 完整功能示例")
+    print("  futu-opend-nt 完整功能示例")
     print("=" * 60)
     print()
 

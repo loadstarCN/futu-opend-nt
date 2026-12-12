@@ -11,8 +11,8 @@ from nautilus_trader.model.identifiers import InstrumentId, Symbol
 from nautilus_trader.model.instruments import Equity, FuturesContract, OptionContract
 from nautilus_trader.model.objects import Currency, Price, Quantity
 
-from nautilus_futu.common import futu_security_to_instrument_id
-from nautilus_futu.constants import (
+from futu_opend_nt.common import futu_security_to_instrument_id
+from futu_opend_nt.constants import (
     FUTU_OPTION_TYPE_CALL,
     FUTU_QOT_MARKET_HK,
     FUTU_QOT_MARKET_HK_FUTURE,
@@ -23,7 +23,7 @@ from nautilus_futu.constants import (
     FUTU_SEC_TYPE_STOCK,
     FUTU_SEC_TYPE_WARRANT,
 )
-from nautilus_futu.parsing.market_data import infer_precision
+from futu_opend_nt.parsing.market_data import infer_precision
 
 logger = logging.getLogger(__name__)
 

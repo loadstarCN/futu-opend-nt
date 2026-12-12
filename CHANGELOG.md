@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 (2026-12-12)
+
+- Renamed the repository, Python distribution and Rust crate from `nautilus-futu` to `futu-opend-nt`.
+- **Breaking change** — replace `nautilus_futu` with `futu_opend_nt` in imports and configuration paths. The default OpenD client ID also changed to `futu_opend_nt`.
+- See the [migration guide](README.md#迁移说明) for installation and upgrade steps.
+
 ## 0.5.1 (2026-09-12)
 
 Second review round after 0.5.0.

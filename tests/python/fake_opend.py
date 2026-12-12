@@ -131,7 +131,9 @@ class FakeOpenD:
         self.ignore_protos = set(ignore_protos or ())
         self.port = 0
         self.received: list[tuple[int, int]] = []
-        self._loop = asyncio.new_event_loop()
+        # This socket-only server must handle abrupt client disconnects. On
+        # Windows a Proactor shutdown can raise WinError 10054 and stall wait_closed().
+        self._loop = asyncio.SelectorEventLoop()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._ready = threading.Event()
         self._server: asyncio.AbstractServer | None = None

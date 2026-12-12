@@ -30,7 +30,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install ruff
-      - run: ruff check nautilus_futu tests
+      - run: ruff check futu_opend_nt tests
 
   python-test:
     name: Python Tests (${{ matrix.python-version }})

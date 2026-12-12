@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from nautilus_trader.model.identifiers import InstrumentId, Symbol
 
-from nautilus_futu.constants import (
+from futu_opend_nt.constants import (
     FUTU_MARKET_TO_VENUE,
     FUTU_NOTIFY_TYPE_CONN_STATUS,
     FUTU_NOTIFY_TYPE_GTW_EVENT,

@@ -14,9 +14,9 @@ import pytest
 
 from tests.python.fake_opend import FakeOpenD, basic_qot_push
 
-pytest.importorskip("nautilus_futu._rust", reason="Rust extension not built (run `maturin develop`)")
+pytest.importorskip("futu_opend_nt._rust", reason="Rust extension not built (run `maturin develop`)")
 
-from nautilus_futu._rust import PyFutuClient  # noqa: E402
+from futu_opend_nt._rust import PyFutuClient  # noqa: E402
 
 
 @pytest.fixture

@@ -7,8 +7,8 @@ import asyncio
 from nautilus_trader.model.data import QuoteTick, TradeTick
 from nautilus_trader.model.enums import AggressorSide
 
-from nautilus_futu.common import futu_security_to_instrument_id
-from nautilus_futu.constants import (
+from futu_opend_nt.common import futu_security_to_instrument_id
+from futu_opend_nt.constants import (
     FUTU_SUB_TYPE_KL_1MIN,
     FUTU_SUB_TYPE_ORDER_BOOK,
 )
@@ -88,7 +88,7 @@ class TestRequestInstrument:
         assert len(result) == 1
         assert result[0]["code"] == "00700"
 
-        from nautilus_futu.parsing.instruments import parse_futu_instrument
+        from futu_opend_nt.parsing.instruments import parse_futu_instrument
         instrument = parse_futu_instrument(result[0])
         assert instrument is not None
         assert instrument.id.symbol.value == "00700"
@@ -109,7 +109,7 @@ class TestRequestInstrument:
         result = mock_client.get_static_info([(11, "AAPL_OPT")])
         from nautilus_trader.model.instruments import OptionContract
 
-        from nautilus_futu.parsing.instruments import parse_futu_instrument
+        from futu_opend_nt.parsing.instruments import parse_futu_instrument
         instrument = parse_futu_instrument(result[0])
         assert instrument is not None
         assert isinstance(instrument, OptionContract)
@@ -133,7 +133,7 @@ class TestRequestQuoteTicks:
         result = mock_client.get_basic_qot([(1, "00700")])
         assert len(result) == 1
 
-        from nautilus_futu.parsing.market_data import parse_futu_quote_tick
+        from futu_opend_nt.parsing.market_data import parse_futu_quote_tick
         instrument_id = futu_security_to_instrument_id(1, "00700")
         tick = parse_futu_quote_tick(result[0], instrument_id, 1704067200_000_000_000)
         assert isinstance(tick, QuoteTick)
@@ -160,7 +160,7 @@ class TestRequestTradeTicks:
         result = mock_client.get_ticker(1, "00700", 100)
         assert len(result) == 2
 
-        from nautilus_futu.parsing.market_data import parse_futu_trade_tick
+        from futu_opend_nt.parsing.market_data import parse_futu_trade_tick
         instrument_id = futu_security_to_instrument_id(1, "00700")
 
         ticks = []

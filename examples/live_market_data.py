@@ -12,8 +12,8 @@ Usage:
 
 import asyncio
 
-from nautilus_futu.config import FutuDataClientConfig
-from nautilus_futu.constants import FUTU_VENUE
+from futu_opend_nt.config import FutuDataClientConfig
+from futu_opend_nt.constants import FUTU_VENUE
 
 
 async def main():
@@ -40,7 +40,7 @@ async def main():
 
     # Example: Using the low-level Rust client directly
     try:
-        from nautilus_futu._rust import PyFutuClient
+        from futu_opend_nt._rust import PyFutuClient
 
         client = PyFutuClient()
         client.connect(config.host, config.port, config.client_id, config.client_ver)

@@ -1,7 +1,7 @@
 """Comprehensive test for Futu OpenD adapter (pip installed version)."""
 import time
 
-from nautilus_futu._rust import PyFutuClient
+from futu_opend_nt._rust import PyFutuClient
 
 PASS = "[PASS]"
 FAIL = "[FAIL]"

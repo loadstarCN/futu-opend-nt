@@ -13,8 +13,8 @@ from nautilus_trader.model.data import Bar, BarSpecification, BarType, OrderBook
 from nautilus_trader.model.enums import AggregationSource, BarAggregation, BookAction, BookType, PriceType, RecordFlag
 from nautilus_trader.model.identifiers import TraderId
 
-from nautilus_futu.config import FutuDataClientConfig
-from nautilus_futu.constants import (
+from futu_opend_nt.config import FutuDataClientConfig
+from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
     FUTU_KL_TYPE_60MIN,
     FUTU_SUB_TYPE_BASIC,
@@ -22,9 +22,9 @@ from nautilus_futu.constants import (
     FUTU_SUB_TYPE_ORDER_BOOK,
     FUTU_SUB_TYPE_TICKER,
 )
-from nautilus_futu.data import FutuLiveDataClient, _format_futu_time
-from nautilus_futu.parsing.instruments import parse_futu_instrument
-from nautilus_futu.providers import FutuInstrumentProvider
+from futu_opend_nt.data import FutuLiveDataClient, _format_futu_time
+from futu_opend_nt.parsing.instruments import parse_futu_instrument
+from futu_opend_nt.providers import FutuInstrumentProvider
 
 HK = parse_futu_instrument({"market": 1, "code": "00700", "lot_size": 100, "sec_type": 3})
 IID = HK.id

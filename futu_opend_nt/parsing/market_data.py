@@ -27,7 +27,7 @@ from nautilus_trader.model.identifiers import InstrumentId, TradeId
 from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.model.objects import Price, Quantity
 
-from nautilus_futu.constants import (
+from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
     FUTU_KL_TYPE_5MIN,
     FUTU_KL_TYPE_15MIN,

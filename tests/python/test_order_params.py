@@ -11,7 +11,7 @@ from nautilus_trader.model.identifiers import AccountId, ClientOrderId, Strategy
 from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.test_kit.stubs.component import TestComponentStubs
 
-from nautilus_futu.constants import (
+from futu_opend_nt.constants import (
     FUTU_ORDER_TYPE_LIMIT_IF_TOUCHED,
     FUTU_ORDER_TYPE_MARKET,
     FUTU_ORDER_TYPE_NORMAL,
@@ -27,8 +27,8 @@ from nautilus_futu.constants import (
     FUTU_TRD_SIDE_BUY,
     FUTU_TRD_SIDE_SELL,
 )
-from nautilus_futu.parsing.instruments import parse_futu_instrument
-from nautilus_futu.parsing.orders import (
+from futu_opend_nt.parsing.instruments import parse_futu_instrument
+from futu_opend_nt.parsing.orders import (
     build_futu_order_params,
     client_order_id_from_remark,
     client_order_id_to_remark,

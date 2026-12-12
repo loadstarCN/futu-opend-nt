@@ -2,7 +2,7 @@
 
 import pytest
 
-from nautilus_futu.constants import (
+from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
     FUTU_KL_TYPE_DAY,
     FUTU_ORDER_TYPE_MARKET,
@@ -18,11 +18,11 @@ from nautilus_futu.constants import (
     FUTU_TRD_SIDE_SELL,
     FUTU_TRD_SIDE_SELL_SHORT,
 )
-from nautilus_futu.parsing.market_data import (
+from futu_opend_nt.parsing.market_data import (
     bar_spec_to_futu_kl_type,
     bar_spec_to_futu_sub_type,
 )
-from nautilus_futu.parsing.orders import (
+from futu_opend_nt.parsing.orders import (
     futu_order_status_to_nautilus,
     futu_order_type_to_nautilus,
     futu_time_in_force_to_nautilus,
@@ -133,7 +133,7 @@ class TestOrderConversionEdgeCases:
     def test_conditional_order_types_supported(self):
         from nautilus_trader.model.enums import OrderType
 
-        from nautilus_futu.constants import (
+        from futu_opend_nt.constants import (
             FUTU_ORDER_TYPE_LIMIT_IF_TOUCHED,
             FUTU_ORDER_TYPE_MARKET_IF_TOUCHED,
             FUTU_ORDER_TYPE_STOP,
@@ -162,7 +162,7 @@ class TestOrderConversionEdgeCases:
         """Futu BUY_BACK(4) should map to Nautilus BUY."""
         from nautilus_trader.model.enums import OrderSide
 
-        from nautilus_futu.constants import FUTU_TRD_SIDE_BUY_BACK
+        from futu_opend_nt.constants import FUTU_TRD_SIDE_BUY_BACK
 
         assert futu_trd_side_to_nautilus(FUTU_TRD_SIDE_BUY_BACK) == OrderSide.BUY
 
@@ -172,7 +172,7 @@ class TestOrderConversionEdgeCases:
 
         from nautilus_trader.model.enums import OrderType
 
-        with caplog.at_level(logging.WARNING, logger="nautilus_futu.parsing.orders"):
+        with caplog.at_level(logging.WARNING, logger="futu_opend_nt.parsing.orders"):
             result = futu_order_type_to_nautilus(999)
         assert result == OrderType.LIMIT
         assert "Unknown Futu order type 999" in caplog.text
@@ -238,7 +238,7 @@ class TestOrderStatusConversion:
         import logging
 
         from nautilus_trader.model.enums import OrderStatus
-        with caplog.at_level(logging.WARNING, logger="nautilus_futu.parsing.orders"):
+        with caplog.at_level(logging.WARNING, logger="futu_opend_nt.parsing.orders"):
             result = futu_order_status_to_nautilus(999)
         assert result == OrderStatus.INITIALIZED
         assert "Unknown Futu order status 999" in caplog.text
@@ -419,7 +419,7 @@ class TestSecMarketToQotMarket:
         assert sec_market_to_qot_market(FUTU_TRD_SEC_MARKET_US) == FUTU_QOT_MARKET_US
 
     def test_cn_sh_mapping(self):
-        from nautilus_futu.constants import FUTU_QOT_MARKET_CNSH
+        from futu_opend_nt.constants import FUTU_QOT_MARKET_CNSH
         assert sec_market_to_qot_market(FUTU_TRD_SEC_MARKET_CN_SH) == FUTU_QOT_MARKET_CNSH
 
     def test_none_returns_zero(self):

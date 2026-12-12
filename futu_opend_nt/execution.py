@@ -32,14 +32,14 @@ from nautilus_trader.model.identifiers import (
 from nautilus_trader.model.objects import AccountBalance, Currency, MarginBalance, Money
 from nautilus_trader.model.orders import Order
 
-from nautilus_futu.common import (
+from futu_opend_nt.common import (
     futu_security_to_instrument_id,
     instrument_id_to_futu_security,
     log_futu_notify,
 )
-from nautilus_futu.config import FutuExecClientConfig
-from nautilus_futu.connection import FutuConnectionManager
-from nautilus_futu.constants import (
+from futu_opend_nt.config import FutuExecClientConfig
+from futu_opend_nt.connection import FutuConnectionManager
+from futu_opend_nt.constants import (
     FUTU_ACC_TYPE_CASH,
     FUTU_ACC_TYPE_MARGIN,
     FUTU_CURRENCY_TO_STR,
@@ -57,9 +57,9 @@ from nautilus_futu.constants import (
     VENUE_TO_FUTU_TRD_MARKET,
     VENUE_TO_FUTU_TRD_SEC_MARKET,
 )
-from nautilus_futu.parsing.instruments import parse_futu_instrument
-from nautilus_futu.parsing.market_data import make_price, make_qty, seconds_to_ns
-from nautilus_futu.parsing.orders import (
+from futu_opend_nt.parsing.instruments import parse_futu_instrument
+from futu_opend_nt.parsing.market_data import make_price, make_qty, seconds_to_ns
+from futu_opend_nt.parsing.orders import (
     build_futu_order_params,
     client_order_id_from_remark,
     futu_order_status_to_nautilus,

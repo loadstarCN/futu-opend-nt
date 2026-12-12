@@ -377,7 +377,7 @@ mod tests {
         let mut rng = rand::thread_rng();
         let private = rsa::RsaPrivateKey::new(&mut rng, 1024).expect("keygen");
         let pem = private.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap();
-        let key_path = std::env::temp_dir().join(format!("nautilus_futu_test_{}.pem", std::process::id()));
+        let key_path = std::env::temp_dir().join(format!("futu_opend_nt_test_{}.pem", std::process::id()));
         std::fs::write(&key_path, pem.as_bytes()).unwrap();
 
         let addr = spawn_fake_opend(FakeOpts::default()).await;

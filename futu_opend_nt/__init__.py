@@ -1,0 +1,37 @@
+"""Futu OpenD adapter for NautilusTrader."""
+
+__version__ = "0.6.0"
+
+
+def __getattr__(name):
+    """Lazy imports to avoid requiring nautilus_trader at import time."""
+    _imports = {
+        "FutuDataClientConfig": "futu_opend_nt.config",
+        "FutuExecClientConfig": "futu_opend_nt.config",
+        "FUTU_VENUE": "futu_opend_nt.constants",
+        "FutuConnectionManager": "futu_opend_nt.connection",
+        "FutuLiveDataClient": "futu_opend_nt.data",
+        "FutuLiveExecutionClient": "futu_opend_nt.execution",
+        "FutuLiveDataClientFactory": "futu_opend_nt.factories",
+        "FutuLiveExecClientFactory": "futu_opend_nt.factories",
+        "FutuInstrumentProvider": "futu_opend_nt.providers",
+    }
+    if name in _imports:
+        import importlib
+
+        module = importlib.import_module(_imports[name])
+        return getattr(module, name)
+    raise AttributeError(f"module 'futu_opend_nt' has no attribute {name!r}")
+
+
+__all__ = [
+    "FUTU_VENUE",
+    "FutuConnectionManager",
+    "FutuDataClientConfig",
+    "FutuExecClientConfig",
+    "FutuInstrumentProvider",
+    "FutuLiveDataClient",
+    "FutuLiveDataClientFactory",
+    "FutuLiveExecClientFactory",
+    "FutuLiveExecutionClient",
+]

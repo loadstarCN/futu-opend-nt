@@ -34,7 +34,7 @@ impl Default for FutuConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: 11111,
-            client_id: "nautilus_futu".to_string(),
+            client_id: "futu_opend_nt".to_string(),
             client_ver: 100,
             rsa_key_path: None,
             enable_encryption: false,
@@ -54,7 +54,7 @@ mod tests {
         let config = FutuConfig::default();
         assert_eq!(config.host, "127.0.0.1");
         assert_eq!(config.port, 11111);
-        assert_eq!(config.client_id, "nautilus_futu");
+        assert_eq!(config.client_id, "futu_opend_nt");
         assert_eq!(config.client_ver, 100);
         assert!(config.rsa_key_path.is_none());
         assert!(!config.enable_encryption);

@@ -1,7 +1,7 @@
 """Tests for Futu constants and mapping consistency."""
 
 
-from nautilus_futu.constants import (
+from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
     FUTU_KL_TYPE_5MIN,
     FUTU_KL_TYPE_15MIN,

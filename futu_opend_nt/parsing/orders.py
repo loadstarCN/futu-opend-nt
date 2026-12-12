@@ -32,8 +32,8 @@ from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.model.objects import Currency, Money
 from nautilus_trader.model.orders import Order
 
-from nautilus_futu.common import futu_security_to_instrument_id
-from nautilus_futu.constants import (
+from futu_opend_nt.common import futu_security_to_instrument_id
+from futu_opend_nt.constants import (
     FUTU_ORDER_STATUS_CANCELLED_ALL,
     FUTU_ORDER_STATUS_CANCELLED_PART,
     FUTU_ORDER_STATUS_CANCELLING_ALL,
@@ -84,7 +84,7 @@ from nautilus_futu.constants import (
     FUTU_TRD_SIDE_SELL_SHORT,
     VENUE_TO_FUTU_MARKET,
 )
-from nautilus_futu.parsing.market_data import make_price, make_qty, seconds_to_ns
+from futu_opend_nt.parsing.market_data import make_price, make_qty, seconds_to_ns
 
 logger = logging.getLogger(__name__)
 

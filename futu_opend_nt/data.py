@@ -15,14 +15,14 @@ from nautilus_trader.model.data import Bar, BarType, DataType, OrderBookDeltas
 from nautilus_trader.model.enums import BarAggregation, BookType
 from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
 
-from nautilus_futu.common import (
+from futu_opend_nt.common import (
     futu_security_to_instrument_id,
     instrument_id_to_futu_security,
     log_futu_notify,
 )
-from nautilus_futu.config import FutuDataClientConfig
-from nautilus_futu.connection import FutuConnectionManager
-from nautilus_futu.constants import (
+from futu_opend_nt.config import FutuDataClientConfig
+from futu_opend_nt.connection import FutuConnectionManager
+from futu_opend_nt.constants import (
     FUTU_KL_TYPE_TO_SUB_TYPE,
     FUTU_PROTO_BASIC_QOT,
     FUTU_PROTO_KL,
@@ -35,8 +35,8 @@ from nautilus_futu.constants import (
     FUTU_SUB_TYPE_TICKER,
     FUTU_VENUE,
 )
-from nautilus_futu.parsing.instruments import parse_futu_instrument
-from nautilus_futu.parsing.market_data import (
+from futu_opend_nt.parsing.instruments import parse_futu_instrument
+from futu_opend_nt.parsing.market_data import (
     bar_spec_duration_ns,
     bar_spec_to_futu_kl_type,
     parse_futu_bar,
@@ -46,7 +46,7 @@ from nautilus_futu.parsing.market_data import (
     parse_order_book_to_quote_tick,
     parse_push_order_book,
 )
-from nautilus_futu.providers import FutuInstrumentProvider
+from futu_opend_nt.providers import FutuInstrumentProvider
 
 # Push protocols this client consumes
 _DATA_PUSH_PROTOS = [FUTU_PROTO_ORDER_BOOK, FUTU_PROTO_TICKER, FUTU_PROTO_KL, FUTU_PROTO_BASIC_QOT, FUTU_PROTO_NOTIFY]

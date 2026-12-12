@@ -4,8 +4,8 @@
 from nautilus_trader.model.enums import OptionKind
 from nautilus_trader.model.instruments import Equity, FuturesContract, OptionContract
 
-from nautilus_futu.constants import HKEX_VENUE, NYSE_VENUE, SSE_VENUE, SZSE_VENUE
-from nautilus_futu.parsing.instruments import parse_futu_instrument
+from futu_opend_nt.constants import HKEX_VENUE, NYSE_VENUE, SSE_VENUE, SZSE_VENUE
+from futu_opend_nt.parsing.instruments import parse_futu_instrument
 
 
 class TestParseFutuInstrument:
@@ -110,7 +110,7 @@ class TestParseFutuInstrument:
         assert str(instrument.price_increment) == "0.0001"
 
     def test_hk_tick_size_table(self):
-        from nautilus_futu.parsing.instruments import hk_tick_size
+        from futu_opend_nt.parsing.instruments import hk_tick_size
 
         assert hk_tick_size(0.1) == 0.001
         assert hk_tick_size(0.3) == 0.005
@@ -126,7 +126,7 @@ class TestParseFutuInstrument:
 
     def test_sgx_currency_sgd(self):
         """market=31 (SGX) should use SGD currency."""
-        from nautilus_futu.constants import SGX_VENUE
+        from futu_opend_nt.constants import SGX_VENUE
 
         info = {"market": 31, "code": "D05", "name": "DBS", "lot_size": 100}
         instrument = parse_futu_instrument(info)
@@ -156,7 +156,7 @@ class TestParseFutuInstrument:
 
         # Force an exception by passing invalid data type for lot_size
         info = {"market": 1, "code": "00700", "lot_size": "not_a_number"}
-        with caplog.at_level(logging.WARNING, logger="nautilus_futu.parsing.instruments"):
+        with caplog.at_level(logging.WARNING, logger="futu_opend_nt.parsing.instruments"):
             result = parse_futu_instrument(info)
         if result is None:
             assert "Failed to parse instrument" in caplog.text

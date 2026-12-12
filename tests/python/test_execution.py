@@ -31,8 +31,8 @@ from nautilus_trader.model.objects import Currency, Price, Quantity
 from nautilus_trader.test_kit.stubs.events import TestEventStubs
 from nautilus_trader.test_kit.stubs.execution import TestExecStubs
 
-from nautilus_futu.config import FutuExecClientConfig
-from nautilus_futu.constants import (
+from futu_opend_nt.config import FutuExecClientConfig
+from futu_opend_nt.constants import (
     FUTU_MODIFY_ORDER_OP_CANCEL,
     FUTU_MODIFY_ORDER_OP_NORMAL,
     FUTU_ORDER_STATUS_CANCELLED_ALL,
@@ -48,14 +48,14 @@ from nautilus_futu.constants import (
     FUTU_TRD_SEC_MARKET_HK,
     FUTU_TRD_SIDE_BUY,
 )
-from nautilus_futu.execution import (
+from futu_opend_nt.execution import (
     FutuLiveExecutionClient,
     parse_funds_to_balance,
     parse_funds_to_balances,
     parse_funds_to_margins,
 )
-from nautilus_futu.parsing.instruments import parse_futu_instrument
-from nautilus_futu.providers import FutuInstrumentProvider
+from futu_opend_nt.parsing.instruments import parse_futu_instrument
+from futu_opend_nt.providers import FutuInstrumentProvider
 
 USD = Currency.from_str("USD")
 HKD = Currency.from_str("HKD")

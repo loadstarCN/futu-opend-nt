@@ -6,17 +6,17 @@ class TestFutuDataClientConfig:
     """Tests for FutuDataClientConfig."""
 
     def test_default_config(self):
-        from nautilus_futu.config import FutuDataClientConfig
+        from futu_opend_nt.config import FutuDataClientConfig
 
         config = FutuDataClientConfig()
         assert config.host == "127.0.0.1"
         assert config.port == 11111
-        assert config.client_id == "nautilus_futu"
+        assert config.client_id == "futu_opend_nt"
         assert config.client_ver == 100
         assert config.rsa_key_path is None
 
     def test_custom_config(self):
-        from nautilus_futu.config import FutuDataClientConfig
+        from futu_opend_nt.config import FutuDataClientConfig
 
         config = FutuDataClientConfig(
             host="192.168.1.100",
@@ -30,32 +30,32 @@ class TestFutuDataClientConfig:
         assert config.client_ver == 200
 
     def test_default_rehab_type(self):
-        from nautilus_futu.config import FutuDataClientConfig
+        from futu_opend_nt.config import FutuDataClientConfig
 
         config = FutuDataClientConfig()
         assert config.rehab_type == 1
 
     def test_custom_rehab_type(self):
-        from nautilus_futu.config import FutuDataClientConfig
+        from futu_opend_nt.config import FutuDataClientConfig
 
         config = FutuDataClientConfig(rehab_type=2)
         assert config.rehab_type == 2
 
     def test_no_rehab(self):
-        from nautilus_futu.config import FutuDataClientConfig
+        from futu_opend_nt.config import FutuDataClientConfig
 
         config = FutuDataClientConfig(rehab_type=0)
         assert config.rehab_type == 0
 
     def test_default_reconnect(self):
-        from nautilus_futu.config import FutuDataClientConfig
+        from futu_opend_nt.config import FutuDataClientConfig
 
         config = FutuDataClientConfig()
         assert config.reconnect is True
         assert config.reconnect_interval == 5.0
 
     def test_custom_reconnect(self):
-        from nautilus_futu.config import FutuDataClientConfig
+        from futu_opend_nt.config import FutuDataClientConfig
 
         config = FutuDataClientConfig(reconnect=False, reconnect_interval=10.0)
         assert config.reconnect is False
@@ -66,7 +66,7 @@ class TestFutuExecClientConfig:
     """Tests for FutuExecClientConfig."""
 
     def test_default_config(self):
-        from nautilus_futu.config import FutuExecClientConfig
+        from futu_opend_nt.config import FutuExecClientConfig
 
         config = FutuExecClientConfig()
         assert config.trd_env == 0
@@ -75,7 +75,7 @@ class TestFutuExecClientConfig:
         assert config.unlock_pwd_md5 == ""
 
     def test_real_trading_config(self):
-        from nautilus_futu.config import FutuExecClientConfig
+        from futu_opend_nt.config import FutuExecClientConfig
 
         config = FutuExecClientConfig(
             trd_env=1,
@@ -88,14 +88,14 @@ class TestFutuExecClientConfig:
         assert config.unlock_pwd_md5 == "abc123"
 
     def test_default_reconnect(self):
-        from nautilus_futu.config import FutuExecClientConfig
+        from futu_opend_nt.config import FutuExecClientConfig
 
         config = FutuExecClientConfig()
         assert config.reconnect is True
         assert config.reconnect_interval == 5.0
 
     def test_custom_reconnect(self):
-        from nautilus_futu.config import FutuExecClientConfig
+        from futu_opend_nt.config import FutuExecClientConfig
 
         config = FutuExecClientConfig(reconnect=False, reconnect_interval=2.0)
         assert config.reconnect is False

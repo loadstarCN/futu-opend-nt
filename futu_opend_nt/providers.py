@@ -10,9 +10,9 @@ from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.model.identifiers import InstrumentId, Venue
 from nautilus_trader.model.instruments import Instrument
 
-from nautilus_futu.common import instrument_id_to_futu_security
-from nautilus_futu.constants import VENUE_TO_FUTU_MARKET
-from nautilus_futu.parsing.instruments import parse_futu_instrument, parse_option_chain
+from futu_opend_nt.common import instrument_id_to_futu_security
+from futu_opend_nt.constants import VENUE_TO_FUTU_MARKET
+from futu_opend_nt.parsing.instruments import parse_futu_instrument, parse_option_chain
 
 # OpenD accepts at most this many securities per Qot_GetStaticInfo request.
 STATIC_INFO_BATCH_SIZE = 100

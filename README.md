@@ -1,4 +1,10 @@
-# nautilus-futu
+# futu-opend-nt
+
+> This independent project is not affiliated with, endorsed by, or supported by Nautech Systems Pty Ltd or the NautilusTrader project.
+>
+> 本项目独立维护，与 Nautech Systems Pty Ltd 及 NautilusTrader 项目均无隶属或关联关系，也未获得双方的背书或支持。
+
+**更名提示** 自 0.6.0 起，原 `nautilus-futu` 更名为 `futu-opend-nt`。已有用户请参阅[迁移说明](#迁移说明)。
 
 Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) — 通过富途 OpenD 网关接入港股、美股、沪深港通等市场的量化交易适配器。
 
@@ -28,17 +34,27 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 
 ## 安装
 
+从 PyPI 安装（若对应平台的安装包尚未发布，请使用下方的源码安装方式）：
+
 ```bash
-pip install nautilus-futu
+python -m pip install futu-opend-nt
 ```
 
 从源码安装：
 
 ```bash
-git clone https://github.com/loadstarCN/nautilus-futu.git
-cd nautilus-futu
+git clone https://github.com/loadstarCN/futu-opend-nt.git
+cd futu-opend-nt
 pip install .
 ```
+
+### 迁移说明
+
+1. 将依赖文件中的 `nautilus-futu` 改为 `futu-opend-nt`，从 0.6.0 开始更新版本约束和锁文件。
+2. 将代码和配置中的 `nautilus_futu` 替换为 `futu_opend_nt`，例如 `from futu_opend_nt.config import FutuDataClientConfig`。保留 `nautilus_trader` 的导入路径。
+3. 在新环境中安装并验证策略。若复用原环境，确认迁移成功且没有其他项目依赖旧包后，再运行 `python -m pip uninstall nautilus-futu`。
+
+已有 Git 克隆可运行 `git remote set-url origin https://github.com/loadstarCN/futu-opend-nt.git` 更新远端地址。
 
 ## 快速上手
 
@@ -47,8 +63,8 @@ pip install .
 ```python
 from nautilus_trader.config import InstrumentProviderConfig, TradingNodeConfig
 from nautilus_trader.live.node import TradingNode
-from nautilus_futu.config import FutuDataClientConfig, FutuExecClientConfig
-from nautilus_futu.factories import FutuLiveDataClientFactory, FutuLiveExecClientFactory
+from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
+from futu_opend_nt.factories import FutuLiveDataClientFactory, FutuLiveExecClientFactory
 
 config = TradingNodeConfig(
     data_clients={
@@ -105,7 +121,7 @@ self.cancel_all_orders(instrument_id)
 ### 直接使用 Rust 客户端
 
 ```python
-from nautilus_futu._rust import PyFutuClient
+from futu_opend_nt._rust import PyFutuClient
 
 client = PyFutuClient()
 client.connect("127.0.0.1", 11111, "nautilus", 100)
@@ -139,7 +155,7 @@ client.disconnect()
 
 ## 注意事项
 
-- 港股 tick 随价格档位变化，品种精度固定为 0.001；下单前可用 `nautilus_futu.parsing.instruments.hk_tick_size(price)` 取当前档位 tick。
+- 港股 tick 随价格档位变化，品种精度固定为 0.001；下单前可用 `futu_opend_nt.parsing.instruments.hk_tick_size(price)` 取当前档位 tick。
 - Futu 的人民币币种为 `CNH`，沪深品种与资金均使用 `CNH`。
 - 历史 K 线受富途 30 天额度限制，`request_bars` 无 `limit` 时按时间范围全部拉取。
 - 成交手续费不在成交推送中，`OrderFilled.commission` 为 0，可用 `PyFutuClient.get_order_fee` 查询。
@@ -147,7 +163,7 @@ client.disconnect()
 ## 项目结构
 
 ```
-nautilus-futu/
+futu-opend-nt/
 ├── crates/futu/           # Rust 核心
 │   ├── proto/             # Futu OpenD .proto 文件
 │   └── src/
@@ -157,7 +173,7 @@ nautilus-futu/
 │       ├── trade/         # 交易：账户、下单、查询
 │       ├── generated/     # Protobuf 生成的 Rust 类型
 │       └── python/        # PyO3 绑定（含 poll_push_async）
-├── nautilus_futu/         # Python NautilusTrader 适配器
+├── futu_opend_nt/         # Python NautilusTrader 适配器
 │   ├── connection.py      # 共享连接管理（引用计数、重连代数）
 │   ├── data.py            # FutuLiveDataClient
 │   ├── execution.py       # FutuLiveExecutionClient
@@ -190,7 +206,7 @@ cargo clippy --all-targets -- -D warnings
 
 # Python 测试 / lint
 pytest tests/python -v
-ruff check nautilus_futu tests
+ruff check futu_opend_nt tests
 
 # 从 proto 重新生成 Rust 类型（需要 protoc）
 cargo build --features regenerate-protos

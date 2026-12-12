@@ -20,8 +20,8 @@ from nautilus_trader.model.enums import (
 )
 from nautilus_trader.model.identifiers import TradeId
 
-from nautilus_futu.common import futu_security_to_instrument_id
-from nautilus_futu.constants import (
+from futu_opend_nt.common import futu_security_to_instrument_id
+from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
     FUTU_KL_TYPE_5MIN,
     FUTU_KL_TYPE_15MIN,
@@ -34,14 +34,14 @@ from nautilus_futu.constants import (
     FUTU_ORDER_STATUS_SUBMIT_FAILED,
     FUTU_ORDER_STATUS_SUBMITTED,
 )
-from nautilus_futu.parsing.market_data import (
+from futu_opend_nt.parsing.market_data import (
     futu_kl_type_to_bar_spec,
     parse_futu_bars,
     parse_futu_quote_tick,
     parse_futu_trade_tick,
     parse_push_order_book,
 )
-from nautilus_futu.parsing.orders import futu_order_status_to_nautilus
+from futu_opend_nt.parsing.orders import futu_order_status_to_nautilus
 
 
 class TestPushQuoteTick:

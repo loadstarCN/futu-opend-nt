@@ -1,10 +1,10 @@
 [package]
-name = "nautilus-futu"
-version = "0.5.1"
+name = "futu-opend-nt"
+version = "0.6.0"
 edition = "2021"
 
 [lib]
-name = "nautilus_futu"
+name = "futu_opend_nt"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]

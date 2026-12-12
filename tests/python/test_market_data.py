@@ -10,7 +10,7 @@ from nautilus_trader.model.enums import (
 )
 from nautilus_trader.model.identifiers import InstrumentId, Symbol, TradeId
 
-from nautilus_futu.constants import (
+from futu_opend_nt.constants import (
     FUTU_KL_TYPE_5MIN,
     FUTU_KL_TYPE_15MIN,
     FUTU_KL_TYPE_30MIN,
@@ -22,7 +22,7 @@ from nautilus_futu.constants import (
     HKEX_VENUE,
     NYSE_VENUE,
 )
-from nautilus_futu.parsing.market_data import (
+from futu_opend_nt.parsing.market_data import (
     bar_spec_to_futu_kl_type,
     bar_spec_to_futu_sub_type,
     parse_futu_bars,
@@ -225,13 +225,13 @@ class TestBarSpecConversionsExtended:
 
     def test_week_bar_sub_type(self):
         """WEEK aggregation maps to SubType_KL_Week."""
-        from nautilus_futu.constants import FUTU_SUB_TYPE_KL_WEEK
+        from futu_opend_nt.constants import FUTU_SUB_TYPE_KL_WEEK
 
         spec = BarSpecification(1, BarAggregation.WEEK, PriceType.LAST)
         assert bar_spec_to_futu_sub_type(spec) == FUTU_SUB_TYPE_KL_WEEK
 
     def test_month_bar_sub_type(self):
-        from nautilus_futu.constants import FUTU_SUB_TYPE_KL_MONTH
+        from futu_opend_nt.constants import FUTU_SUB_TYPE_KL_MONTH
 
         spec = BarSpecification(1, BarAggregation.MONTH, PriceType.LAST)
         assert bar_spec_to_futu_sub_type(spec) == FUTU_SUB_TYPE_KL_MONTH

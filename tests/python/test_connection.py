@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import MagicMock
 
-from nautilus_futu.connection import FutuConnectionManager
+from futu_opend_nt.connection import FutuConnectionManager
 
 
 def _client(connected: bool = False) -> MagicMock:

@@ -9,7 +9,7 @@ from nautilus_trader.config import (
     RoutingConfig,
 )
 
-from nautilus_futu.constants import FUTU_ROUTING_VENUES
+from futu_opend_nt.constants import FUTU_ROUTING_VENUES
 
 # Route HKEX/NYSE/NASDAQ/SSE/SZSE/SGX instruments to the FUTU clients by default.
 FUTU_DEFAULT_ROUTING = RoutingConfig(venues=FUTU_ROUTING_VENUES)
@@ -24,7 +24,7 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
         The Futu OpenD gateway host.
     port : int, default 11111
         The Futu OpenD gateway port.
-    client_id : str, default "nautilus_futu"
+    client_id : str, default "futu_opend_nt"
         Client identifier for the connection.
     client_ver : int, default 100
         Client version number.
@@ -55,7 +55,7 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
 
     host: str = "127.0.0.1"
     port: int = 11111
-    client_id: str = "nautilus_futu"
+    client_id: str = "futu_opend_nt"
     client_ver: int = 100
     rsa_key_path: str | None = None
     request_timeout: float = 15.0
@@ -76,7 +76,7 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
         The Futu OpenD gateway host.
     port : int, default 11111
         The Futu OpenD gateway port.
-    client_id : str, default "nautilus_futu"
+    client_id : str, default "futu_opend_nt"
         Client identifier for the connection.
     client_ver : int, default 100
         Client version number.
@@ -121,7 +121,7 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
 
     host: str = "127.0.0.1"
     port: int = 11111
-    client_id: str = "nautilus_futu"
+    client_id: str = "futu_opend_nt"
     client_ver: int = 100
     rsa_key_path: str | None = None
     request_timeout: float = 15.0

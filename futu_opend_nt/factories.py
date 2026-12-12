@@ -9,11 +9,11 @@ from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.live.factories import LiveDataClientFactory, LiveExecClientFactory
 
-from nautilus_futu.config import FutuDataClientConfig, FutuExecClientConfig
-from nautilus_futu.connection import FutuConnectionManager
-from nautilus_futu.data import FutuLiveDataClient
-from nautilus_futu.execution import FutuLiveExecutionClient
-from nautilus_futu.providers import FutuInstrumentProvider
+from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
+from futu_opend_nt.connection import FutuConnectionManager
+from futu_opend_nt.data import FutuLiveDataClient
+from futu_opend_nt.execution import FutuLiveExecutionClient
+from futu_opend_nt.providers import FutuInstrumentProvider
 
 # Module-level cache for shared PyFutuClient instances, keyed by (host, port).
 # Data + Exec clients connecting to the same OpenD share one TCP connection.
@@ -30,7 +30,7 @@ def _get_shared_client(host: str, port: int) -> Any:
     """Get or create a shared PyFutuClient for the given host:port."""
     key = (host, port)
     if key not in _shared_clients:
-        from nautilus_futu._rust import PyFutuClient
+        from futu_opend_nt._rust import PyFutuClient
 
         _shared_clients[key] = PyFutuClient()
     return _shared_clients[key]
@@ -53,7 +53,7 @@ def _get_shared_manager(config: FutuDataClientConfig | FutuExecClientConfig) -> 
             client = _get_shared_client(config.host, config.port)
         except ImportError:
             raise ImportError(
-                "Failed to import nautilus_futu._rust. "
+                "Failed to import futu_opend_nt._rust. "
                 "Make sure the Rust extension is built with 'maturin develop'."
             )
         manager = FutuConnectionManager(
