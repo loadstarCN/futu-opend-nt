@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Make `examples/full_example.py --all` an offline node and order-mapping example. The separate market data example requests only a snapshot unless history or a timed subscription is selected.
 - Validate transport, timing, depth and boolean settings at configuration time. Return an error when a network deadline exceeds the platform clock range.
 - Recheck missing or contradictory cumulative quantities before applying a terminal push. A `FutuFillGap` with an unconfirmed total carries `reported_qty=None` and preserves the last confirmed delivery.
 - Check native architectures, wheel records, source contents and dependencies before upload. Install each built wheel outside the checkout and restrict publication to version tags.

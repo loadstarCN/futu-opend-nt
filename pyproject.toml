@@ -56,7 +56,6 @@ filterwarnings = [
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-extend-exclude = ["examples/full_example.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

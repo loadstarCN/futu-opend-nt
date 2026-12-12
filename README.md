@@ -95,9 +95,24 @@ git remote set-url origin git@github.com:loadstarCN/futu-opend-nt.git
 
 ## 快速上手
 
+### 先在本地验证
+
+安装当前构建后，在仓库目录运行下面的示例。第一条命令完全离线，演示合约配置、订单参数转换、行情及模拟执行客户端注册，再释放 `TradingNode`。第二条命令只连接 OpenD 查询一份快照，不订阅、不查询历史或交易账户。
+
+```bash
+python examples/full_example.py --all
+python examples/live_market_data.py --instrument 00700.HKEX
+```
+
+行情示例的 `--subscribe-seconds 65` 会占用一个基础行情订阅，正常退出前会申请退订。`--history 2026-12-07 2026-12-11` 会查询前复权日线，可能占用历史额度。中途退出时未满足最短订阅时间，网关可能延后释放额度。要查看完整的模拟下单、修改、部分成交及撤单流程，可运行 `python -m pytest tests/python/test_simulated_gateway.py -q`。测试只使用临时端口和构造的账户数据。
+
 ### 集成 NautilusTrader
 
+下面的代码会启动节点并读取模拟账户，需先登录本机 OpenD。仅接行情时，省略 `exec_clients` 和 `add_exec_client_factory`。
+
 ```python
+import asyncio
+
 from nautilus_trader.config import InstrumentProviderConfig, TradingNodeConfig
 from nautilus_trader.live.node import TradingNode
 from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
@@ -123,11 +138,14 @@ config = TradingNodeConfig(
     },
 )
 
-node = TradingNode(config=config)
-node.add_data_client_factory("FUTU", FutuLiveDataClientFactory)
-node.add_exec_client_factory("FUTU", FutuLiveExecClientFactory)
-node.build()
-node.run()
+node = TradingNode(config=config, loop=asyncio.new_event_loop())
+try:
+    node.add_data_client_factory("FUTU", FutuLiveDataClientFactory)
+    node.add_exec_client_factory("FUTU", FutuLiveExecClientFactory)
+    node.build()
+    node.run()
+finally:
+    node.dispose()
 ```
 
 品种 ID 使用交易所作为 venue（`00700.HKEX`、`AAPL.NASDAQ`、`600519.SSE`），
@@ -206,20 +224,17 @@ exec_config = FutuExecClientConfig(trd_env=0, trd_market=2)
 
 ### 直接使用 Rust 客户端
 
+下例只查询快照。带有明确选择开关的历史查询及推送示例见 `examples/live_market_data.py`。
+
 ```python
 from futu_opend_nt._rust import PyFutuClient
 
 client = PyFutuClient()
-client.connect("127.0.0.1", 11111, "nautilus", 100)
-
-quotes = client.get_security_snapshot([(1, "00700")])   # 含 bid/ask
-bars = client.get_history_kl(1, "00700", rehab_type=1, kl_type=2,
-                             begin_time="2025-01-01", end_time="2025-12-31")  # 自动分页
-
-channel = client.start_push([3013])                       # 盘口推送
-client.subscribe([(1, "00700")], [2], True)
-msg = client.poll_push(channel, 1000)                     # 断线时抛 ConnectionError
-client.disconnect()
+try:
+    client.connect("127.0.0.1", 11111, "futu_opend_nt_example", 100)
+    quotes = client.get_security_snapshot([(1, "00700")])
+finally:
+    client.disconnect()
 ```
 
 ## 行情与连接诊断（尚未发布）
@@ -624,9 +639,9 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 
 # Python 测试 / lint
-pytest tests/python -v
-ruff check futu_opend_nt tests scripts
-mypy futu_opend_nt scripts/check_dist.py
+python -m pytest tests/python tests/packaging -q
+ruff check futu_opend_nt tests scripts examples
+mypy futu_opend_nt scripts examples
 
 # 从 proto 重新生成 Rust 类型（需要 protoc）
 cargo build --features regenerate-protos

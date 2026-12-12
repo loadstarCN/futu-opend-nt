@@ -23,6 +23,10 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="futu-wheel-") as name:
         temp = Path(name)
         shutil.copy2(ROOT / "pyproject.toml", temp)
+        shutil.copytree(
+            ROOT / "examples", temp / "examples", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        (temp / "examples/__init__.py").touch()
         for folder in ("python", "integration"):
             shutil.copytree(
                 ROOT / "tests" / folder, temp / "tests" / folder,
