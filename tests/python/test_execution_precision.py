@@ -84,6 +84,39 @@ def test_order_fractions_timestamps_and_market_local_updates(h):
     assert report.ts_last == TS + 10**9
 
 
+@pytest.mark.parametrize("average", [None, 0, -1, float("nan"), float("inf"), True])
+def test_snapshot_cannot_infer_an_execution_without_a_confirmed_average(h, average):
+    row = dict(order(h), order_status=10, fill_avg_price=average)
+    with pytest.raises(ValueError, match="average execution"):
+        parse_futu_order_to_report(row, ACCOUNT_ID, US_INSTRUMENT)
+
+
+@pytest.mark.parametrize("values", [
+    {"qty": 0}, {"fill_qty": 10}, {"order_status": 11}, {"order_status": 14, "fill_qty": 0},
+    {"order_status": 15}, {"order_status": 3}, {"order_status": 10, "fill_qty": 4.41},
+    {"order_status": 12, "fill_qty": None}, {"order_status": -1}, {"order_status": 80},
+    {"order_type": 999}, {"time_in_force": 9},
+])
+def test_snapshot_refuses_ambiguous_constraints_and_contradictory_fills(h, values):
+    with pytest.raises(ValueError, match="OpenD"):
+        parse_futu_order_to_report(dict(order(h), **values), ACCOUNT_ID, US_INSTRUMENT)
+
+
+def test_unfilled_order_does_not_report_stale_average(h):
+    row = dict(order(h), fill_qty=0)
+    assert parse_futu_order_to_report(row, ACCOUNT_ID, US_INSTRUMENT).avg_px is None
+
+
+@pytest.mark.parametrize("side", [-1, 2, None, True])
+def test_nonzero_position_with_unknown_side_is_not_a_long_position(side):
+    row = {"code": "AAPL", "sec_market": 2, "qty": 123, "position_side": side}
+    with pytest.raises(ValueError, match="position side"):
+        parse_futu_position_to_report(row, ACCOUNT_ID, US_INSTRUMENT)
+    row["qty"] = 0.0
+    report = parse_futu_position_to_report(row, ACCOUNT_ID, US_INSTRUMENT)
+    assert report.position_side == PositionSide.FLAT
+
+
 def test_local_labels_participate_in_order_and_fill_history_time_filters(h):
     current = datetime.fromtimestamp(SECONDS, UTC).replace(microsecond=123000)
     h.rust.get_history_order_fill_list.return_value = [fill(h)]

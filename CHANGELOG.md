@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reject ambiguous position sides, contradictory order totals, unknown order constraints and missing execution averages during reconciliation. Keep new submissions disabled until a complete reconnect snapshot is available.
 - Add an explicit `doctor --paper-check HK|US` probe. Verify a unique simulated stock account across a reconnect, convert its balances and individual reports, and print counts without identifiers or amounts.
 - Settle local pending order states on pre-dispatch task cancellation. Keep read-only confirmation active when a task is canceled during a write or the first lookup after a timeout.
 - Refresh current orders, fills, balances and positions on native session recovery, and request fresh records when resolving a missing response. Coalesce concurrent report refreshes by session, endpoint and market. Report commands also accept a boolean `refresh_cache` parameter.

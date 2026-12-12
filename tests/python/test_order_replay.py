@@ -117,12 +117,12 @@ def test_failed_event_is_retryable(h):
 
 def test_pending_cancellation_is_still_open_until_broker_confirms(h):
     h.rust.get_order_list.return_value = [
-        h.order_push(order_id=k, status=s)["order"]
-        for k, s in [
-            (1, FUTU_ORDER_STATUS_CANCELLING_PART),
-            (2, FUTU_ORDER_STATUS_CANCELLING_ALL),
-            (3, FUTU_ORDER_STATUS_CANCELLED_ALL),
-            (4, FUTU_ORDER_STATUS_CANCELLED_PART),
+        h.order_push(order_id=k, status=s, fill_qty=filled, fill_avg_price=298.0 if filled else 0.0)["order"]
+        for k, s, filled in [
+            (1, FUTU_ORDER_STATUS_CANCELLING_PART, 40),
+            (2, FUTU_ORDER_STATUS_CANCELLING_ALL, 0),
+            (3, FUTU_ORDER_STATUS_CANCELLED_ALL, 0),
+            (4, FUTU_ORDER_STATUS_CANCELLED_PART, 40),
         ]
     ]
     rows = h.run(

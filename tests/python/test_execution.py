@@ -779,6 +779,37 @@ def _account(**kwargs):
 
 
 class TestSessionSafety:
+    @pytest.mark.parametrize("missing", ["average", "position_side", "filled_quantity"])
+    def test_only_a_complete_followup_snapshot_can_resume_trading(self, h, missing):
+        h.rust.connection_generation.return_value = 7
+        h.rust.get_acc_list.return_value = [_account()]
+        h.rust.get_funds.return_value = {"cash": 100.0}
+        row = h.order_push(status=10, fill_qty=40, fill_avg_price=290.0)["order"]
+        position = {"code": "00700", "sec_market": 1, "qty": 40, "position_side": 0}
+        h.rust.get_order_list.return_value = [row]
+        h.rust.get_position_list.return_value = [position]
+        if missing == "average":
+            row["fill_avg_price"] = None
+        elif missing == "filled_quantity":
+            row["fill_qty"] = 0
+        else:
+            position["position_side"] = -1
+        reports = []
+        h.msgbus.register(endpoint="ExecEngine.reconcile_execution_mass_status", handler=reports.append)
+        with pytest.raises(RuntimeError, match="Incomplete reconciliation"):
+            h.run(h.client._restore_session())
+        assert h.client._recovering and h.client._restored_generation != 7 and not reports
+        local = h.add_limit_order(submitted=False)
+        h.run(h.client._submit_order(SimpleNamespace(order=local)))
+        h.rust.place_order.assert_not_called()
+        assert local.status == OrderStatus.REJECTED
+
+        row.update(fill_qty=40, fill_avg_price=290.0)
+        position["position_side"] = 0
+        h.run(h.client._restore_session())
+        assert not h.client._recovering and h.client._restored_generation == 7 and len(reports) == 1
+        h.rust.get_order_fill_list.assert_not_called()
+
     @pytest.mark.parametrize("accounts", [
         [], [_account(trd_env=1)], [_account(acc_status=1)], [_account(trd_market_auth_list=[2])],
         [_account(acc_id=321)], [_account(acc_type=2)],

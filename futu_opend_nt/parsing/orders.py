@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from decimal import Decimal
 from hashlib import blake2s
 from typing import Any
@@ -383,14 +384,20 @@ def _trigger_fields(order: dict[str, Any], instrument: Instrument | None) -> dic
         trail_type = order.get("trail_type")
         trail_value = order.get("trail_value")
         if trail_value is not None:
+            if not math.isfinite(trail_value) or trail_value <= 0:
+                raise ValueError("Invalid OpenD trailing offset")
             if trail_type == FUTU_TRAIL_TYPE_RATIO:
-                fields["trailing_offset"] = Decimal(str(trail_value * 100))
+                fields["trailing_offset"] = Decimal(str(trail_value)) * 100
                 fields["trailing_offset_type"] = TrailingOffsetType.BASIS_POINTS
-            else:
+            elif trail_type == FUTU_TRAIL_TYPE_AMOUNT:
                 fields["trailing_offset"] = Decimal(str(trail_value))
                 fields["trailing_offset_type"] = TrailingOffsetType.PRICE
+            else:
+                raise ValueError("Unknown OpenD trailing offset type")
         spread = order.get("trail_spread")
         if spread is not None:
+            if not math.isfinite(spread) or spread < 0:
+                raise ValueError("Invalid OpenD trailing spread")
             fields["limit_offset"] = Decimal(str(spread))
     return fields
 
@@ -464,6 +471,10 @@ def parse_futu_order_to_report(
     elif instrument_id is None:
         instrument_id = futu_security_to_instrument_id(sec_market_to_qot_market(order.get("sec_market")), order["code"])
 
+    if order["order_type"] not in _FUTU_TO_NAUTILUS_ORDER_TYPE:
+        raise ValueError("Unknown OpenD order type in snapshot")
+    if order.get("time_in_force") not in (None, FUTU_TIF_DAY, FUTU_TIF_GTC):
+        raise ValueError("Unknown OpenD time in force in snapshot")
     order_side = futu_trd_side_to_nautilus(order["trd_side"])
     order_type = futu_order_type_to_nautilus(order["order_type"])
     order_status = futu_order_status_to_nautilus(order["order_status"])
@@ -471,11 +482,29 @@ def parse_futu_order_to_report(
 
     qty = make_qty(order["qty"], instrument)
     busted = order["order_status"] == FUTU_ORDER_STATUS_FILL_CANCELLED
-    filled_qty = make_qty(0 if busted else order.get("fill_qty") or 0.0, instrument)
+    filled_qty = make_qty(0 if busted else order.get("fill_qty"), instrument)
+    status = order["order_status"]
+    if order_status == OrderStatus.INITIALIZED and status != FUTU_ORDER_STATUS_UNSUBMITTED:
+        raise ValueError("Unknown OpenD order status in snapshot")
+    if (
+        qty <= 0 or filled_qty > qty
+        or (status == FUTU_ORDER_STATUS_FILLED_ALL and filled_qty != qty)
+        or (status in (FUTU_ORDER_STATUS_FILLED_PART, FUTU_ORDER_STATUS_CANCELLED_PART,
+                       FUTU_ORDER_STATUS_CANCELLING_PART) and not 0 < filled_qty < qty)
+        or (status in (FUTU_ORDER_STATUS_CANCELLED_ALL, FUTU_ORDER_STATUS_DELETED,
+                       FUTU_ORDER_STATUS_FAILED, FUTU_ORDER_STATUS_SUBMIT_FAILED) and filled_qty > 0)
+    ):
+        raise ValueError("Inconsistent OpenD order and fill quantities")
     limit = order.get("price")
-    avg = None if busted else order.get("fill_avg_price")
+    # Nautilus can infer a missing execution from this report. Never let an
+    # order's limit or last price stand in for an unknown execution price.
+    avg = order.get("fill_avg_price") if filled_qty > 0 else None
+    if filled_qty > 0 and (
+        avg is None or type(avg) not in (int, float) or not math.isfinite(avg) or (not combo and avg <= 0)
+    ):
+        raise ValueError("Missing or invalid OpenD average execution price")
     price = make_price(limit, instrument) if limit or (combo and limit is not None) else None
-    avg_px = Decimal(str(avg)) if avg or (combo and filled_qty > 0 and avg is not None) else None
+    avg_px = Decimal(str(avg)) if avg is not None else None
 
     ts_accepted = event_time_ns(order, instrument_id, 0, "create_")
     ts_last = event_time_ns(order, instrument_id, ts_accepted, "update_")
@@ -574,8 +603,12 @@ def parse_futu_position_to_report(
 
     qty = position["qty"]
     position_side_int = position.get("position_side", FUTU_POSITION_SIDE_LONG)
+    if type(qty) not in (int, float) or not math.isfinite(qty):
+        raise ValueError("Invalid OpenD position quantity")
     if qty == 0:
         position_side = PositionSide.FLAT
+    elif type(position_side_int) is not int or position_side_int not in (FUTU_POSITION_SIDE_LONG, FUTU_POSITION_SIDE_SHORT):
+        raise ValueError("Unknown OpenD position side")
     elif position_side_int == FUTU_POSITION_SIDE_SHORT or qty < 0:
         position_side = PositionSide.SHORT
     else:
