@@ -20,9 +20,9 @@ jobs:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check
-      - run: cargo test
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo check --locked
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
   python-lint:
     name: Python Lint (ruff)
@@ -33,7 +33,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install ruff
-      - run: ruff check futu_opend_nt tests
+      - run: ruff check futu_opend_nt tests scripts
 
   python-test:
     name: Python Tests (${{ matrix.python-version }}, ${{ matrix.nautilus }})
@@ -55,10 +55,18 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: |
+      - name: Test installed wheel outside the checkout
+        run: |
           python -m venv .venv
           source .venv/bin/activate
-          pip install maturin pytest 'pycryptodome>=3.20' 'nautilus_trader${{ matrix.nautilus }}'
-          maturin develop
-          pytest tests/python -v
+          python -m pip install 'maturin>=1,<2' pytest 'pycryptodome>=3.20' 'nautilus_trader${{ matrix.nautilus }}'
+          maturin build --locked --out dist -i python
+          python scripts/check_dist.py dist --python "${{ matrix.python-version }}"
+          python -m pip install --no-deps dist/*.whl
+          python -m pip check
+          test_dir="$(mktemp -d)"
+          cp -R tests pyproject.toml "$test_dir/"
+          cd "$test_dir"
+          python -I -c 'from futu_opend_nt import _rust, __version__; from importlib.metadata import version; assert __version__ == version("futu-opend-nt")'
           futu-opend-nt doctor --help
+          python -m pytest tests/python -v

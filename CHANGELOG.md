@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Test installed wheels outside the checkout, lock the Rust dependency graph and check wheel ABIs, package contents and version tags before publishing.
 - Clean up late connections and push registrations when startup is cancelled. Serialize the next connection attempt with any in-progress disconnect.
 - Include writer contention and socket writes in the request deadline. Close a partially written connection and interrupt pending reads on explicit disconnect. A slow reply alone leaves the transport available.
 - Preserve push order across protocols on each consumer. Release stopped consumers independently and discard stale queues on reconnect. End the session on queue overflow so recovery can reconcile execution state.

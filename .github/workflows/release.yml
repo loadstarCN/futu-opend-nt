@@ -45,8 +45,12 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
-          args: --release --out dist -i python3.12 -i python3.13 -i python3.14
+          args: --locked --release --out dist -i python3.12 -i python3.13 -i python3.14
           manylinux: auto
+
+      - name: Check CPython wheels and release version
+        shell: bash
+        run: python scripts/check_dist.py dist --tag "$GITHUB_REF_NAME"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -58,11 +62,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
       - name: Build sdist
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
           args: --out dist
+      - name: Check source archive and release version
+        run: python scripts/check_dist.py dist --source --tag "$GITHUB_REF_NAME"
       - uses: actions/upload-artifact@v4
         with:
           name: sdist

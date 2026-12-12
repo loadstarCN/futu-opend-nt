@@ -360,6 +360,8 @@ futu-opend-nt/
 
 ## 开发
 
+从 0.7.0 到 1.0 的候选迭代、兼容性矩阵和待验证项见[验收清单](https://github.com/loadstarCN/futu-opend-nt/blob/main/docs/1.0-readiness.md)。适配器负责协议转换、数据映射与会话恢复。策略、仓位管理和风险预算由上层处理。
+
 ```bash
 # 创建并激活虚拟环境
 python -m venv .venv
@@ -372,15 +374,16 @@ source .venv/bin/activate
 pip install -r requirements-dev.txt
 
 # 开发模式构建（自动编译 Rust 并安装 Python 包）
-maturin develop
+maturin develop --locked
 
 # Rust 测试 / lint
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 
 # Python 测试 / lint
 pytest tests/python -v
-ruff check futu_opend_nt tests
+ruff check futu_opend_nt tests scripts
+mypy futu_opend_nt scripts/check_dist.py
 
 # 从 proto 重新生成 Rust 类型（需要 protoc）
 cargo build --features regenerate-protos
