@@ -33,6 +33,7 @@ _STREAMS = {FUTU_SUB_TYPE_TICKER, FUTU_SUB_TYPE_ORDER_BOOK, FUTU_SUB_TYPE_KL_1MI
 _SECOND = 1_000_000_000
 _MINUTE = 60 * _SECOND
 _MIN_SECONDS = 65
+_MAX_GAP = 30 * _SECOND
 
 
 @dataclass
@@ -47,24 +48,36 @@ class Evidence:
     closes: int = 0
     rollover: bool = False
     invalid: bool = False
-    _first: dict = field(default_factory=dict)
-    _advanced: set = field(default_factory=set)
+    _last: dict = field(default_factory=dict)
+    _gaps: dict = field(default_factory=dict)
     _partial: tuple | None = None
     _revised: int = 0
     _closed: int = 0
 
+    def _advance(self, kind, timestamp, key, now):
+        # Identical snapshots and late duplicates cannot keep a stream alive.
+        previous, received, value = self._last.get(kind, (0, self.started, None))
+        if timestamp <= previous or key == value:
+            return
+        self._gaps[kind] = max(self._gaps.get(kind, 0), now - received)
+        self._last[kind] = timestamp, now, key
+
     def handle(self, item):
+        now = time_ns()
         if isinstance(item, FutuBarUpdate):
             item = item.bar
         if isinstance(item, Bar):
             if item.bar_type != self.bar_type or item.ts_event < self.started - _MINUTE:
                 return
-            if item.ts_event > time_ns() + 2 * _SECOND:
+            if item.ts_event > now + 2 * _SECOND:
                 self.invalid = True
                 return
             value = (item.ts_event, item.open, item.high, item.low, item.close, item.volume)
             if item.is_revision:
                 self.updates += 1
+                if now - item.ts_event <= _MINUTE:
+                    # Revisions within the same minute share a bar timestamp.
+                    self._advance(Bar, now, value, now)
                 if self._partial and self._partial[0] == item.ts_event and self._partial != value:
                     self._revised = item.ts_event
                 if self._closed and item.ts_event == self._closed + _MINUTE and self._revised == self._closed:
@@ -77,8 +90,7 @@ class Evidence:
             return
         if not isinstance(item, (QuoteTick, TradeTick)) or item.instrument_id != self.bar_type.instrument_id:
             return
-        now = time_ns()
-        if item.ts_event < self.started or not -2 * _SECOND <= now - item.ts_event <= 30 * _SECOND:
+        if item.ts_event < self.started or not -2 * _SECOND <= now - item.ts_event <= _MAX_GAP:
             return
         if isinstance(item, TradeTick):
             self.trades += 1
@@ -86,16 +98,22 @@ class Evidence:
         else:
             self.quotes += 1
             key = (item.bid_price, item.ask_price, item.bid_size, item.ask_size)
-        first, received, original = self._first.setdefault(type(item), (item.ts_event, now, key))
-        if item.ts_event > first and now - received >= _SECOND and key != original:
-            self._advanced.add(type(item))
+        self._advance(type(item), item.ts_event, key, now)
 
     def summary(self):
+        now = time_ns()
+        streams = {"trades": TradeTick, "book": QuoteTick, "bars": Bar}
+        gaps = {
+            name: max(self._gaps[kind], now - self._last[kind][1]) if kind in self._last else now - self.started
+            for name, kind in streams.items()
+        }
+        active = {name: kind in self._last and gaps[name] <= _MAX_GAP for name, kind in streams.items()}
         return dict(
             trades=self.trades, quotes=self.quotes, updates=self.updates, closes=self.closes,
-            continuous_trades=TradeTick in self._advanced, changing_book=QuoteTick in self._advanced,
+            continuous_trades=active["trades"], changing_book=active["book"], continuous_bars=active["bars"],
+            max_gap_seconds={name: gap / _SECOND for name, gap in gaps.items()},
             revised_then_closed=self.rollover, consistent_bars=not self.invalid,
-            passed=len(self._advanced) == 2 and self.rollover and not self.invalid,
+            passed=all(active.values()) and self.rollover and not self.invalid,
         )
 
 
@@ -126,12 +144,12 @@ async def check(args, report):
     clock = LiveClock()
     bus = MessageBus(trader_id=TraderId("CHECK-001"), clock=clock)
     cache = Cache()
-    sample = Evidence(bar_type)
+    sample = None
 
     def receive(data):
         if isinstance(data, Instrument):
             cache.add_instrument(data)
-        else:
+        elif sample is not None:
             sample.handle(data)
 
     bus.register(endpoint="DataEngine.process", handler=receive)
@@ -165,12 +183,13 @@ async def check(args, report):
         generation = raw.connection_generation()
         report["stage"] = "subscribe"
         started = True
+        # Include an immediate first bar push, even before subscribe returns.
+        sample = Evidence(bar_type)
         await client._subscribe_trade_ticks(iid)
         await client._subscribe_quote_ticks(iid)
         await client._subscribe_bars(bar_type)
         for name in ("initial", "restored"):
             report["stage"] = name
-            sample = Evidence(bar_type)
             await _observe(args.seconds)
             report[name] = sample.summary()
             if raw.connection_generation() != generation or not raw.is_connected():
@@ -190,6 +209,7 @@ async def check(args, report):
                 if _owned(await asyncio.to_thread(raw.get_sub_info, False), security):
                     return
                 await asyncio.to_thread(raw.disconnect)
+                sample = Evidence(bar_type)
                 generation += 1
                 async with asyncio.timeout(25):
                     while client._restored_generation != generation or not raw.is_connected():
