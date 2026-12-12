@@ -1,0 +1,108 @@
+"""OpenD query windows, per-account throttling and reconciliation helpers."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from collections.abc import Iterator
+from datetime import UTC, datetime, time, timedelta
+from time import monotonic
+from zoneinfo import ZoneInfo
+
+from futu_opend_nt.constants import (
+    FUTU_FILL_STATUS_CANCELLED,
+    FUTU_ORDER_STATUS_ACTIVE,
+    FUTU_TRD_MARKET_CN,
+    FUTU_TRD_MARKET_HK,
+    FUTU_TRD_MARKET_HKCC,
+    FUTU_TRD_MARKET_US,
+)
+
+_MARKET_ZONE = {
+    FUTU_TRD_MARKET_HK: "Asia/Hong_Kong",
+    FUTU_TRD_MARKET_US: "America/New_York",
+    FUTU_TRD_MARKET_CN: "Asia/Shanghai",
+    FUTU_TRD_MARKET_HKCC: "Asia/Shanghai",
+}
+
+
+class TradeQueryLimit:
+    """The history and order fee APIs each allow ten requests per account in 30 seconds."""
+
+    def __init__(self) -> None:
+        self._calls: dict[tuple[int, str], deque[float]] = {}
+
+    async def acquire(self, account: int, method: str) -> None:
+        calls = self._calls.setdefault((account, method), deque())
+        while True:
+            now = monotonic()
+            while calls and now - calls[0] >= 30:
+                calls.popleft()
+            # One event loop owns this client. Reserve before yielding to I/O.
+            if len(calls) < 10:
+                calls.append(now)
+                return
+            await asyncio.sleep(30 - (now - calls[0]))
+
+
+def _utc(value: datetime) -> datetime:
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def trade_history_bounds(
+    start: datetime | None,
+    end: datetime | None,
+    now: datetime,
+) -> tuple[datetime | None, datetime | None]:
+    """Resolve defaults once, before querying any market or filtering its results."""
+    if start is None and end is None:
+        return None, None
+    until = _utc(end or now)
+    since = _utc(start) if start is not None else until - timedelta(days=90)
+    if since > until:
+        raise ValueError("Trade history start is after end")
+    return since, until
+
+
+def trade_history_windows(
+    market: int,
+    start: datetime | None,
+    end: datetime | None,
+    now: datetime,
+) -> Iterator[tuple[str, str]]:
+    """Bound the wire queries to 90 local calendar days at a time.
+
+    Use complete local days to cover millisecond truncation and US DST folds.
+    Callers apply the exact inclusive time bounds to the returned epoch timestamps.
+    """
+    start_utc, end_utc = trade_history_bounds(start, end, now)
+    if start_utc is None or end_utc is None:
+        return
+    if market not in _MARKET_ZONE:
+        raise ValueError(f"No market timezone for OpenD trade history on market {market}")
+    tz = ZoneInfo(_MARKET_ZONE[market])
+    day = start_utc.astimezone(tz).date()
+    final_day = end_utc.astimezone(tz).date()
+    while day <= final_day:
+        last = min(day + timedelta(days=89), final_day)
+        begin = datetime.combine(day, time.min)
+        finish = datetime.combine(last, time.max)
+        yield begin.isoformat(" ", timespec="milliseconds"), finish.isoformat(" ", timespec="milliseconds")
+        day = last + timedelta(days=1)
+
+
+def order_progress(row: dict) -> tuple[float, float, bool]:
+    """A stale order snapshot must not reduce the broker's cumulative fill."""
+    return (
+        row.get("fill_qty") or 0,
+        row.get("update_timestamp") or row.get("create_timestamp") or 0,
+        row.get("order_status") is not None and row["order_status"] not in FUTU_ORDER_STATUS_ACTIVE,
+    )
+
+
+def fill_revision(row: dict) -> tuple[float, bool]:
+    """A cancellation wins a timestamp tie, even when seen on another query."""
+    return (
+        row.get("update_timestamp") or row.get("create_timestamp") or 0,
+        row.get("status") == FUTU_FILL_STATUS_CANCELLED,
+    )

@@ -12,6 +12,19 @@ const PROTO_TRD_GET_MAX_TRD_QTYS: u32 = 2111;
 const PROTO_TRD_GET_MARGIN_RATIO: u32 = 2223;
 const PROTO_TRD_GET_ORDER_FEE: u32 = 2225;
 
+// A missing or misrouted reply must not look like an empty account during reconciliation.
+fn validate_account(
+    header: Option<&crate::generated::trd_common::TrdHeader>,
+    trd_env: i32,
+    acc_id: u64,
+) -> Result<(), TradeError> {
+    match header {
+        Some(h) if h.acc_id == acc_id && h.trd_env == trd_env => Ok(()),
+        Some(_) => Err(TradeError::Decode("response account or environment mismatch".into())),
+        None => Err(TradeError::Decode("missing trade response payload".into())),
+    }
+}
+
 /// Get the order list.
 pub async fn get_order_list(
     client: &FutuClient,
@@ -47,6 +60,7 @@ pub async fn get_order_list(
         });
     }
 
+    validate_account(response.s2c.as_ref().map(|data| &data.header), trd_env, acc_id)?;
     Ok(response)
 }
 
@@ -85,6 +99,7 @@ pub async fn get_order_fill_list(
         });
     }
 
+    validate_account(response.s2c.as_ref().map(|data| &data.header), trd_env, acc_id)?;
     Ok(response)
 }
 
@@ -123,6 +138,7 @@ pub async fn get_position_list(
         });
     }
 
+    validate_account(response.s2c.as_ref().map(|data| &data.header), trd_env, acc_id)?;
     Ok(response)
 }
 
@@ -161,6 +177,7 @@ pub async fn get_funds(
         });
     }
 
+    validate_account(response.s2c.as_ref().map(|data| &data.header), trd_env, acc_id)?;
     Ok(response)
 }
 
@@ -201,6 +218,7 @@ pub async fn get_history_order_list(
         });
     }
 
+    validate_account(response.s2c.as_ref().map(|data| &data.header), trd_env, acc_id)?;
     Ok(response)
 }
 
@@ -239,6 +257,7 @@ pub async fn get_history_order_fill_list(
         });
     }
 
+    validate_account(response.s2c.as_ref().map(|data| &data.header), trd_env, acc_id)?;
     Ok(response)
 }
 
@@ -363,6 +382,7 @@ pub async fn get_order_fee(
         });
     }
 
+    validate_account(response.s2c.as_ref().map(|data| &data.header), trd_env, acc_id)?;
     Ok(response)
 }
 

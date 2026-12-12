@@ -23,6 +23,26 @@ fn submit_error(error: crate::trade::TradeError) -> PyErr {
     }
 }
 
+/// The history endpoints use market-local timestamps and optional security codes.
+/// Preserve the original unfiltered low-level call when neither bound is supplied.
+fn history_filter(
+    begin_time: Option<String>,
+    end_time: Option<String>,
+    codes: Option<Vec<String>>,
+) -> PyResult<crate::generated::trd_common::TrdFilterConditions> {
+    match (&begin_time, &end_time) {
+        (None, None) => {}
+        (Some(begin), Some(end)) if !begin.is_empty() && begin <= end => {}
+        _ => return Err(PyValueError::new_err("Expected begin_time and end_time in chronological order")),
+    }
+    Ok(crate::generated::trd_common::TrdFilterConditions {
+        code_list: codes.unwrap_or_default(),
+        begin_time,
+        end_time,
+        ..Default::default()
+    })
+}
+
 type PushMessage = (u32, Vec<u8>);
 type PushSender = mpsc::UnboundedSender<PushMessage>;
 type PushReceiver = Arc<Mutex<mpsc::UnboundedReceiver<PushMessage>>>;
@@ -736,22 +756,8 @@ impl PyFutuClient {
 
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
-            for fill in s2c.order_fill_list {
-                let dict = pyo3::types::PyDict::new(py);
-                dict.set_item("trd_side", fill.trd_side)?;
-                dict.set_item("fill_id", fill.fill_id)?;
-                dict.set_item("fill_id_ex", &fill.fill_id_ex)?;
-                dict.set_item("order_id", fill.order_id)?;
-                dict.set_item("order_id_ex", fill.order_id_ex.as_deref())?;
-                dict.set_item("code", &fill.code)?;
-                dict.set_item("name", &fill.name)?;
-                dict.set_item("qty", fill.qty)?;
-                dict.set_item("price", fill.price)?;
-                dict.set_item("create_time", &fill.create_time)?;
-                dict.set_item("create_timestamp", fill.create_timestamp)?;
-                dict.set_item("update_timestamp", fill.update_timestamp)?;
-                dict.set_item("sec_market", fill.sec_market)?;
-                dict.set_item("status", fill.status)?;
+            for fill in &s2c.order_fill_list {
+                let dict = super::push_decode::fill_to_dict(py, fill)?;
                 result.push(dict.into_any().unbind());
             }
         }
@@ -1232,7 +1238,8 @@ impl PyFutuClient {
     // ── Trade: get_history_order_list ──────────────────────────────────
     /// Get historical order list.
     /// Returns list of dicts with order details.
-    #[pyo3(signature = (trd_env, acc_id, trd_market, filter_status_list=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (trd_env, acc_id, trd_market, filter_status_list=None, *, begin_time=None, end_time=None, codes=None))]
     fn get_history_order_list(
         &self,
         py: Python<'_>,
@@ -1240,14 +1247,18 @@ impl PyFutuClient {
         acc_id: u64,
         trd_market: i32,
         filter_status_list: Option<Vec<i32>>,
+        begin_time: Option<String>,
+        end_time: Option<String>,
+        codes: Option<Vec<String>>,
     ) -> PyResult<Vec<Py<PyAny>>> {
+        let filter = history_filter(begin_time, end_time, codes)?;
         let client = self.get_client()?;
         let client = &*client;
 
         let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_history_order_list(
-                    client, trd_env, acc_id, trd_market, None,
+                    client, trd_env, acc_id, trd_market, Some(filter),
                     filter_status_list.unwrap_or_default(),
                 ).await
             }).map_err(|e| e.to_string())
@@ -1266,42 +1277,34 @@ impl PyFutuClient {
     // ── Trade: get_history_order_fill_list ───────────────────────────────
     /// Get historical order fill list.
     /// Returns list of dicts with fill details.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (trd_env, acc_id, trd_market, *, begin_time=None, end_time=None, codes=None))]
     fn get_history_order_fill_list(
         &self,
         py: Python<'_>,
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
+        begin_time: Option<String>,
+        end_time: Option<String>,
+        codes: Option<Vec<String>>,
     ) -> PyResult<Vec<Py<PyAny>>> {
+        let filter = history_filter(begin_time, end_time, codes)?;
         let client = self.get_client()?;
         let client = &*client;
 
         let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_history_order_fill_list(
-                    client, trd_env, acc_id, trd_market, None,
+                    client, trd_env, acc_id, trd_market, Some(filter),
                 ).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get history order fill list failed: {}", e)))?;
 
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
-            for fill in s2c.order_fill_list {
-                let dict = pyo3::types::PyDict::new(py);
-                dict.set_item("trd_side", fill.trd_side)?;
-                dict.set_item("fill_id", fill.fill_id)?;
-                dict.set_item("fill_id_ex", &fill.fill_id_ex)?;
-                dict.set_item("order_id", fill.order_id)?;
-                dict.set_item("order_id_ex", fill.order_id_ex.as_deref())?;
-                dict.set_item("code", &fill.code)?;
-                dict.set_item("name", &fill.name)?;
-                dict.set_item("qty", fill.qty)?;
-                dict.set_item("price", fill.price)?;
-                dict.set_item("create_time", &fill.create_time)?;
-                dict.set_item("create_timestamp", fill.create_timestamp)?;
-                dict.set_item("update_timestamp", fill.update_timestamp)?;
-                dict.set_item("sec_market", fill.sec_market)?;
-                dict.set_item("status", fill.status)?;
+            for fill in &s2c.order_fill_list {
+                let dict = super::push_decode::fill_to_dict(py, fill)?;
                 result.push(dict.into_any().unbind());
             }
         }

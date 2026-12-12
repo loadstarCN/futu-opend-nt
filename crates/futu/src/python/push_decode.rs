@@ -210,7 +210,18 @@ fn decode_trd_fill(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     dict.set_item("trd_env", s2c.header.trd_env)?;
     dict.set_item("acc_id", s2c.header.acc_id)?;
 
-    let f = &s2c.order_fill;
+    let fill_dict = fill_to_dict(py, &s2c.order_fill)?;
+    // Older push consumers receive zero for an absent update time.
+    fill_dict.set_item("update_timestamp", s2c.order_fill.update_timestamp.unwrap_or_default())?;
+    dict.set_item("fill", fill_dict)?;
+    Ok(dict.into_any().unbind())
+}
+
+/// Decode the same execution fields for today's deals, history and live pushes.
+pub(super) fn fill_to_dict<'py>(
+    py: Python<'py>,
+    f: &crate::generated::trd_common::OrderFill,
+) -> PyResult<Bound<'py, PyDict>> {
     let fill_dict = PyDict::new(py);
     fill_dict.set_item("trd_side", f.trd_side)?;
     fill_dict.set_item("fill_id", f.fill_id)?;
@@ -222,13 +233,14 @@ fn decode_trd_fill(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     fill_dict.set_item("qty", f.qty)?;
     fill_dict.set_item("price", f.price)?;
     fill_dict.set_item("sec_market", f.sec_market)?;
+    fill_dict.set_item("create_time", &f.create_time)?;
+    fill_dict.set_item("trd_market", f.trd_market)?;
     fill_dict.set_item("create_timestamp", f.create_timestamp)?;
     fill_dict.set_item("counter_broker_id", f.counter_broker_id.unwrap_or_default())?;
     fill_dict.set_item("counter_broker_name", f.counter_broker_name.clone().unwrap_or_default())?;
-    fill_dict.set_item("update_timestamp", f.update_timestamp.unwrap_or(0.0))?;
+    fill_dict.set_item("update_timestamp", f.update_timestamp)?;
     fill_dict.set_item("status", f.status)?;
-    dict.set_item("fill", fill_dict)?;
-    Ok(dict.into_any().unbind())
+    Ok(fill_dict)
 }
 
 /// Decode an OpenD `Notify` (1003) push: gateway events, connection status,

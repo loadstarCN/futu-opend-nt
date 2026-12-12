@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from datetime import datetime
 from decimal import Decimal
 from math import isfinite
 from time import monotonic
@@ -95,6 +96,13 @@ from futu_opend_nt.parsing.orders import (
     qot_market_to_currency,
     sec_market_to_qot_market,
     venue_id_value,
+)
+from futu_opend_nt.trade_queries import (
+    TradeQueryLimit,
+    fill_revision,
+    order_progress,
+    trade_history_bounds,
+    trade_history_windows,
 )
 
 _EXEC_PUSH_PROTOS = [FUTU_PROTO_TRD_ORDER, FUTU_PROTO_TRD_FILL]
@@ -267,6 +275,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._use_async_push = hasattr(client, "poll_push_async")
         self._refresh_scheduled = False
         self._seen_fill_ids: OrderedDict[str, None] = OrderedDict()
+        self._query_limit = TradeQueryLimit()
 
     # ------------------------------------------------------------------
     # Helpers
@@ -1202,36 +1211,73 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     def _markets_for(self, instrument_id: InstrumentId | None) -> list[int]:
         if instrument_id is None:
-            return list(self._trd_market_auth_list)
+            return list(dict.fromkeys(self._trd_market_auth_list))
         return [self._trd_market_for(instrument_id)]
 
-    async def _fetch_orders(self, markets: list[int]) -> list[dict]:
+    def _check_query_account(self, env: int, account: int, market: int) -> None:
+        if (env, account) != (self._trd_env, self._acc_id) or market not in self._trd_market_auth_list:
+            raise RuntimeError("Trading account or authorized markets changed during query")
+
+    async def _query_trade_rows(
+        self,
+        market: int,
+        *,
+        fills: bool,
+        instrument_id: InstrumentId | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> list[dict]:
+        """Query current records plus any explicitly requested historical interval."""
+        account = self._acc_id
+        args = (self._trd_env, account, market)
+        current = self._client.get_order_fill_list if fills else self._client.get_order_list
+        rows: list[dict] = []
+        if start is not None or end is not None:
+            method = "get_history_order_fill_list" if fills else "get_history_order_list"
+            codes = None
+            if instrument_id is not None and not is_spread_id(instrument_id):
+                codes = [instrument_id.symbol.value]
+            for begin, finish in trade_history_windows(market, start, end, self._clock.utc_now()):
+                await self._query_limit.acquire(account, method)
+                self._check_query_account(*args)
+                batch = await asyncio.to_thread(
+                    getattr(self._client, method), *args, begin_time=begin, end_time=finish, codes=codes,
+                )
+                rows.extend(batch)
+        # Today's records may not be archived yet. Prefer current rows on an exact tie.
+        self._check_query_account(*args)
+        active = await asyncio.to_thread(current, *args)
+        self._check_query_account(*args)
+        return [*active, *rows]
+
+    async def _fetch_orders(
+        self,
+        markets: list[int],
+        *,
+        instrument_id: InstrumentId | None = None,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> list[dict]:
         snapshots: dict[str, dict] = {}
         for market in markets:
             try:
-                for order_dict in await asyncio.to_thread(
-                    self._client.get_order_list, self._trd_env, self._acc_id, market,
-                ):
-                    key = order_row_id(order_dict)
-                    if key is None:
-                        continue
-                    if is_combo_row(order_dict):
-                        if self._trd_env != FUTU_TRD_ENV_SIMULATE or not combo_ratios(order_dict):
-                            continue
-                        existing = snapshots.get(key)
-                        if existing is not None and is_combo_row(existing):
-                            # Cross-market queries can return the same order at different stages.
-                            if self._combo_progress(order_dict) > self._combo_progress(existing):
-                                snapshots[key] = order_dict
-                            continue
-                    snapshots.setdefault(key, order_dict)
+                rows = await self._query_trade_rows(
+                    market, fills=False, instrument_id=instrument_id, start=start, end=end,
+                )
+            except ValueError:
+                raise
             except Exception as e:
                 raise RuntimeError(f"Failed to query market {market} orders") from e
+            for row in rows:
+                key = order_row_id(row)
+                if key is None:
+                    continue
+                if is_combo_row(row) and (self._trd_env != FUTU_TRD_ENV_SIMULATE or not combo_ratios(row)):
+                    continue
+                existing = snapshots.get(key)
+                if existing is None or order_progress(row) > order_progress(existing):
+                    snapshots[key] = row
         return list(snapshots.values())
-
-    @staticmethod
-    def _combo_progress(row: dict) -> tuple[float, float]:
-        return row.get("fill_qty") or 0, row.get("update_timestamp") or 0
 
     def _report_id(self, row: dict, requested: InstrumentId | None) -> InstrumentId | None:
         """Resolve the actual security before attaching price/quantity precision."""
@@ -1271,9 +1317,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         return next((iid for iid in ids if self._instrument_for(iid) is not None), ids[0])
 
     @staticmethod
-    def _in_window(command, timestamp_ns: int) -> bool:
-        start = getattr(command, "start", None)
-        end = getattr(command, "end", None)
+    def _in_window(timestamp_ns: int, start: datetime | None, end: datetime | None) -> bool:
         return (
             (start is None or timestamp_ns >= dt_to_unix_nanos(start))
             and (end is None or 0 < timestamp_ns <= dt_to_unix_nanos(end))
@@ -1305,7 +1349,15 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     async def generate_order_status_reports(self, command) -> list[OrderStatusReport]:
         """Generate order status reports across the authorized markets."""
         open_only = bool(getattr(command, "open_only", False))
-        orders = await self._fetch_orders(self._markets_for(command.instrument_id))
+        start, end = trade_history_bounds(
+            getattr(command, "start", None), getattr(command, "end", None), self._clock.utc_now(),
+        )
+        orders = await self._fetch_orders(
+            self._markets_for(command.instrument_id),
+            instrument_id=command.instrument_id,
+            start=None if open_only else start,
+            end=None if open_only else end,
+        )
         ts_init = self._clock.timestamp_ns()
         reports: list[OrderStatusReport] = []
         for order_dict in orders:
@@ -1317,7 +1369,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             report = parse_futu_order_to_report(
                 order_dict, self.account_id_str, self._instrument_for(iid), ts_init, instrument_id=iid,
             )
-            if self._in_window(command, report.ts_last):
+            if self._in_window(report.ts_last, start, end):
                 reports.append(report)
         self._log.info(f"Generated {len(reports)} order status reports")
         return reports
@@ -1329,29 +1381,39 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             # any missing quantity from the status report, never from fake deals.
             return []
         venue_order_id = command.venue_order_id
-        ts_init = self._clock.timestamp_ns()
-        reports: list[FillReport] = []
-        seen: set[str] = set()
+        start, end = trade_history_bounds(
+            getattr(command, "start", None), getattr(command, "end", None), self._clock.utc_now(),
+        )
+        latest: dict[str, dict] = {}
         for market in self._markets_for(command.instrument_id):
-            fills = await asyncio.to_thread(
-                self._client.get_order_fill_list, self._trd_env, self._acc_id, market,
+            fills = await self._query_trade_rows(
+                market, fills=True, instrument_id=command.instrument_id,
+                start=start, end=end,
             )
             for row in fills:
-                if row.get("status") == FUTU_FILL_STATUS_CANCELLED:
+                key = venue_id_value(row.get("fill_id")) or venue_id_value(row.get("fill_id_ex"))
+                if key is None:
                     continue
-                if venue_order_id is not None and str(row.get("order_id")) != venue_order_id.value:
-                    continue
-                iid = self._report_id(row, command.instrument_id)
-                if iid is None:
-                    continue
-                order_vid = VenueOrderId(str(row["order_id"]))
-                report = parse_futu_fill_to_report(
-                    row, self.account_id_str, self._instrument_for(iid),
-                    client_order_id=self._cache.client_order_id(order_vid), ts_init=ts_init, instrument_id=iid,
-                )
-                if report.trade_id.value not in seen and self._in_window(command, report.ts_event):
-                    seen.add(report.trade_id.value)
-                    reports.append(report)
+                if key not in latest or fill_revision(row) > fill_revision(latest[key]):
+                    latest[key] = row
+
+        ts_init = self._clock.timestamp_ns()
+        reports: list[FillReport] = []
+        for row in latest.values():
+            if row.get("status") == FUTU_FILL_STATUS_CANCELLED:
+                continue
+            order_id = venue_id_value(row.get("order_id")) or venue_id_value(row.get("order_id_ex"))
+            if order_id is None or (venue_order_id is not None and order_id != venue_order_id.value):
+                continue
+            iid = self._report_id(row, command.instrument_id)
+            if iid is None:
+                continue
+            report = parse_futu_fill_to_report(
+                row, self.account_id_str, self._instrument_for(iid),
+                client_order_id=self._cache.client_order_id(VenueOrderId(order_id)), ts_init=ts_init, instrument_id=iid,
+            )
+            if self._in_window(report.ts_event, start, end):
+                reports.append(report)
         self._log.info(f"Generated {len(reports)} fill reports")
         return reports
 

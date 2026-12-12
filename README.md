@@ -275,6 +275,12 @@ self.subscribe_option_chain(series, strike_range=strikes)
 - **下单结果未知** 时，客户端按订单备注查询，未确认时依次等待 1、3、6 秒重查。不会自动重发。仍未确认时请先核对 OpenD 委托和成交，再决定是否重新下单。自定义客户端订单 ID 必须唯一、无空白字符，UTF-8 长度不超过 64 字节。
 - **资金与重连** 首次资金查询失败会中止连接；后续刷新失败保留上次余额。重连时重新校验账户、恢复交易推送、刷新余额并提交订单、成交和持仓对账报告，期间暂停新委托。行情按订阅项重试。
 
+### 历史对账（尚未发布）
+
+NautilusTrader 的订单和成交报告请求可携带 `start` 和 `end`。两者均省略时只查当前记录，`open_only=True` 也只查询当前委托。指定时间时，适配器按市场当地日期分段请求 [历史订单](https://openapi.futunn.com/futu-api-doc/trade/get-history-order-list.html) 或 [历史成交](https://openapi.futunn.com/futu-api-doc/trade/get-history-order-fill-list.html)，再与当日数据合并。只给起点时查到现在，只给终点时默认回看 90 天。请传入带时区的时间。
+
+订单按最后更新时间、成交按发生时间筛选，包含两个端点。重复记录只返回一次，已撤销的逐笔成交不计入报告。模拟账户只有订单累计成交量，逐笔成交报告为空。历史查询失败、账户不符或响应缺失时会报错，调用方应保留上次成功对账的结果。
+
 ## 注意事项
 
 - 港股普通股票可用 `futu_opend_nt.parsing.instruments.hk_tick_size(price)` 查询最小价位。默认采用 2026 年 8 月 3 日起的普通股票价位表。标准 ETF 传 `table="etp"`，结构性产品传 `table="structured"`。具体适用范围见[港交所交易所规则第二附表](https://www.hkex.com.hk/-/media/HKEX-Market/Services/Rules-and-Forms-and-Fees/Rules/SEHK/Whole_SEHK_e.pdf)。特殊价位表和历史回测需另行核对。

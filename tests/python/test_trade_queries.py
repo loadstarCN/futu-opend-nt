@@ -1,0 +1,257 @@
+"""Reconciliation at the real Nautilus and protobuf boundaries, without broker access."""
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import call
+
+import pytest
+from nautilus_trader.model.enums import OrderStatus
+from nautilus_trader.model.identifiers import VenueOrderId
+
+from futu_opend_nt import trade_queries
+from futu_opend_nt.constants import (
+    FUTU_FILL_STATUS_CANCELLED,
+    FUTU_FILL_STATUS_CHANGED,
+    FUTU_ORDER_STATUS_FILLED_ALL,
+)
+from futu_opend_nt.trade_queries import TradeQueryLimit, trade_history_windows
+from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint
+from tests.python.test_execution import ACC_ID, HK_INSTRUMENT, Harness
+
+START = datetime.fromtimestamp(1718400001, UTC)
+END = START + timedelta(seconds=1)
+
+
+@pytest.fixture
+def h():
+    harness = Harness()
+    harness.client._trd_env = 1  # Mock real-account queries, never connect to a broker.
+    try:
+        yield harness
+    finally:
+        harness.loop.close()
+
+
+def interval(**changes):
+    return SimpleNamespace(
+        **(dict(instrument_id=HK_INSTRUMENT.id, venue_order_id=None, start=START, end=END) | changes)
+    )
+
+
+def test_windows_cover_market_days_even_across_both_us_dst_changes():
+    # The two instants are both 01:30 in New York.
+    first = datetime(2025, 11, 2, 5, 30, tzinfo=UTC)
+    second = first + timedelta(hours=1)
+    assert list(trade_history_windows(2, first, second, second)) == [
+        ("2025-11-02 00:00:00.000", "2025-11-02 23:59:59.999")
+    ]
+    midnight = datetime(2025, 1, 1, 5, tzinfo=UTC)
+    assert list(trade_history_windows(2, midnight, None, datetime(2025, 4, 1, 4, tzinfo=UTC))) == [
+        ("2025-01-01 00:00:00.000", "2025-03-31 23:59:59.999"),
+        ("2025-04-01 00:00:00.000", "2025-04-01 23:59:59.999"),
+    ]
+    assert list(trade_history_windows(1, None, None, second)) == []
+    assert list(trade_history_windows(4, None, second, second))[0][0] == "2025-08-04 00:00:00.000"
+
+
+def test_empty_range_and_reversed_dates_do_not_query_history(h):
+    with pytest.raises(ValueError, match="start is after end"):
+        h.run(h.client.generate_order_status_reports(interval(start=END, end=START)))
+    h.rust.get_order_list.assert_not_called()
+    h.rust.get_order_list.return_value = [h.order_push()["order"]]
+    assert len(h.run(h.client.generate_order_status_reports(interval(start=None, end=None)))) == 1
+    assert len(h.run(h.client.generate_order_status_reports(interval(open_only=True)))) == 1
+    h.rust.get_history_order_list.assert_not_called()
+    h.client._trd_env = 0
+    assert h.run(h.client.generate_fill_reports(interval())) == []
+    h.rust.get_order_fill_list.assert_not_called()
+    h.rust.get_history_order_fill_list.assert_not_called()
+
+
+def test_order_history_preserves_the_latest_state_and_filters_exact_time_and_security(h):
+    working = h.order_push()["order"]
+    filled = dict(working, order_status=FUTU_ORDER_STATUS_FILLED_ALL, fill_qty=100, fill_avg_price=299.9)
+    h.rust.get_order_list.return_value = [working]
+    h.rust.get_history_order_list.return_value = [
+        filled,
+        h.order_push(556, code="09988")["order"],
+        h.order_push(557, update_timestamp=START.timestamp() - 0.001)["order"],
+        h.order_push(558, update_timestamp=END.timestamp() + 0.001)["order"],
+        h.order_push(559, update_timestamp=END.timestamp())["order"],
+    ]
+    reports = h.run(h.client.generate_order_status_reports(interval()))
+    assert [(r.venue_order_id.value, r.order_status) for r in reports] == [
+        ("555", OrderStatus.FILLED),
+        ("559", OrderStatus.ACCEPTED),
+    ]
+    h.rust.get_history_order_list.assert_called_once_with(
+        1,
+        ACC_ID,
+        1,
+        codes=["00700"],
+        begin_time="2024-06-15 00:00:00.000",
+        end_time="2024-06-15 23:59:59.999",
+    )
+    assert not h.events
+
+
+def test_history_corrections_and_cancellations_supersede_stale_fills(h):
+    first = h.fill_push(fill_id=91)["fill"]
+    second = h.fill_push(fill_id=92)["fill"]
+    h.rust.get_order_fill_list.return_value = [first, second]
+    h.rust.get_history_order_fill_list.return_value = [
+        dict(first, status=FUTU_FILL_STATUS_CANCELLED),
+        dict(second, status=FUTU_FILL_STATUS_CHANGED, price=280, update_timestamp=END.timestamp() + 1),
+        h.fill_push(order_id=333, fill_id=93)["fill"],
+        dict(h.fill_push(fill_id=94)["fill"], create_timestamp=START.timestamp() - 0.001),
+    ]
+    reports = h.run(h.client.generate_fill_reports(interval(venue_order_id=VenueOrderId("555"))))
+    assert [(r.trade_id.value, float(r.last_px)) for r in reports] == [("92", 280)]
+    h.rust.get_history_order_fill_list.assert_called_once_with(
+        1,
+        ACC_ID,
+        1,
+        codes=["00700"],
+        begin_time="2024-06-15 00:00:00.000",
+        end_time="2024-06-15 23:59:59.999",
+    )
+    assert not h.events
+
+
+def test_end_only_excludes_earlier_seconds_on_the_first_local_day(h):
+    boundary = (END - timedelta(days=90)).timestamp()
+    h.rust.get_order_fill_list.return_value = []
+    h.rust.get_history_order_fill_list.return_value = [
+        dict(h.fill_push(fill_id=10)["fill"], create_timestamp=boundary - 1),
+        dict(h.fill_push(fill_id=11)["fill"], create_timestamp=boundary),
+    ]
+    reports = h.run(h.client.generate_fill_reports(interval(start=None)))
+    assert [r.trade_id.value for r in reports] == ["11"]
+
+
+def test_extended_only_fill_ids_and_duplicate_markets(h):
+    h.client._trd_market_auth_list = [1, 1, 2]
+    h.rust.get_order_fill_list.return_value = [dict(h.fill_push()["fill"], order_id=None, fill_id=0)]
+    reports = h.run(h.client.generate_fill_reports(interval(instrument_id=None, start=None, end=None)))
+    assert [(r.venue_order_id.value, r.trade_id.value) for r in reports] == [("EX555", "FEX9001")]
+    assert h.rust.get_order_fill_list.call_args_list == [call(1, ACC_ID, 1), call(1, ACC_ID, 2)]
+    h.rust.get_history_order_fill_list.assert_not_called()
+
+
+def test_history_failure_or_account_change_must_not_return_partial_results(h):
+    h.rust.get_history_order_list.side_effect = RuntimeError("offline")
+    with pytest.raises(RuntimeError, match="query market 1"):
+        h.run(h.client.generate_order_status_reports(interval()))
+    h.rust.get_order_list.assert_not_called()
+
+    def change_account(*args):
+        h.client._acc_id += 1
+        return [h.fill_push()["fill"]]
+
+    h.rust.get_order_fill_list.side_effect = change_account
+    with pytest.raises(RuntimeError, match="changed during query"):
+        h.run(h.client.generate_fill_reports(interval(start=None, end=None)))
+
+
+def test_throttle_scoped_by_endpoint_and_account(h, monkeypatch):
+    now = 0.0
+    waits = []
+
+    async def sleep(seconds):
+        nonlocal now
+        waits.append(seconds)
+        now += seconds
+
+    monkeypatch.setattr(trade_queries, "monotonic", lambda: now)
+    monkeypatch.setattr(trade_queries, "asyncio", SimpleNamespace(sleep=sleep))
+    limiter = TradeQueryLimit()
+    for _ in range(10):
+        h.run(limiter.acquire(1, "orders"))
+    h.run(limiter.acquire(2, "orders"))
+    h.run(limiter.acquire(1, "fills"))
+    assert not waits
+    now = 1.5
+    h.run(limiter.acquire(1, "orders"))
+    assert waits == [28.5]
+
+
+@pytest.fixture
+def gateway():
+    client = pytest.importorskip("futu_opend_nt._rust").PyFutuClient()
+    server = FakeOpenD().start()
+    try:
+        client.connect("127.0.0.1", server.port, "trade-queries-test", 100, request_timeout_secs=2)
+        yield client, server
+    finally:
+        client.disconnect()
+        server.stop()
+
+
+def header(env=1, account=ACC_ID):
+    return f_varint(1, env) + f_varint(2, account) + f_varint(3, 1)
+
+
+def success(body=b""):
+    return f_varint(1, 0) + f_bytes(4, f_bytes(1, header()) + body)
+
+
+def test_wire_history_conditions_and_compatible_fill_fields(gateway):
+    client, server = gateway
+    sent = []
+    fill = (
+        f_varint(1, 1)
+        + f_varint(2, 9001)
+        + f_str(3, "FEX9001")
+        + f_varint(4, 555)
+        + f_str(5, "EX555")
+        + f_str(6, "00700")
+        + f_str(7, "TENCENT")
+        + f_double(8, 100.0)
+        + f_double(9, 290.0)
+        + f_str(10, "2024-06-15 02:40:02")
+        + f_varint(11, 1001)
+        + f_str(12, "Broker")
+        + f_varint(13, 1)
+        + f_double(14, END.timestamp())
+        + f_varint(16, 0)
+        + f_varint(17, 1)
+    )
+    server.handlers[2221] = lambda body: sent.append(body) or success()
+    server.handlers[2222] = lambda body: sent.append(body) or success(f_bytes(2, fill))
+    server.handlers[2211] = lambda _: success(f_bytes(2, fill))
+    begin, finish = next(trade_history_windows(1, START, END, END))
+    kwargs = dict(begin_time=begin, end_time=finish, codes=["00700"])
+    assert client.get_history_order_list(1, ACC_ID, 1, [5], **kwargs) == []
+    records = client.get_history_order_fill_list(1, ACC_ID, 1, **kwargs)
+    assert records == client.get_order_fill_list(1, ACC_ID, 1)
+    assert records[0]["counter_broker_id"] == 1001
+    assert records[0]["update_timestamp"] is None
+    assert records[0]["order_id_ex"] == "EX555"
+    assert records[0]["trd_market"] == 1
+    expected = f_bytes(1, header()) + f_bytes(2, f_str(1, "00700") + f_str(3, begin) + f_str(4, finish))
+    assert sent == [f_bytes(1, expected + f_varint(3, 5)), f_bytes(1, expected)]
+    with pytest.raises(ValueError, match="begin_time"):
+        client.get_history_order_list(1, ACC_ID, 1, begin_time=begin)
+    with pytest.raises(ValueError, match="begin_time"):
+        client.get_history_order_fill_list(1, ACC_ID, 1, begin_time=finish, end_time=begin)
+    assert len(sent) == 2
+
+
+def test_empty_and_misdirected_wire_responses_are_not_empty_accounts(gateway):
+    client, server = gateway
+    for proto, method, extra in (
+        (2101, client.get_funds, [2]),
+        (2102, client.get_position_list, []),
+        (2201, client.get_order_list, []),
+        (2211, client.get_order_fill_list, []),
+        (2221, client.get_history_order_list, []),
+        (2222, client.get_history_order_fill_list, []),
+        (2225, client.get_order_fee, [["EX555"]]),
+    ):
+        server.handlers[proto] = lambda _: f_varint(1, 0)
+        with pytest.raises(RuntimeError, match="missing trade response payload"):
+            method(1, ACC_ID, 1, *extra)
+        for bad_header in (header(env=0), header(account=99)):
+            server.handlers[proto] = lambda _, h=bad_header: f_varint(1, 0) + f_bytes(4, f_bytes(1, h))
+            with pytest.raises(RuntimeError, match="environment mismatch"):
+                method(1, ACC_ID, 1, *extra)

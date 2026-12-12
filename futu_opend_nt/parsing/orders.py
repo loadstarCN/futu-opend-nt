@@ -489,7 +489,7 @@ def parse_futu_fill_to_report(
         account_id=account_id,
         instrument_id=instrument_id,
         client_order_id=client_order_id,
-        venue_order_id=VenueOrderId(str(fill.get("order_id") or 0)),
+        venue_order_id=VenueOrderId(str(fill.get("order_id") or fill.get("order_id_ex") or 0)),
         trade_id=TradeId(str(fill.get("fill_id") or fill["fill_id_ex"])),
         order_side=order_side,
         last_qty=make_qty(fill["qty"], instrument),
