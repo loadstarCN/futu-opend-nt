@@ -1,55 +1,40 @@
 """Futu OpenD adapter for NautilusTrader."""
 
+from importlib import import_module as _import_module
+
 __version__ = "0.9.0"
 
-
-def __getattr__(name):
-    """Lazy imports to avoid requiring nautilus_trader at import time."""
-    _imports = {
-        "FutuDataClientConfig": "futu_opend_nt.config",
-        "FutuExecClientConfig": "futu_opend_nt.config",
-        "FUTU_VENUE": "futu_opend_nt.constants",
-        "FutuConnectionManager": "futu_opend_nt.connection",
-        "FutuLiveDataClient": "futu_opend_nt.data",
-        "FutuLiveExecutionClient": "futu_opend_nt.execution",
-        "FutuLiveDataClientFactory": "futu_opend_nt.factories",
-        "FutuLiveExecClientFactory": "futu_opend_nt.factories",
-        "FutuInstrumentProvider": "futu_opend_nt.providers",
-        "FutuBarUpdate": "futu_opend_nt.markets",
-        "FutuDataRequestFailure": "futu_opend_nt.markets",
-        "FutuFillGap": "futu_opend_nt.fills",
-        "FutuFillRevision": "futu_opend_nt.fills",
-        "FutuMarketState": "futu_opend_nt.markets",
-        "FutuTradingDay": "futu_opend_nt.markets",
-        "FutuOrderCommandIssue": "futu_opend_nt.commands",
-        "FutuOrderFeeItem": "futu_opend_nt.fees",
-        "FutuOrderFeeReport": "futu_opend_nt.fees",
-    }
-    if name in _imports:
-        import importlib
-
-        module = importlib.import_module(_imports[name])
-        return getattr(module, name)
-    raise AttributeError(f"module 'futu_opend_nt' has no attribute {name!r}")
+_EXPORTS = {
+    "FUTU_VENUE": "futu_opend_nt.constants",
+    "FutuBarUpdate": "futu_opend_nt.markets",
+    "FutuConnectionManager": "futu_opend_nt.connection",
+    "FutuDataClientConfig": "futu_opend_nt.config",
+    "FutuDataRequestFailure": "futu_opend_nt.markets",
+    "FutuExecClientConfig": "futu_opend_nt.config",
+    "FutuFillGap": "futu_opend_nt.fills",
+    "FutuFillRevision": "futu_opend_nt.fills",
+    "FutuInstrumentProvider": "futu_opend_nt.providers",
+    "FutuLiveDataClient": "futu_opend_nt.data",
+    "FutuLiveDataClientFactory": "futu_opend_nt.factories",
+    "FutuLiveExecClientFactory": "futu_opend_nt.factories",
+    "FutuLiveExecutionClient": "futu_opend_nt.execution",
+    "FutuMarketState": "futu_opend_nt.markets",
+    "FutuOrderCommandIssue": "futu_opend_nt.commands",
+    "FutuOrderFeeItem": "futu_opend_nt.fees",
+    "FutuOrderFeeReport": "futu_opend_nt.fees",
+    "FutuTradingDay": "futu_opend_nt.markets",
+}
+__all__ = sorted(_EXPORTS)
 
 
-__all__ = [
-    "FUTU_VENUE",
-    "FutuBarUpdate",
-    "FutuConnectionManager",
-    "FutuDataClientConfig",
-    "FutuDataRequestFailure",
-    "FutuExecClientConfig",
-    "FutuFillGap",
-    "FutuFillRevision",
-    "FutuInstrumentProvider",
-    "FutuLiveDataClient",
-    "FutuLiveDataClientFactory",
-    "FutuLiveExecClientFactory",
-    "FutuLiveExecutionClient",
-    "FutuMarketState",
-    "FutuOrderCommandIssue",
-    "FutuOrderFeeItem",
-    "FutuOrderFeeReport",
-    "FutuTradingDay",
-]
+def __getattr__(name: str) -> object:
+    """Keep the native transport importable without the trading framework."""
+    if name not in _EXPORTS:
+        raise AttributeError(f"module 'futu_opend_nt' has no attribute {name!r}")
+    value = getattr(_import_module(_EXPORTS[name]), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

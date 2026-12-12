@@ -44,7 +44,7 @@ Repository = "https://github.com/loadstarCN/futu-opend-nt"
 features = ["pyo3/extension-module"]
 manifest-path = "crates/futu/Cargo.toml"
 module-name = "futu_opend_nt._rust"
-include = ["futu_opend_nt/_rust.pyi", "futu_opend_nt/py.typed"]
+include = ["futu_opend_nt/__init__.pyi", "futu_opend_nt/_rust.pyi", "futu_opend_nt/py.typed"]
 exclude = ["futu_opend_nt/*.pdb"]
 
 [tool.pytest.ini_options]
