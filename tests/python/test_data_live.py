@@ -281,7 +281,7 @@ class TestBarPush:
     @pytest.fixture
     def bar_type(self, h):
         bt = BarType(IID, BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST), AggregationSource.EXTERNAL)
-        h.client._subscribed_bars[(IID, FUTU_KL_TYPE_1MIN)] = bt
+        h.run(h.client._subscribe_bars(bt))
         return bt
 
     def test_partial_updates_are_not_emitted_until_next_bar(self, h, bar_type):
@@ -307,7 +307,7 @@ class TestBarPush:
         harness = Harness(handle_revised_bars=True)
         try:
             bt = BarType(IID, BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST), AggregationSource.EXTERNAL)
-            harness.client._subscribed_bars[(IID, FUTU_KL_TYPE_1MIN)] = bt
+            harness.run(harness.client._subscribe_bars(bt))
             harness.client._handle_push_kl(kl_push(1718400000.0, 345.1))
             harness.client._handle_push_kl(kl_push(1718400000.0, 345.3))
             harness.client._handle_push_kl(kl_push(1718400060.0, 345.5))

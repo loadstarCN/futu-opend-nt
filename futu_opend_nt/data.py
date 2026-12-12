@@ -209,6 +209,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         if self._push_channel_id is not None and hasattr(self._client, "stop_push"):
             self._client.stop_push(self._push_channel_id)
             self._push_channel_id = None
+        self._partial_bars.clear()
         if not self._acquired:
             return
         self._acquired = False
@@ -238,6 +239,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 except asyncio.CancelledError:
                     raise
                 except ConnectionError as e:
+                    self._partial_bars.clear()
                     self._log.warning(f"Futu OpenD connection lost: {e}")
                     await self._reconnect()
                     continue
@@ -311,8 +313,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
 
     async def _restore_subscriptions(self) -> None:
         generation = self._conn.generation
-        if generation != self._stream_generation:
-            self._partial_bars.clear()
+        self._sync_stream_generation(generation)
         for key, iid in self._desired_streams().items():
             if generation != self._conn.generation:
                 return
@@ -320,6 +321,12 @@ class FutuLiveDataClient(LiveMarketDataClient):
         if generation == self._conn.generation and self._desired_streams().keys() <= self._active_streams:
             self._restored_generation = generation
             self._log.info(f"Restored subscriptions for generation {generation}")
+
+    def _sync_stream_generation(self, generation: int) -> None:
+        if generation != self._stream_generation:
+            self._active_streams.clear()
+            self._partial_bars.clear()
+            self._stream_generation = generation
 
     # ------------------------------------------------------------------
     # Push handlers
@@ -453,13 +460,22 @@ class FutuLiveDataClient(LiveMarketDataClient):
         try:
             while True:
                 await asyncio.sleep(1.0)
-                now_ns = self._clock.timestamp_ns()
-                for bar_type, bar in list(self._partial_bars.items()):
-                    if now_ns >= _bar_period_end_ns(bar_type, bar.ts_event) + _BAR_FLUSH_GRACE_NS:
-                        self._partial_bars.pop(bar_type, None)
-                        self._emit_complete_bar(bar_type, bar)
+                self._flush_completed_bars()
         except asyncio.CancelledError:
             pass
+
+    def _flush_completed_bars(self) -> None:
+        if not self._partial_bars:
+            return
+        if not self._conn.is_connected or self._stream_generation != self._conn.generation:
+            # The gateway may have sent revisions while we were offline.
+            self._partial_bars.clear()
+            return
+        now_ns = self._clock.timestamp_ns()
+        for bar_type, bar in list(self._partial_bars.items()):
+            if now_ns >= _bar_period_end_ns(bar_type, bar.ts_event) + _BAR_FLUSH_GRACE_NS:
+                self._partial_bars.pop(bar_type, None)
+                self._emit_complete_bar(bar_type, bar)
 
     def _handle_push_notify(self, data: dict) -> None:
         """Log OpenD gateway notifications (proto 1003)."""
@@ -486,9 +502,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         key = (market, code, sub_type)
         async with self._stream_lock:
             generation = self._conn.generation
-            if self._stream_generation != generation:
-                self._active_streams.clear()
-                self._stream_generation = generation
+            self._sync_stream_generation(generation)
             if restoring and not self._wants_stream(market, code, sub_type):
                 return True  # unsubscribed while waiting
             if not is_sub and (key not in self._active_streams or self._wants_stream(market, code, sub_type)):
@@ -498,9 +512,15 @@ class FutuLiveDataClient(LiveMarketDataClient):
             try:
                 await asyncio.to_thread(self._client.subscribe, [(market, code)], [sub_type], is_sub)
             except Exception as e:
+                if generation != self._conn.generation:
+                    self._sync_stream_generation(self._conn.generation)
+                    return True  # the new session restores current demand
                 action = "subscribe" if is_sub else "unsubscribe"
                 self._log.error(f"Failed to {action} sub_type={sub_type} for {instrument_id}: {e}")
                 return False
+            if generation != self._conn.generation:
+                self._sync_stream_generation(self._conn.generation)
+                return True
             if is_sub:
                 self._active_streams.add(key)
             else:
@@ -601,9 +621,12 @@ class FutuLiveDataClient(LiveMarketDataClient):
     async def _subscribe_trade_ticks(self, command) -> None:
         """Subscribe to trade tick updates."""
         instrument_id = getattr(command, "instrument_id", command)
+        self._subscribed_trade_ticks.add(instrument_id)
         if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_TICKER, True):
-            self._subscribed_trade_ticks.add(instrument_id)
             self._log.info(f"Subscribed to trade ticks for {instrument_id}")
+            return
+        self._subscribed_trade_ticks.discard(instrument_id)
+        self._remove_subscription_trade_ticks(instrument_id)
 
     async def _subscribe_order_book(self, command, consumers: dict[InstrumentId, int]) -> bool:
         instrument_id = getattr(command, "instrument_id", command)
@@ -639,10 +662,16 @@ class FutuLiveDataClient(LiveMarketDataClient):
         sub_type = FUTU_KL_TYPE_TO_SUB_TYPE.get(kl_type) if kl_type is not None else None
         if kl_type is None or sub_type is None:
             self._log.warning(f"Unsupported bar type: {bar_type.spec}")
+            self._remove_subscription_bars(bar_type)
             return
+        # The initial push may be read on the socket before the acknowledgment.
+        self._subscribed_bars[(instrument_id, kl_type)] = bar_type
         if await self._futu_subscribe(instrument_id, sub_type, True):
-            self._subscribed_bars[(instrument_id, kl_type)] = bar_type
             self._log.info(f"Subscribed to bars for {bar_type}")
+            return
+        self._subscribed_bars.pop((instrument_id, kl_type), None)
+        self._partial_bars.pop(bar_type, None)
+        self._remove_subscription_bars(bar_type)
 
     async def _unsubscribe_quote_ticks(self, command) -> None:
         """Unsubscribe from quote tick updates."""

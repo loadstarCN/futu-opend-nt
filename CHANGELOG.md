@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Accept the first trade or K-line push before subscription acknowledgment. Roll back failed Nautilus registrations and never finalize an incomplete bar after its OpenD session ends.
 - Test installed wheels outside the checkout, lock the Rust dependency graph and check wheel ABIs, package contents and version tags before publishing.
 - Clean up late connections and push registrations when startup is cancelled. Serialize the next connection attempt with any in-progress disconnect.
 - Include writer contention and socket writes in the request deadline. Close a partially written connection and interrupt pending reads on explicit disconnect. A slow reply alone leaves the transport available.
