@@ -491,6 +491,26 @@ def fill_trade_id(value: str) -> TradeId:
     return TradeId(value)
 
 
+def consistent_order_totals(status: int, qty: float | None, filled: float | None) -> bool:
+    """OpenD omits fillQty on some messages. A fill status needs a confirmed total."""
+    if qty is None or type(qty) not in (int, float) or not math.isfinite(qty) or qty <= 0:
+        return False
+    if status == FUTU_ORDER_STATUS_FILL_CANCELLED:
+        return True  # a busted order invalidates its old total
+    if filled is None:
+        filled = 0
+    if type(filled) not in (int, float) or not 0 <= filled <= qty:
+        return False
+    if status == FUTU_ORDER_STATUS_FILLED_ALL:
+        return filled == qty
+    if status in (FUTU_ORDER_STATUS_FILLED_PART, FUTU_ORDER_STATUS_CANCELLED_PART, FUTU_ORDER_STATUS_CANCELLING_PART):
+        return 0 < filled < qty
+    if status in (FUTU_ORDER_STATUS_CANCELLED_ALL, FUTU_ORDER_STATUS_DELETED,
+                  FUTU_ORDER_STATUS_FAILED, FUTU_ORDER_STATUS_SUBMIT_FAILED):
+        return filled == 0
+    return True
+
+
 def parse_futu_order_to_report(
     order: dict[str, Any],
     account_id: AccountId,
@@ -544,14 +564,7 @@ def parse_futu_order_to_report(
     status = order["order_status"]
     if order_status == OrderStatus.INITIALIZED and status != FUTU_ORDER_STATUS_UNSUBMITTED:
         raise ValueError("Unknown OpenD order status in snapshot")
-    if (
-        qty <= 0 or filled_qty > qty
-        or (status == FUTU_ORDER_STATUS_FILLED_ALL and filled_qty != qty)
-        or (status in (FUTU_ORDER_STATUS_FILLED_PART, FUTU_ORDER_STATUS_CANCELLED_PART,
-                       FUTU_ORDER_STATUS_CANCELLING_PART) and not 0 < filled_qty < qty)
-        or (status in (FUTU_ORDER_STATUS_CANCELLED_ALL, FUTU_ORDER_STATUS_DELETED,
-                       FUTU_ORDER_STATUS_FAILED, FUTU_ORDER_STATUS_SUBMIT_FAILED) and filled_qty > 0)
-    ):
+    if not consistent_order_totals(status, order["qty"], order.get("fill_qty")):
         raise ValueError("Inconsistent OpenD order and fill quantities")
     limit = order.get("price")
     # Nautilus can infer a missing execution from this report. Never let an

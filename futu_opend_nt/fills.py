@@ -19,7 +19,7 @@ class FutuFillGap:
     instrument_id: InstrumentId
     client_order_id: ClientOrderId
     venue_order_id: VenueOrderId
-    reported_qty: Decimal
+    reported_qty: Decimal | None  # None when the total itself is missing or contradictory.
     delivered_qty: Decimal
     ts_event: int
     ts_init: int

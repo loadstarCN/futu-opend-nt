@@ -125,6 +125,52 @@ def test_cancellation_with_existing_quantity_needs_no_new_price(h):
     assert not h.client._lookup_tasks and not h.issues
 
 
+@pytest.mark.parametrize("missing", [None, 0.0, 101.0, -1, float("nan")])
+@pytest.mark.parametrize("live", [False, True])
+def test_missing_total_must_be_read_back_before_partial_cancellation(h, missing, live):
+    if live:
+        h.client._trd_env = 1
+        h.client._handle_push_fill(deal(h, 1, 40))
+        h.rust.get_order_fill_list.return_value = [deal(h, 1, 40)["fill"], deal(h, 2, 20)["fill"]]
+    else:
+        h.client._handle_push_order(h.order_push(status=FUTU_ORDER_STATUS_FILLED_PART, fill_qty=40, fill_avg_price=298))
+    broken = terminal(h, qty=missing, avg=298)
+    for _ in range(3):
+        h.client._handle_push_order(broken)
+    assert h.order.filled_qty == 40 and not h.order.is_closed
+    assert len(h.client._lookup_tasks) == 1
+    h.rust.get_order_list.side_effect = [[broken["order"]], [terminal(h, avg=298)["order"]]]
+    settle(h)
+    assert h.rust.get_order_list.call_count == 2
+    assert h.rust.get_order_fill_list.call_count == int(live)
+    assert [type(e) for e in h.events] == [OrderFilled, OrderFilled, OrderCanceled]
+    assert h.order.filled_qty == 60 and not h.issues
+
+
+def test_missing_total_exhaustion_preserves_previous_fill_without_inventing_a_total(h):
+    h.client._handle_push_order(h.order_push(status=FUTU_ORDER_STATUS_FILLED_PART, fill_qty=40, fill_avg_price=298))
+    h.client._handle_push_order(terminal(h, qty=None))
+    # A working-order snapshot with a price does not establish the final quantity.
+    h.rust.get_order_list.return_value = [
+        h.order_push(status=FUTU_ORDER_STATUS_FILLED_PART, fill_qty=40, fill_avg_price=298, update_timestamp=1718400005)["order"],
+    ]
+    settle(h)
+    assert h.rust.get_order_list.call_count == 3 and not h.order.is_closed
+    (issue,) = h.issues
+    assert issue.reported_qty is None and issue.delivered_qty == 40
+    h.client._handle_push_order(terminal(h, avg=298))
+    assert h.order.filled_qty == 60 and h.order.status == OrderStatus.CANCELED
+
+
+@pytest.mark.parametrize("qty", [None, 0, 20, 110])
+def test_inconsistent_full_fill_does_not_consume_terminal_status(h, qty):
+    h.client._handle_push_order(h.order_push(status=11, fill_qty=qty, fill_avg_price=290))
+    assert not h.events and not h.order.is_closed
+    h.rust.get_order_list.return_value = [h.order_push(status=11, fill_qty=100, fill_avg_price=291)["order"]]
+    settle(h)
+    assert h.order.status == OrderStatus.FILLED and h.order.avg_px == 291 and len(h.events) == 1
+
+
 def test_a_new_account_cannot_settle_an_old_fill_gap(h):
     h.client._handle_push_order(terminal(h))
     h.client._acc_id += 1

@@ -102,6 +102,7 @@ from futu_opend_nt.parsing.market_data import event_time_ns, make_price, make_qt
 from futu_opend_nt.parsing.orders import (
     build_futu_order_params,
     client_order_id_from_remark,
+    consistent_order_totals,
     fill_ids,
     fill_trade_id,
     futu_order_status_to_nautilus,
@@ -188,6 +189,7 @@ class _OrderProgress:
     terminal: OrderStatus | None = None
     terms: _OrderTerms | None = None
     deferred: dict | None = None
+    missing_total: bool = False
 
     @property
     def terminal_seen(self) -> bool:
@@ -864,13 +866,31 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 order_data = dict(order_data, fill_qty=None)
                 self._schedule_account_refresh()
             filled = order_data.get("fill_qty")
+            total = order_data.get("qty")
+            if not consistent_order_totals(order_status_int, total, filled):
+                # A partial cancellation does not tell us how many units were
+                # filled. A previous cumulative quantity is only a lower bound.
+                if (
+                    not order.is_closed and previous.terminal is None
+                    and not (0 < updated < previous.updated)
+                    and (not previous.terminal_seen or previous.missing_total)
+                    and nt_status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED,
+                                      OrderStatus.PENDING_CANCEL, OrderStatus.CANCELED)
+                ):
+                    deferred = dict(data, order=data["order"].copy())
+                    gap = _OrderProgress(
+                        max(updated, previous.updated), previous.filled, None, previous.terms,
+                        deferred, missing_total=True,
+                    )
+                    if not previous.terminal_seen or gap.terminal_seen:
+                        self._save_progress(order_id, gap)
+                        if not previous.missing_total:
+                            self._check_missing_fills(order, venue_order_id)
+                self._log.warning(f"Inconsistent order and fill quantities for {order_id}")
+                return
             if filled is None:
                 filled = previous.filled
-            total = order_data.get("qty")
-            if (
-                not isfinite(filled) or filled < 0 or (is_combo and filled != int(filled))
-                or (total is not None and filled > total and order_data.get("fill_qty") is not None)
-            ):
+            if is_combo and filled != int(filled):
                 raise ValueError("Invalid cumulative fill quantity")
             # The delayed execution engine may not have applied our last event
             # yet. Older terminal rows must not close a more advanced order.
@@ -884,7 +904,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 # A working snapshot cannot reopen the canceled order. An
                 # average for exactly the same total can complete its record.
                 if (
-                    self._trd_env == FUTU_TRD_ENV_SIMULATE and filled == previous.filled
+                    not previous.missing_total and self._trd_env == FUTU_TRD_ENV_SIMULATE and filled == previous.filled
                     and order_data.get("fill_avg_price") is not None
                 ):
                     deferred = previous.deferred
@@ -986,21 +1006,23 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             try:
                 for delay in _CONFIRMATION_DELAYS:
                     await asyncio.sleep(delay)
-                    if outstanding() is None:
+                    progress = outstanding()
+                    if progress is None:
                         return
                     if self._recovering or not self._conn.is_connected:
                         continue
                     try:
                         session = self._query_session()
-                        if env == FUTU_TRD_ENV_REAL:
-                            fills = await self._query_trade_rows(session, market, fills=True, verify=True)
-                            self._replay_early_fills(venue.value, fills)
-                        else:
+                        if progress.missing_total or env == FUTU_TRD_ENV_SIMULATE:
                             rows = await self._fetch_orders([market], verify=True)
                             self._check_query_session(session, market)
                             for row in rows:
                                 if order_row_id(row) == venue.value and self._matches_order(order, row):
                                     self._handle_push_order({"acc_id": account, "trd_env": env, "order": row})
+                        progress = outstanding()
+                        if env == FUTU_TRD_ENV_REAL and progress is not None and not progress.missing_total:
+                            fills = await self._query_trade_rows(session, market, fills=True, verify=True)
+                            self._replay_early_fills(venue.value, fills)
                     except Exception as exc:
                         self._log.warning(f"Unable to recover fills for {venue}: {exc}")
                     if outstanding() is None:
@@ -1009,7 +1031,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     issue = FutuFillGap(
                         account_id=self.account_id_str, instrument_id=order.instrument_id,
                         client_order_id=order.client_order_id, venue_order_id=venue,
-                        reported_qty=Decimal(str(progress.filled)), delivered_qty=self._delivered(order, venue.value),
+                        reported_qty=None if progress.missing_total else Decimal(str(progress.filled)),
+                        delivered_qty=self._delivered(order, venue.value),
                         ts_event=progress.updated, ts_init=self._clock.timestamp_ns(),
                     )
                     self._log.error(f"Incomplete fills for {venue}, reconcile with OpenD")
@@ -1249,7 +1272,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._schedule_account_refresh()
             progress = self._order_progress.get(venue_id.value)
             if (
-                progress is not None and progress.deferred is not None
+                progress is not None and progress.deferred is not None and not progress.missing_total
                 and self._delivered(order, venue_id.value) >= Decimal(str(progress.filled))
             ):
                 self._handle_push_order(progress.deferred)
