@@ -8,13 +8,14 @@ from typing import Any
 
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
-from nautilus_trader.core.datetime import unix_nanos_to_dt
+from nautilus_trader.core.data import Data
+from nautilus_trader.core.datetime import dt_to_unix_nanos, unix_nanos_to_dt
 from nautilus_trader.data.messages import RequestBars
 from nautilus_trader.live.data_client import LiveMarketDataClient
 from nautilus_trader.model.data import Bar, BarType, DataType, OrderBookDeltas
 from nautilus_trader.model.enums import BarAggregation, BookType, MarketStatusAction
 from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
-from nautilus_trader.model.instruments import OptionContract
+from nautilus_trader.model.instruments import Instrument, OptionContract
 
 from futu_opend_nt.common import (
     instrument_id_to_futu_security,
@@ -699,8 +700,10 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._handle_forward_prices([], request.id, request.params)
 
     async def _request_instrument(self, request) -> None:
-        """Request a single instrument definition."""
+        """Complete the request even if OpenD has no matching instrument."""
         instrument_id = request.instrument_id
+        instrument = None
+        params = request.params
         try:
             if is_spread_id(instrument_id):
                 await self._instrument_provider.load_async(instrument_id)
@@ -708,126 +711,165 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 if spread is not None:
                     for leg_id, _ in spread.legs():
                         self._handle_data(self._instrument_provider.find(leg_id))
-                    self._handle_instrument(spread, request.id, request.start, request.end, request.params)
-                return
-            market, code = instrument_id_to_futu_security(instrument_id)
-            static_info_list = await asyncio.to_thread(self._client.get_static_info, [(market, code)])
-            if not static_info_list:
-                self._log.warning(f"No static info returned for {instrument_id}")
-                return
-            instrument = parse_futu_instrument(static_info_list[0], self._clock.timestamp_ns(), requested_id=instrument_id)
-            if instrument is None:
-                self._log.warning(f"Failed to parse instrument for {instrument_id}")
-                return
-            self._handle_instrument(instrument, request.id, request.start, request.end, request.params)
+                    instrument = spread
+            else:
+                security = instrument_id_to_futu_security(instrument_id)
+                rows = await asyncio.to_thread(self._client.get_static_info, [security])
+                if rows:
+                    (info,) = rows
+                    instrument = parse_futu_instrument(info, self._clock.timestamp_ns(), requested_id=instrument_id)
+                    if instrument is None:
+                        raise ValueError("OpenD returned incompatible instrument metadata")
         except Exception as e:
             self._log.error(f"Failed to request instrument {instrument_id}: {e}")
+            params = _error_params(request)
+        if instrument is None:
+            self._handle_data_response(
+                DataType(Instrument, metadata={"instrument_id": instrument_id}), [],
+                request.id, request.start, request.end, params,
+            )
+            return
+        self._handle_instrument(instrument, request.id, request.start, request.end, params)
 
     async def _request_instruments(self, request) -> None:
         """Request every instrument of a venue (enumerated through the provider)."""
         venue: Venue = request.venue
+        params = request.params
         try:
             await self._instrument_provider.load_all_async({"venues": [venue]})
             instruments = [i for i in self._instrument_provider.list_all() if i.id.venue == venue]
-            self._handle_instruments(venue, instruments, request.id, request.start, request.end, request.params)
         except Exception as e:
             self._log.error(f"Failed to request instruments for {venue}: {e}")
+            instruments, params = [], _error_params(request)
+        self._handle_instruments(venue, instruments, request.id, request.start, request.end, params)
 
     async def _request_quote_ticks(self, request) -> None:
-        """Request the current quote (security snapshot with real bid/ask)."""
-        instrument_id = request.instrument_id
-        if not self._supports_market_data(instrument_id):
-            self._handle_quote_ticks(instrument_id, [], request.id, request.start, request.end, request.params)
-            return
-        market, code = instrument_id_to_futu_security(instrument_id)
-        try:
-            result = await asyncio.to_thread(self._client.get_security_snapshot, [(market, code)])
-            ts_init = self._clock.timestamp_ns()
-            instrument = self._instrument_for(instrument_id)
-            ticks = [
-                parse_futu_quote_tick(data, instrument_id, ts_init, instrument) for data in result
-                if (data.get("bid_price") and data.get("ask_price")) or self._config.allow_synthetic_quotes
-            ]
-            self._handle_quote_ticks(instrument_id, ticks, request.id, request.start, request.end, request.params)
-        except Exception as e:
-            self._log.error(f"Failed to request quote ticks for {instrument_id}: {e}")
+        """A single current snapshot can satisfy a request only inside its time range."""
+        iid = request.instrument_id
+        params = request.params
+        ticks = []
+        if self._supports_market_data(iid):
+            security = instrument_id_to_futu_security(iid)
+            try:
+                rows = await asyncio.to_thread(self._client.get_security_snapshot, [security])
+                instrument = self._instrument_for(iid)
+                ts_init = self._clock.timestamp_ns()
+                if any((row["market"], row["code"]) != security for row in rows):
+                    raise ValueError("OpenD returned a snapshot for another security")
+                quotes = [
+                    parse_futu_quote_tick(row, iid, ts_init, instrument) for row in rows
+                    if (row.get("bid_price") and row.get("ask_price")) or self._config.allow_synthetic_quotes
+                ]
+                ticks = _in_time_range(quotes, request)
+            except Exception as e:
+                self._log.error(f"Failed to request quote ticks for {iid}: {e}")
+                params = _error_params(request)
+        self._handle_quote_ticks(iid, ticks, request.id, request.start, request.end, params)
 
     async def _request_trade_ticks(self, request) -> None:
-        """Request recent trade ticks (requires an active ticker subscription on OpenD)."""
-        instrument_id = request.instrument_id
-        if not self._supports_market_data(instrument_id):
-            self._handle_trade_ticks(instrument_id, [], request.id, request.start, request.end, request.params)
-            return
-        limit = request.limit
-        market, code = instrument_id_to_futu_security(instrument_id)
-        max_ret = limit if limit and limit > 0 else 100
-        try:
-            result = await asyncio.to_thread(self._client.get_ticker, market, code, max_ret)
-            ts_init = self._clock.timestamp_ns()
-            instrument = self._instrument_for(instrument_id)
-            parsed = (parse_futu_trade_tick(t, instrument_id, ts_init, instrument) for t in result)
-            ticks = [t for t in parsed if t is not None]
-            self._handle_trade_ticks(instrument_id, ticks, request.id, request.start, request.end, request.params)
-        except Exception as e:
-            self._log.error(f"Failed to request trade ticks for {instrument_id}: {e}")
+        """Request recent trades (OpenD returns at most 1,000 subscribed ticks)."""
+        iid = request.instrument_id
+        params = request.params
+        ticks = []
+        if self._supports_market_data(iid):
+            market, code = instrument_id_to_futu_security(iid)
+            limit = request.limit
+            max_ret = min(1000, limit) if limit and limit > 0 else 100
+            try:
+                rows = await asyncio.to_thread(self._client.get_ticker, market, code, max_ret)
+                ts_init = self._clock.timestamp_ns()
+                instrument = self._instrument_for(iid)
+                parsed = (parse_futu_trade_tick(t, iid, ts_init, instrument) for t in rows)
+                ticks = _in_time_range([t for t in parsed if t is not None], request)
+            except Exception as e:
+                self._log.error(f"Failed to request trade ticks for {iid}: {e}")
+                params = _error_params(request)
+        self._handle_trade_ticks(iid, ticks, request.id, request.start, request.end, params)
 
     async def _request_bars(self, request: RequestBars) -> None:
         """Request historical bars (paginated on the Rust side)."""
         bar_type = request.bar_type
         instrument_id = bar_type.instrument_id
-        if not self._supports_market_data(instrument_id):
-            self._handle_bars(bar_type, [], request.id, request.start, request.end, request.params)
-            return
-        market, code = instrument_id_to_futu_security(instrument_id)
+        params = request.params
+        bars = []
         kl_type = bar_spec_to_futu_kl_type(bar_type.spec)
-        if kl_type is None:
-            self._log.warning(f"Unsupported bar type for request: {bar_type.spec}")
-            return
-
-        params = request.params or {}
-        rehab_type = int(params.get("rehab_type", self._config.rehab_type))
-        limit = request.limit if request.limit and request.limit > 0 else None
-
-        end = request.end or unix_nanos_to_dt(self._clock.timestamp_ns())
-        start = request.start or (end - _DEFAULT_LOOKBACK.get(bar_type.spec.aggregation, timedelta(days=30)))
-        intraday = bar_type.spec.aggregation in (BarAggregation.MINUTE, BarAggregation.HOUR)
-        begin_str = _format_futu_time(start, market, intraday)
-        end_str = _format_futu_time(end, market, intraday)
-
-        try:
-            result = await asyncio.to_thread(
-                self._client.get_history_kl,
-                market, code, rehab_type, kl_type, begin_str, end_str, limit,
-            )
-            instrument = self._instrument_for(instrument_id)
-            bars = parse_futu_bars(result, bar_type, instrument)
-            self._log.info(f"Received {len(bars)} bars from Futu for {bar_type} [{begin_str} .. {end_str}]")
-            self._handle_bars(bar_type, bars, request.id, request.start, request.end, request.params)
-        except Exception as e:
-            self._log.error(f"Failed to request bars for {bar_type}: {e}")
+        if kl_type is None or not self._supports_market_data(instrument_id):
+            self._log.warning(f"Unsupported bar request: {bar_type}")
+            params = _error_params(request, "unsupported")
+        else:
+            market, code = instrument_id_to_futu_security(instrument_id)
+            try:
+                rehab_type = int((params or {}).get("rehab_type", self._config.rehab_type))
+                limit = request.limit if request.limit and request.limit > 0 else None
+                end = request.end or unix_nanos_to_dt(self._clock.timestamp_ns())
+                start = request.start or (end - _DEFAULT_LOOKBACK.get(bar_type.spec.aggregation, timedelta(days=30)))
+                intraday = bar_type.spec.aggregation in (BarAggregation.MINUTE, BarAggregation.HOUR)
+                begin_str = _format_futu_time(start, market, intraday)
+                end_str = _format_futu_time(end, market, intraday)
+                result = await asyncio.to_thread(
+                    self._client.get_history_kl,
+                    market, code, rehab_type, kl_type, begin_str, end_str, limit,
+                )
+                parsed = parse_futu_bars(result, bar_type, self._instrument_for(instrument_id))
+                # Adjacent pages can share an opening time. Use the later revision.
+                by_time = {bar.ts_event: bar for bar in _in_time_range(parsed, request)}
+                bars = [by_time[ts] for ts in sorted(by_time)]
+                self._log.info(f"Received {len(bars)} bars from Futu for {bar_type} [{begin_str} .. {end_str}]")
+            except Exception as e:
+                self._log.error(f"Failed to request bars for {bar_type}: {e}")
+                params = _error_params(request)
+        self._handle_bars(bar_type, bars, request.id, request.start, request.end, params)
 
     async def _request_order_book_depth(self, request) -> None:
         """Complete historical depth requests without substituting today's book."""
         self._log.warning("OpenD does not supply historical order book depth")
-        self._handle_order_book_depths(request.instrument_id, [], request.id, request.start, request.end, request.params)
+        self._handle_order_book_depths(
+            request.instrument_id, [], request.id, request.start, request.end, _error_params(request, "unsupported"),
+        )
+
+    async def _request_order_book_deltas(self, request) -> None:
+        """Newer Nautilus versions can also request historical L2 deltas."""
+        self._log.warning("OpenD does not supply historical order book deltas")
+        self._respond_book(request, [], _error_params(request, "unsupported"))
+
+    def _respond_book(self, request, books: list[OrderBookDeltas], params: dict | None) -> None:
+        data_type = DataType(OrderBookDeltas, metadata={"instrument_id": request.instrument_id})
+        self._handle_data_response(data_type, books, request.id, request.start, request.end, params)
 
     async def _request_order_book_snapshot(self, request) -> None:
         """Request a one-off order book snapshot (Qot_GetOrderBook)."""
-        instrument_id = request.instrument_id
-        data_type = DataType(OrderBookDeltas, metadata={"instrument_id": instrument_id})
-        if not self._supports_market_data(instrument_id):
-            self._handle_data_response(data_type, [], request.id, request.start, request.end, request.params)
-            return
-        market, code = instrument_id_to_futu_security(instrument_id)
-        depth = int(getattr(request, "limit", 0) or 0) or self._config.order_book_depth
-        try:
-            data = await asyncio.to_thread(self._client.get_order_book, market, code, depth)
-            ts_init = self._clock.timestamp_ns()
-            instrument = self._instrument_for(instrument_id)
-            deltas = parse_push_order_book(data, instrument_id, ts_init, instrument, depth=depth)
-            self._handle_data_response(data_type, deltas, request.id, request.start, request.end, request.params)
-        except Exception as e:
-            self._log.error(f"Failed to request order book snapshot for {instrument_id}: {e}")
+        iid = request.instrument_id
+        params = request.params
+        books = []
+        if self._supports_market_data(iid):
+            market, code = instrument_id_to_futu_security(iid)
+            try:
+                depth = int(request.limit or self._config.order_book_depth)
+                data = await asyncio.to_thread(self._client.get_order_book, market, code, depth)
+                if (data["market"], data["code"]) != (market, code):
+                    raise ValueError("OpenD returned an order book for another security")
+                books = [parse_push_order_book(
+                    data, iid, self._clock.timestamp_ns(), self._instrument_for(iid), depth=depth,
+                )]
+            except Exception as e:
+                self._log.error(f"Failed to request order book snapshot for {iid}: {e}")
+                params = _error_params(request)
+        self._respond_book(request, books, params)
+
+
+def _error_params(request, reason: str = "query_failed") -> dict:
+    """Signal an unavailable result without mutating caller-owned request metadata."""
+    return {**(request.params or {}), "futu_error": reason}
+
+
+def _in_time_range[T: Data](rows: list[T], request: Any) -> list[T]:
+    """OpenD can only filter to a local date or second, or return the latest snapshot."""
+    start = dt_to_unix_nanos(request.start) if request.start is not None else None
+    end = dt_to_unix_nanos(request.end) if request.end is not None else None
+    return [
+        row for row in rows
+        if (start is None or row.ts_event >= start) and (end is None or row.ts_event <= end)
+    ]
 
 
 def _format_futu_time(dt: datetime, market: int, intraday: bool) -> str:

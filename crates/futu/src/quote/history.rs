@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use prost::Message;
 use crate::client::FutuClient;
 use super::subscribe::QuoteError;
@@ -9,8 +10,7 @@ const PROTO_QOT_GET_HISTORY_KL: u32 = 3103;
 /// hands back `next_req_key` when more are available.
 pub const HISTORY_KL_PAGE_SIZE: i32 = 1000;
 
-/// Safety cap on pages fetched by [`get_history_kl_all`] so a runaway request
-/// cannot burn the whole 30-day history quota.
+/// Limit work for one request. A continuation after this cap is an error.
 pub const HISTORY_KL_MAX_PAGES: usize = 50;
 
 /// Get K-line (candlestick) data for a subscribed security.
@@ -45,6 +45,7 @@ pub async fn get_kl(
         });
     }
 
+    super::validate_security(&request.c2s.security, response.s2c.as_ref().map(|r| &r.security))?;
     Ok(response)
 }
 
@@ -90,11 +91,12 @@ pub async fn get_history_kl(
         });
     }
 
+    super::validate_security(&request.c2s.security, response.s2c.as_ref().map(|r| &r.security))?;
     Ok(response)
 }
 
-/// Fetch historical K-lines across pages until `max_count` bars are collected,
-/// the server reports no further page, or [`HISTORY_KL_MAX_PAGES`] is reached.
+/// Fetch historical K-lines across pages until `max_count` bars are collected or
+/// the server reports no further page. Never report truncated history as complete.
 ///
 /// `max_count == None` means "everything in the time range".
 #[allow(clippy::too_many_arguments)]
@@ -110,6 +112,7 @@ pub async fn get_history_kl_all(
 ) -> Result<Vec<crate::generated::qot_common::KLine>, QuoteError> {
     let mut collected: Vec<crate::generated::qot_common::KLine> = Vec::new();
     let mut next_req_key: Option<Vec<u8>> = None;
+    let mut seen_keys = HashSet::new();
 
     for page in 0..HISTORY_KL_MAX_PAGES {
         let remaining = max_count.map(|m| m - collected.len() as i32);
@@ -123,15 +126,22 @@ pub async fn get_history_kl_all(
             begin_time.clone(), end_time.clone(), page_size, next_req_key.take(),
         ).await?;
 
-        let Some(s2c) = response.s2c else { break };
+        let s2c = response.s2c.ok_or_else(|| QuoteError::Decode("missing history page".into()))?;
         let got = s2c.kl_list.len();
         collected.extend(s2c.kl_list);
         tracing::debug!("history KL page {} for {}: {} bars (total {})", page + 1, code, got, collected.len());
 
-        match s2c.next_req_key {
-            Some(key) if !key.is_empty() && got > 0 => next_req_key = Some(key),
-            _ => break,
+        if max_count.is_some_and(|limit| collected.len() >= limit as usize) {
+            break;
         }
+        let Some(key) = s2c.next_req_key.filter(|k| !k.is_empty()) else { break };
+        if !seen_keys.insert(key.clone()) {
+            return Err(QuoteError::Decode("repeated OpenD history cursor".into()));
+        }
+        if page + 1 == HISTORY_KL_MAX_PAGES {
+            return Err(QuoteError::Decode("history page limit reached, request a smaller time range".into()));
+        }
+        next_req_key = Some(key);
     }
 
     if let Some(max) = max_count {

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Complete failed or unsupported market data requests once. Preserve order book timestamps, filter by event time and reject mismatched securities, missing payloads and incomplete history pagination.
 - Replace the old connection script with read-only diagnostics. Use `doctor --quotes-only` to skip account access and `--instrument CODE.VENUE` to verify metadata and a snapshot.
 - Expose on-demand order fees for live accounts with typed totals and line items, batched server ID lookup and explicit missing values. Keep order totals separate from fill commissions.
 - Reconcile time-bounded orders and live fills against OpenD history and current snapshots. Deduplicate overlapping results, apply fill corrections and cancellations, and reject missing or misrouted account responses.

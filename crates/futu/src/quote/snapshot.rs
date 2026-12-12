@@ -147,6 +147,7 @@ pub async fn get_order_book(
         });
     }
 
+    super::validate_security(&request.c2s.security, response.s2c.as_ref().map(|r| &r.security))?;
     Ok(response)
 }
 
@@ -175,6 +176,7 @@ pub async fn get_ticker(
         });
     }
 
+    super::validate_security(&request.c2s.security, response.s2c.as_ref().map(|r| &r.security))?;
     Ok(response)
 }
 

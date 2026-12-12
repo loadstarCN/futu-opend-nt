@@ -76,31 +76,38 @@ fn decode_order_book(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in order book push"))?;
 
+    book_to_dict(
+        py, &s2c.security, &s2c.order_book_bid_list, &s2c.order_book_ask_list,
+        s2c.svr_recv_time_bid_timestamp, s2c.svr_recv_time_ask_timestamp,
+    )
+}
+
+/// Keep server timestamps, order counts and security identity identical on
+/// the one-shot query and the push stream.
+pub(super) fn book_to_dict(
+    py: Python<'_>,
+    security: &crate::generated::qot_common::Security,
+    bids: &[crate::generated::qot_common::OrderBook],
+    asks: &[crate::generated::qot_common::OrderBook],
+    bid_ts: Option<f64>,
+    ask_ts: Option<f64>,
+) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
-    dict.set_item("market", s2c.security.market)?;
-    dict.set_item("code", &s2c.security.code)?;
-
-    let asks = PyList::empty(py);
-    for ob in &s2c.order_book_ask_list {
-        let d = PyDict::new(py);
-        d.set_item("price", ob.price)?;
-        d.set_item("volume", ob.volume)?;
-        d.set_item("order_count", ob.order_count)?;
-        asks.append(d)?;
+    dict.set_item("market", security.market)?;
+    dict.set_item("code", &security.code)?;
+    for (name, levels) in [("bids", bids), ("asks", asks)] {
+        let rows = PyList::empty(py);
+        for ob in levels {
+            let row = PyDict::new(py);
+            row.set_item("price", ob.price)?;
+            row.set_item("volume", ob.volume)?;
+            row.set_item("order_count", ob.order_count)?;
+            rows.append(row)?;
+        }
+        dict.set_item(name, rows)?;
     }
-    dict.set_item("asks", asks)?;
-
-    let bids = PyList::empty(py);
-    for ob in &s2c.order_book_bid_list {
-        let d = PyDict::new(py);
-        d.set_item("price", ob.price)?;
-        d.set_item("volume", ob.volume)?;
-        d.set_item("order_count", ob.order_count)?;
-        bids.append(d)?;
-    }
-    dict.set_item("bids", bids)?;
-    dict.set_item("svr_recv_time_bid_timestamp", s2c.svr_recv_time_bid_timestamp)?;
-    dict.set_item("svr_recv_time_ask_timestamp", s2c.svr_recv_time_ask_timestamp)?;
+    dict.set_item("svr_recv_time_bid_timestamp", bid_ts)?;
+    dict.set_item("svr_recv_time_ask_timestamp", ask_ts)?;
     Ok(dict.into_any().unbind())
 }
 

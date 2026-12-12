@@ -217,6 +217,12 @@ futu-opend-nt doctor --quotes-only --instrument 00700.HKEX --json
 
 使用加密连接时传入 `--rsa-key-path`。如果未协商成功，诊断会在查询账户之前退出。`--timeout` 分别限制 TCP 连接、握手和每次请求的应答等待时间，单位为秒。检查通过返回 0，查询或登录失败返回 1，参数错误返回 2。
 
+### 行情请求与空结果
+
+单次报价和盘口请求读取当前快照，逐笔查询读取已订阅标的的最近成交（最多 1,000 条）。适配器会按请求的起止时间过滤报价、逐笔和 K 线。历史盘口深度及增量没有可用的 OpenD 接口，请求返回空列表。
+
+行情查询失败时，适配器会记录错误，并用原请求 ID 返回空结果。适配器发出的响应参数中，`futu_error=query_failed` 表示查询失败，`unsupported` 表示不支持该请求。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
+
 ### 十档盘口
 
 在策略中调用 `self.subscribe_order_book_depth(instrument_id, depth=10)`，通过 `on_order_book_depth` 接收 `OrderBookDepth10`。盘口按实际权限返回，缺失档位使用空委托填充。每档的委托笔数来自 OpenD。同一证券的一档报价、十档快照和 L2 增量共用一次盘口订阅。OpenD 不提供历史十档回放，历史深度请求返回空列表。
@@ -308,7 +314,7 @@ for report in reports:
 
 - 港股普通股票可用 `futu_opend_nt.parsing.instruments.hk_tick_size(price)` 查询最小价位。默认采用 2026 年 8 月 3 日起的普通股票价位表。标准 ETF 传 `table="etp"`，结构性产品传 `table="structured"`。具体适用范围见[港交所交易所规则第二附表](https://www.hkex.com.hk/-/media/HKEX-Market/Services/Rules-and-Forms-and-Fees/Rules/SEHK/Whole_SEHK_e.pdf)。特殊价位表和历史回测需另行核对。
 - Futu 的人民币币种为 `CNH`，沪深品种与资金均使用 `CNH`。
-- 历史 K 线受富途 30 天额度限制，`request_bars` 无 `limit` 时按时间范围全部拉取。
+- [历史 K 线](https://openapi.futunn.com/futu-api-doc/quote/request-history-kline.html)受富途 7 天滚动额度限制。每个请求最多翻 50 页，遇到重复游标或超过页数上限会报错，请缩短区间后重试。
 - 成交手续费不在成交推送中，`OrderFilled.commission` 为 0，可用 `PyFutuClient.get_order_fee` 查询。
 
 ## 项目结构

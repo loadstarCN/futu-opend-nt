@@ -366,29 +366,11 @@ impl PyFutuClient {
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get order book failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new(py);
-        if let Some(s2c) = response.s2c {
-            let asks = pyo3::types::PyList::empty(py);
-            for ob in &s2c.order_book_ask_list {
-                let d = pyo3::types::PyDict::new(py);
-                d.set_item("price", ob.price)?;
-                d.set_item("volume", ob.volume)?;
-                d.set_item("order_count", ob.order_count)?;
-                asks.append(d)?;
-            }
-            dict.set_item("asks", asks)?;
-
-            let bids = pyo3::types::PyList::empty(py);
-            for ob in &s2c.order_book_bid_list {
-                let d = pyo3::types::PyDict::new(py);
-                d.set_item("price", ob.price)?;
-                d.set_item("volume", ob.volume)?;
-                d.set_item("order_count", ob.order_count)?;
-                bids.append(d)?;
-            }
-            dict.set_item("bids", bids)?;
-        }
-        Ok(dict.into_any().unbind())
+        let book = response.s2c.ok_or_else(|| PyRuntimeError::new_err("Missing order book payload"))?;
+        super::push_decode::book_to_dict(
+            py, &book.security, &book.order_book_bid_list, &book.order_book_ask_list,
+            book.svr_recv_time_bid_timestamp, book.svr_recv_time_ask_timestamp,
+        )
     }
 
     /// Get ticker (trade ticks) for a single security.

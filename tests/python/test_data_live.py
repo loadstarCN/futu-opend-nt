@@ -347,7 +347,7 @@ class TestRequests:
     def test_request_bars_formats_market_local_time_and_paginates(self, h):
         h.rust.get_history_kl.return_value = [
             {"open_price": 1.0, "high_price": 2.0, "low_price": 0.5, "close_price": 1.5, "volume": 3,
-             "timestamp": 1718400000.0, "is_blank": False},
+             "timestamp": datetime(2024, 6, 14, 1, 30, tzinfo=UTC).timestamp(), "is_blank": False},
         ]
         bar_type = BarType(IID, BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST), AggregationSource.EXTERNAL)
         request = MagicMock(
@@ -440,11 +440,11 @@ def test_us_aliases_share_subscription_and_keep_requested_id(h):
 
 def test_empty_snapshot_is_not_synthesized_by_default(h):
     h.rust.get_security_snapshot.return_value = [
-        dict(cur_price=300, price_spread=0.20, volume=100000),
-        dict(cur_price=300, bid_price=299, ask_price=301, bid_vol=1, ask_vol=2),
+        dict(market=1, code="00700", cur_price=300, price_spread=0.20, volume=100000),
+        dict(market=1, code="00700", cur_price=300, bid_price=299, ask_price=301, bid_vol=1, ask_vol=2),
     ]
     h.client._handle_quote_ticks = MagicMock()
-    h.run(h.client._request_quote_ticks(MagicMock(instrument_id=IID)))
+    h.run(h.client._request_quote_ticks(MagicMock(instrument_id=IID, start=None, end=None, params={})))
     ticks = h.client._handle_quote_ticks.call_args.args[1]
     assert [(float(t.bid_price), float(t.ask_price)) for t in ticks] == [(299, 301)]
 
@@ -529,11 +529,11 @@ def test_depth_rejected_subscription_does_not_block_retry(h):
 
 
 def test_historical_depth_does_not_return_current_book(h):
-    request = MagicMock(instrument_id=IID)
+    request = MagicMock(instrument_id=IID, params={"details": True})
     h.client._handle_order_book_depths = MagicMock()
     h.run(h.client._request_order_book_depth(request))
     h.client._handle_order_book_depths.assert_called_once_with(
-        IID, [], request.id, request.start, request.end, request.params,
+        IID, [], request.id, request.start, request.end, {"details": True, "futu_error": "unsupported"},
     )
     h.rust.get_order_book.assert_not_called()
 

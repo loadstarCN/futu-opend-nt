@@ -1,0 +1,272 @@
+"""Nautilus request completion, including the full Cython DataEngine path."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import timedelta
+from unittest.mock import AsyncMock
+
+import pandas as pd
+import pytest
+from nautilus_trader.core.uuid import UUID4
+from nautilus_trader.data import messages
+from nautilus_trader.data.engine import DataEngine
+from nautilus_trader.model.data import BarSpecification, BarType, OrderBookDeltas
+from nautilus_trader.model.enums import AggregationSource, BarAggregation, PriceType
+
+from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint
+from tests.python.test_data_live import IID, Harness, book_push
+
+START = pd.Timestamp("2024-06-14T01:30:00Z")
+END = START + timedelta(minutes=1)
+
+
+@pytest.fixture
+def h():
+    harness = Harness()
+    try:
+        yield harness
+    finally:
+        harness.loop.close()
+
+
+def request_for(h, kind, callback=None, *, limit=1, step=1):
+    args = dict(
+        client_id=h.client.id,
+        venue=IID.venue,
+        callback=callback,
+        request_id=UUID4(),
+        ts_init=h.clock.timestamp_ns(),
+        params={"subscription_name": "request-test"},
+    )
+    if kind == "book":
+        return messages.RequestOrderBookSnapshot(instrument_id=IID, limit=limit, **args)
+    args.update(start=START, end=END)
+    if kind == "instruments":
+        return messages.RequestInstruments(**args)
+    if kind == "instrument":
+        return messages.RequestInstrument(instrument_id=IID, **args)
+    if kind == "bars":
+        spec = BarSpecification(step, BarAggregation.MINUTE, PriceType.LAST)
+        bar_type = BarType(IID, spec, AggregationSource.EXTERNAL)
+        return messages.RequestBars(bar_type=bar_type, limit=limit, **args)
+    cls = messages.RequestQuoteTicks if kind == "quotes" else messages.RequestTradeTicks
+    return cls(instrument_id=IID, limit=limit, **args)
+
+
+@pytest.mark.parametrize("kind", ["instrument", "instruments", "quotes", "trades", "bars", "book"])
+def test_broker_failure_completes_real_message_bus_request_exactly_once(h, kind):
+    engine = DataEngine(msgbus=h.msgbus, cache=h.cache, clock=h.clock)
+    engine.register_client(h.client)
+    for method in ("get_static_info", "get_security_snapshot", "get_ticker", "get_history_kl", "get_order_book"):
+        getattr(h.rust, method).side_effect = RuntimeError("offline")
+    h.client._instrument_provider.load_all_async = AsyncMock(side_effect=RuntimeError("offline"))
+    try:
+        h.run(send_request(h, kind, expected_count=0))
+        assert engine.response_count == 1
+    finally:
+        engine.dispose()
+
+
+async def send_request(h, kind, expected_count):
+    event = asyncio.Event()
+    results = []
+
+    def callback(response):
+        results.append(response)
+        event.set()
+
+    request = request_for(h, kind, callback)
+    h.msgbus.request(endpoint="DataEngine.request", request=request)
+    await asyncio.wait_for(event.wait(), timeout=3)
+    assert not h.msgbus.is_pending_request(request.id)
+    (response,) = results
+    assert response.correlation_id == request.id
+    assert len(response.data) == expected_count
+    assert response.params["subscription_name"] == "request-test"
+    return response
+
+
+def test_real_engine_receives_a_list_containing_one_timestamped_book(h):
+    engine = DataEngine(msgbus=h.msgbus, cache=h.cache, clock=h.clock)
+    engine.register_client(h.client)
+    h.rust.get_order_book.return_value = book_push(levels=4)
+    try:
+        response = h.run(send_request(h, "book", expected_count=1))
+        (book,) = response.data
+        assert isinstance(book, OrderBookDeltas)
+        assert book.instrument_id == IID
+        assert book.ts_event == 1718400000_000_000_000
+        assert len(book.deltas) == 3
+        h.rust.get_order_book.assert_called_once_with(1, "00700", 1)
+    finally:
+        engine.dispose()
+
+
+def collect(h, method, request):
+    responses = []
+    h.msgbus.register(endpoint="DataEngine.response", handler=responses.append)
+    try:
+        h.run(getattr(h.client, "_request_" + method)(request))
+    finally:
+        h.msgbus.deregister(endpoint="DataEngine.response", handler=responses.append)
+    (result,) = responses
+    assert result.correlation_id == request.id
+    assert result.start == request.start and result.end == request.end
+    assert "futu_error" not in request.params
+    return result
+
+
+def test_empty_and_failed_instrument_requests_end_with_distinct_results(h):
+    h.rust.get_static_info.return_value = []
+    empty = collect(h, "instrument", request_for(h, "instrument"))
+    assert empty.data == [] and "futu_error" not in empty.params
+    assert empty.data_type.metadata["instrument_id"] == IID
+    h.rust.get_static_info.side_effect = RuntimeError("offline")
+    failure = collect(h, "instrument", request_for(h, "instrument"))
+    assert failure.data == [] and failure.params["futu_error"] == "query_failed"
+
+
+def test_wrong_security_does_not_masquerade_as_a_valid_snapshot(h):
+    h.rust.get_security_snapshot.return_value = [
+        dict(market=1, code="09988", bid_price=200, ask_price=201, update_timestamp=START.timestamp())
+    ]
+    response = collect(h, "quote_ticks", request_for(h, "quotes"))
+    assert response.data == [] and response.params["futu_error"] == "query_failed"
+    h.rust.get_order_book.return_value = dict(book_push(), market=11)
+    response = collect(h, "order_book_snapshot", request_for(h, "book"))
+    assert response.data == [] and response.params["futu_error"] == "query_failed"
+
+
+def test_latest_snapshot_cannot_answer_a_past_interval(h):
+    h.rust.get_security_snapshot.return_value = [
+        dict(market=1, code="00700", bid_price=200, ask_price=201, update_timestamp=END.timestamp() + 1)
+    ]
+    response = collect(h, "quote_ticks", request_for(h, "quotes"))
+    assert response.data == [] and "futu_error" not in response.params
+
+
+def test_tickers_respect_both_time_bounds_and_gateway_limit(h):
+    h.rust.get_ticker.return_value = [
+        dict(price=100, volume=2, sequence=i, timestamp=t)
+        for i, t in enumerate([START.timestamp() - 1, START.timestamp(), END.timestamp(), END.timestamp() + 1], 1)
+    ]
+    response = collect(h, "trade_ticks", request_for(h, "trades", limit=5000))
+    h.rust.get_ticker.assert_called_once_with(1, "00700", 1000)
+    assert [tick.trade_id.value for tick in response.data] == ["2", "3"]
+
+
+def test_unsupported_intervals_return_once_without_wire_queries(h):
+    response = collect(h, "bars", request_for(h, "bars", step=4))
+    assert response.data == [] and response.params["futu_error"] == "unsupported"
+    response = collect(h, "order_book_deltas", request_for(h, "book"))
+    assert response.data == [] and response.params["futu_error"] == "unsupported"
+    assert not h.rust.method_calls
+
+
+def test_history_boundaries_preserve_only_the_last_revision(h):
+    h.rust.get_history_kl.return_value = [
+        dict(timestamp=t, high_price=200, open_price=100, low_price=90, close_price=close, volume=100)
+        for t, close in (
+            (START.timestamp() - 1, 96),
+            (END.timestamp(), 101),
+            (START.timestamp(), 97),
+            (END.timestamp(), 103),
+            (END.timestamp() + 1, 104),
+        )
+    ]
+    result = collect(h, "bars", request_for(h, "bars", limit=0))
+    assert [float(bar.close) for bar in result.data] == [97, 103]
+
+
+@pytest.fixture
+def gateway():
+    client = pytest.importorskip("futu_opend_nt._rust").PyFutuClient()
+    server = FakeOpenD().start()
+    try:
+        client.connect("127.0.0.1", server.port, "data-test", 100, request_timeout_secs=2)
+        yield client, server
+    finally:
+        client.disconnect()
+        server.stop()
+
+
+def response(payload, code="00700"):
+    security = f_varint(1, 1) + f_str(2, code)
+    return f_varint(1, 0) + f_bytes(4, f_bytes(1, security) + payload)
+
+
+def kl(timestamp):
+    return f_bytes(2, f_str(1, "2024-06-14 09:30:00") + f_varint(2, 0) + f_double(13, timestamp))
+
+
+HISTORY = (1, "00700", 1, 1, "2024-06-13", "2024-06-14")
+
+
+def test_history_continues_past_empty_page_with_opaque_key(gateway):
+    client, server = gateway
+    sent = []
+    cursor = bytes([255, 0, 10, 128])
+    replies = iter(
+        [
+            response(kl(1.0) + f_bytes(3, cursor)),
+            response(f_bytes(3, b"next")),
+            response(kl(2.0) + kl(3.0)),
+        ]
+    )
+    server.handlers[3103] = lambda body: sent.append(body) or next(replies)
+    assert [bar["timestamp"] for bar in client.get_history_kl(*HISTORY)] == [1.0, 2.0, 3.0]
+    assert len(sent) == 3
+    assert sent[1].endswith(f_bytes(8, cursor))
+    assert sent[2].endswith(f_bytes(8, b"next"))
+
+
+def test_history_honors_limit_and_stops_on_cyclic_cursors(gateway):
+    client, server = gateway
+    sent = []
+    server.handlers[3103] = lambda body: sent.append(body) or response(kl(1.0) + f_bytes(3, b"repeat"))
+    assert len(client.get_history_kl(*HISTORY, 1)) == 1
+    assert len(sent) == 1 and sent[0].endswith(f_varint(6, 1))
+    with pytest.raises(RuntimeError, match="repeated OpenD history cursor"):
+        client.get_history_kl(*HISTORY)
+    assert len(sent) == 3
+
+
+def test_history_limit_is_not_a_silent_truncation(gateway):
+    client, server = gateway
+    keys = iter(range(1, 52))
+    server.handlers[3103] = lambda _: response(kl(1.0) + f_bytes(3, bytes([next(keys)])))
+    with pytest.raises(RuntimeError, match="page limit reached"):
+        client.get_history_kl(*HISTORY)
+    assert len([p for p, _ in server.received if p == 3103]) == 50
+
+
+def test_missing_or_unrelated_single_security_responses_must_not_be_relabelled(gateway):
+    client, server = gateway
+    for proto, method, args in (
+        (3006, client.get_kl, HISTORY[:4]),
+        (3010, client.get_ticker, HISTORY[:2]),
+        (3012, client.get_order_book, HISTORY[:2]),
+        (3103, client.get_history_kl, HISTORY),
+    ):
+        server.handlers[proto] = lambda _: response(b"", "09988")
+        with pytest.raises(RuntimeError, match="security mismatch"):
+            method(*args)
+        server.handlers[proto] = lambda _: f_varint(1, 0)
+        with pytest.raises(RuntimeError, match="missing quote response payload"):
+            method(*args)
+
+
+def test_order_book_query_and_push_agree_over_tcp(gateway):
+    client, server = gateway
+    level = f_double(1, 301.0) + f_varint(2, 300) + f_varint(3, 2)
+    raw = response(f_bytes(3, level) + f_double(5, 1718400000.5) + f_double(7, 1718400001.0))
+    server.handlers[3012] = lambda _: raw
+    channel = client.start_push([3013])
+    book = client.get_order_book(1, "00700", 10)
+    server.push(3013, raw)
+    assert client.poll_push(channel, 2000)["data"] == book
+    assert book["svr_recv_time_bid_timestamp"] == 1718400000.5
+    assert book["svr_recv_time_ask_timestamp"] == 1718400001.0
+    assert book["bids"][0]["order_count"] == 2
+    assert book["code"] == "00700" and book["market"] == 1
