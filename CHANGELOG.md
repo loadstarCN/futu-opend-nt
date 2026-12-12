@@ -6,6 +6,10 @@
 
 The candidate includes the 0.8 market data and 0.9 execution milestones below. The remaining gateway checks are tracked in the [readiness checklist](docs/1.0-readiness.md). This candidate has not been published to PyPI.
 
+- Keep a higher-precision submission or cancellation notice from hiding a broker decision with a whole-second timestamp. Cover HK paper limits reported as absolute limits through amendment, reconnect and cancellation.
+- Require explicit `DAY` validity and `LIMIT` or `MARKET` for ordinary paper securities orders. Reject ambiguous account identifiers and stop reconnect if a confirmed simulation account changes product type.
+- Add experimental quote-only routing for dated CME BTC and MBT contracts. Get the fractional multiplier and price increment from contract details. Keep US equity sessions and securities orders separate.
+- Add an opt-in, quote-only intraday verification script. Check new trades, changing book quotes, finalized one-minute bars, reconnection and subscription cleanup on an isolated connection.
 - Preserve the 0.7.0 positional arguments of `FutuDataClientConfig`. The new `us_session` and `publish_bar_updates` options follow the existing fields.
 - Check the OpenD build before requesting US quote sessions or newer bar periods on a boundary release. Require OpenD 10.7.6708 or newer for option combo orders. Report support for quote sessions, order sessions, combo orders and bar periods separately in `doctor`.
 - Prevent a delayed copy of a pre-amendment order from reverting a confirmed edit. Allow a newer broker revision or an explicit matching amendment to restore earlier terms.

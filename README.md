@@ -12,7 +12,7 @@
 
 Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) — 通过富途 OpenD 网关接入港股、美股、沪深港通等市场的量化交易适配器。
 
-> **当前分支为 `1.0.0rc1` 验证版。** PyPI 的发布基线仍是 `0.7.0`。候选版包含行情和交易适配、断线恢复、只读诊断与跨平台安装测试。正式版还需核实盘中连续推送及真实 OpenD 的模拟委托回报。详见[验收清单](docs/1.0-readiness.md)。
+> **当前分支为 `1.0.0rc1` 验证版。** PyPI 的发布基线仍是 `0.7.0`。已通过真实 OpenD 核实港股模拟委托的提交、改价、带挂单重连及撤单。盘中连续行情和中断恢复仍待验证。详见[验收清单](docs/1.0-readiness.md)。
 
 ## 特性
 
@@ -31,9 +31,10 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 | 市场 | 行情 | 交易 | 备注 |
 |------|------|------|------|
 | 港股 (HKEX) | ✅ | ✅ | 正股 / ETF / 窝轮 / 牛熊 / 期权 |
-| 美股 (NYSE / NASDAQ) | ✅ | ✅ | 盘前盘后成交仅限有权限的实盘 |
+| 美股 (NYSE / NASDAQ) | ✅ | ✅ | 适配器仅为有权限的实盘开放盘前盘后委托 |
 | 沪深 (SSE / SZSE) | ✅ | ✅ | 交易需开通沪深港通（TrdMarket_HKCC），结算币种 CNH |
 | 新加坡 (SGX) | ✅ | — | 期货行情 |
+| CME 比特币期货 | 实验性 | — | 只接受 BTC、MBT 的具体月份合约，需单独配置行情路由 |
 
 ## 前置条件
 
@@ -94,6 +95,7 @@ git remote set-url origin git@github.com:loadstarCN/futu-opend-nt.git
 - 保留 Python 3.12 和 3.13，新增标准 CPython 3.14。可先运行 `python examples/full_example.py --all` 检查应用导入和节点构建，全程离线。
 - `FutuDataClientConfig` 保留 0.7.0 的位置参数顺序。新增选项建议按名称传入，例如 `us_session="ALL"`、`publish_bar_updates=True`。省略时沿用网关默认行情时段，不发送未完成 K 线的本地通知。
 - 配置项在创建时校验。请明确指定模拟或实盘环境、账户类型、所需交易市场和连接参数。模拟客户端不会调用交易解锁接口。重连状态见[观察会话恢复](#观察会话恢复)。
+- **模拟证券委托请显式设置 `time_in_force=TimeInForce.DAY`**。NautilusTrader 默认的 `GTC` 在模拟账户会被本地拒绝。实盘限价委托仍可使用 `GTC`。
 - `load_plate_async`、`load_option_chain_async` 和批量静态资料查询遇到网关错误会抛出异常。请分别处理查询失败和成功返回空列表。一次 `load_all_async` 配置的市场、板块和期权链查询全部成功后才写入合约缓存。
 - 行情连接发生变化或数据客户端重启后，未完成的旧查询会被丢弃。收到 `futu_error=query_failed` 可在连接恢复后重新查询。未支持的市场和组合合约的直接行情请求返回 `futu_error=unsupported`。
 - 升级前检查 [K 线周期和成交量上限](#k-线周期)。旧版 OpenD 可能缺少某些周期。大成交量的长周期 K 线也可能超出当前 NautilusTrader 构建的数量范围。
@@ -160,6 +162,24 @@ finally:
 
 OpenD 使用同一个美股市场代码。显式加载和订阅 `AAPL.NASDAQ` 会保留该 ID，兼容旧策略的 `AAPL.NYSE` 仍然可用。没有指定交易所时默认使用 `NYSE`。同一账户中建议对同一标的始终使用同一个 ID，避免持仓对账时产生歧义。
 
+### CME 比特币期货行情（实验性）
+
+按月份指定合约，例如 `BTC2612.CME`、`MBT2612.CME`。请换成仍在交易的合约。股票代码 `BTC` 和主连代码不能代替月份合约。下方配置仅为行情客户端增加 CME 路由，交易客户端仍使用原有的证券路由。
+
+```python
+from nautilus_trader.config import InstrumentProviderConfig, RoutingConfig
+from futu_opend_nt.config import FutuDataClientConfig
+from futu_opend_nt.constants import FUTU_QUOTE_VENUES
+
+data_config = FutuDataClientConfig(
+    routing=RoutingConfig(venues=FUTU_QUOTE_VENUES),
+    instrument_provider=InstrumentProviderConfig(load_ids=frozenset({"MBT2612.CME"})),
+    rehab_type=0,
+)
+```
+
+可先用 `futu-opend-nt doctor --quotes-only --instrument MBT2612.CME --market-state --json` 检查，无需订阅或查询账户。市场状态为开盘时，仍可能缺少 [CME 行情权限](https://openapi.futunn.com/futu-api-doc/intro/authority.html)。`future_info` 表示无法确认[合约详情](https://openapi.futunn.com/futu-api-doc/quote/get-future-info.html)，`snapshot` 表示快照查询失败。合约乘数和最小报价单位来自合约详情，静态资料的整数手数无法表示微型合约的乘数。缺少详情时不构造合约。美股行情时段设置不会传给这些期货合约。
+
 ### 策略中可用的操作
 
 ```python
@@ -177,15 +197,16 @@ self.modify_order(order, price=...)
 self.cancel_all_orders(instrument_id)
 ```
 
-支持的订单类型：`LIMIT`、`MARKET`、`STOP_MARKET`、`STOP_LIMIT`、`MARKET_IF_TOUCHED`、
-`LIMIT_IF_TOUCHED`、`TRAILING_STOP_MARKET`、`TRAILING_STOP_LIMIT`；有效期 `DAY` / `GTC`。
-美股实盘可通过 `FutuExecClientConfig.fill_outside_rth` 或订单 tag `FUTU_RTH:1` 申请盘前盘后成交。`FUTU_RTH:0` 可为单笔委托关闭此设置。[富途美股模拟交易](https://openapi.futunn.com/futu-api-doc/trade/place-order.html)不支持盘前盘后及夜盘，模拟单要求盘前盘后成交时会在本地拒绝。
+普通[模拟证券委托](https://openapi.futunn.com/futu-api-doc/qa/trade.html)支持 `LIMIT`、`MARKET`，有效期只支持 `DAY`。实盘另有 `STOP_MARKET`、`STOP_LIMIT`、`MARKET_IF_TOUCHED`、`LIMIT_IF_TOUCHED`、`TRAILING_STOP_MARKET`、`TRAILING_STOP_LIMIT`，并可按市场选择 `DAY` 或 `GTC`。
+
+美股实盘可通过 `FutuExecClientConfig.fill_outside_rth` 或订单 tag `FUTU_RTH:1` 申请盘前盘后成交。`FUTU_RTH:0` 可为单笔委托关闭此设置。富途部分美股融资融券模拟账户支持盘前盘后，当前适配器只为美股模拟单开放常规时段。
 
 **单笔美股交易时段（实验性）** 富途已将 `fill_outside_rth` 列为弃用。旧调用仍按原格式发送。已加载的美股股票 `LIMIT` 单可用 `tags=["FUTU_SESSION:RTH"]` 单独指定交易时段。下表是适配器允许的组合，实际权限和可交易标的由网关决定。
 
 | 标签值 | 适用时段 | 适配器接受的期限 | 账户 |
 |---|---|---|---|
-| `RTH` | 盘中 | `DAY`、`GTC` | 模拟或实盘 |
+| `RTH` | 盘中 | `DAY` | 模拟 |
+| `RTH` | 盘中 | `DAY`、`GTC` | 实盘 |
 | `ETH` | 盘前、盘中、盘后 | `DAY`、`GTC` | 实盘 |
 | `ALL` | 含夜盘的全部时段 | `DAY`、`GTC` | 实盘 |
 | `OVERNIGHT` | 仅夜盘 | `DAY` | 实盘 |
