@@ -1,4 +1,4 @@
-"""Read-only OpenD market queries and local data request failures."""
+"""Read-only OpenD market queries and local data notifications."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from datetime import date, datetime
 from typing import ClassVar, Literal
 
 from nautilus_trader.core.uuid import UUID4
-from nautilus_trader.model.data import BarType
+from nautilus_trader.model.data import Bar, BarType
 from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
 
 from futu_opend_nt.common import instrument_id_to_futu_security
@@ -16,6 +16,16 @@ from futu_opend_nt.parsing.combo import is_spread_id
 
 type Security = tuple[int, str]
 type RequestFailureReason = Literal["query_failed", "unsupported", "volume_out_of_range"]
+
+
+@dataclass(frozen=True, slots=True)
+class FutuBarUpdate:
+    """A provisional OpenD bar, delivered locally outside the completed-bar cache."""
+
+    TOPIC: ClassVar[str] = "events.futu.bar_update"
+
+    client_id: ClientId
+    bar: Bar
 
 
 @dataclass(frozen=True, slots=True)

@@ -15,6 +15,7 @@ def __getattr__(name):
         "FutuLiveDataClientFactory": "futu_opend_nt.factories",
         "FutuLiveExecClientFactory": "futu_opend_nt.factories",
         "FutuInstrumentProvider": "futu_opend_nt.providers",
+        "FutuBarUpdate": "futu_opend_nt.markets",
         "FutuDataRequestFailure": "futu_opend_nt.markets",
         "FutuFillRevision": "futu_opend_nt.fills",
         "FutuMarketState": "futu_opend_nt.markets",
@@ -32,6 +33,7 @@ def __getattr__(name):
 
 __all__ = [
     "FUTU_VENUE",
+    "FutuBarUpdate",
     "FutuConnectionManager",
     "FutuDataClientConfig",
     "FutuDataRequestFailure",

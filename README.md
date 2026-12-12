@@ -344,6 +344,26 @@ K 线的 `ts_event` 保留 OpenD 的时间标签。分钟线可能以周期末�
 
 长周期的成交量可能超过 `nautilus_trader.model.objects.QUANTITY_MAX`。例如[标准精度构建](https://nautilustrader.io/docs/latest/concepts/overview/)的上限为 18,446,744,073。适配器不会截断、缩放或静默跳过超限 K 线。可以改查较短周期，或用 `PyFutuClient.get_history_kl()` 读取未经 `Quantity` 转换的原始成交量。
 
+### 读取未完成的 K 线
+
+默认情况下，`on_bar` 和 K 线缓存只接收完成值。需要观察盘中变化时，在行情客户端配置中设置 `publish_bar_updates=True`，保留 `handle_revised_bars=False`。照常订阅 K 线，在同一节点的消息总线上监听更新。两者共用一次 OpenD 订阅。
+
+```python
+from futu_opend_nt import FutuBarUpdate, FutuDataClientConfig
+
+data_config = FutuDataClientConfig(publish_bar_updates=True)
+
+def on_update(event: FutuBarUpdate) -> None:
+    bar = event.bar
+    print(event.client_id, bar.bar_type, bar.ts_event, bar.close, bar.volume)
+
+msgbus.subscribe(topic=FutuBarUpdate.TOPIC, handler=on_update)
+```
+
+`events.futu.bar_update` 只在本机发布，`event.bar.is_revision` 为 `True`。同一个 `bar_type` 和 `ts_event` 可能收到多次更新。每次是该周期截至当时的快照，成交量不能逐次累加。未完成的 K 线遇到断线会被丢弃。只有网关重新推送，适配器才会继续处理那根 K 线。
+
+原有的 `handle_revised_bars=True` 仍会把更新交给 NautilusTrader 的数据引擎。在 1.222.0 和 1.231.0 的回环测试中，同时启用引擎的 `validate_data_sequence=True` 会让缓存同时保留同一周期的更新和完成值。启用顺序校验时，建议按上面的配置单独监听更新。
+
 ### 十档盘口
 
 在策略中调用 `self.subscribe_order_book_depth(instrument_id, depth=10)`，通过 `on_order_book_depth` 接收 `OrderBookDepth10`。盘口按实际权限返回，缺失档位使用空委托填充。每档的委托笔数来自 OpenD。同一证券的一档报价、十档快照和 L2 增量共用一次盘口订阅。OpenD 不提供历史十档回放，历史深度请求返回空列表。
@@ -396,7 +416,8 @@ self.subscribe_option_chain(series, strike_range=strikes)
 | `rsa_key_path` | 与 OpenD 共用的 RSA 私钥（PEM）。配置后要求 RSA 握手和 AES-CBC 加密，协商失败时断开连接 |
 | `request_timeout` | TCP 连接、握手、每个请求各有独立时限，默认各 15 秒。单个请求从等待写入到收到回复共用同一时限 |
 | `reconnect` / `reconnect_interval` | 断线自动重连及间隔 |
-| `handle_revised_bars` | 为 True 时把未完成 K 线的每次更新以 `is_revision=True` 推送 |
+| `publish_bar_updates` | 默认 `False`。设为 `True` 时通过 [FutuBarUpdate](#读取未完成的-k-线) 单独接收未完成 K 线 |
+| `handle_revised_bars` | 默认 `False`。设为 `True` 时数据引擎也会收到 `is_revision=True` 的未完成 K 线。开启顺序校验时建议保持默认值 |
 | `order_book_depth` | 盘口档位上限（港股/美股 10，A 股 5） |
 | `allow_synthetic_quotes` | 默认 `False`。仅在明确接受估算报价时设为 `True`，允许用最新价、价差和当日累计成交量构造报价。估算量不代表一档可成交数量。 |
 | `acc_id` | 默认为 0，仅自动选择唯一匹配交易环境及市场的活跃账户。有多个匹配账户时必须显式指定。 |

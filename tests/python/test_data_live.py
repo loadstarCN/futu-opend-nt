@@ -24,6 +24,7 @@ from nautilus_trader.model.data import (
 from nautilus_trader.model.enums import AggregationSource, BarAggregation, BookAction, BookType, PriceType, RecordFlag
 from nautilus_trader.model.identifiers import InstrumentId, TraderId
 
+from futu_opend_nt import FutuBarUpdate
 from futu_opend_nt.config import FutuDataClientConfig
 from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
@@ -302,6 +303,40 @@ class TestBarPush:
         h.client._handle_push_kl(kl_push(1718400000.0, 345.9))  # stale
         h.client._handle_push_kl(kl_push(1718400120.0, 346.0))
         assert [str(b.close) for b in h.data] == ["345.100", "345.500"]
+
+    @pytest.mark.parametrize("h", [{"publish_bar_updates": True}], indirect=True)
+    def test_bar_notice_preserves_precision_and_does_not_emit_a_final_for_a_retired_stream(self, h, bar_type):
+        notices = []
+        h.msgbus.subscribe(topic=FutuBarUpdate.TOPIC, handler=notices.append)
+        row = kl_push(1718400000.0, 345.1234)
+        row["kl_list"][0]["hp_volume"] = 0.125
+        h.client._handle_push_kl(row)
+        h.client._handle_push_kl(dict(row, rehab_type=2))
+        h.client._handle_push_kl(kl_push(1718399940.0, 345.2))
+        h.run(h.client._unsubscribe_bars(bar_type))
+        h.client._handle_push_kl(kl_push(1718400060.0, 345.5))
+        h.client._flush_completed_bars()
+        (notice,) = notices
+        assert notice.client_id == h.client.id
+        assert notice.bar.bar_type == bar_type and notice.bar.is_revision
+        assert notice.bar.ts_event == 1718400000 * 10**9
+        assert float(notice.bar.close) == 345.1234 and float(notice.bar.volume) == 0.125
+        assert not h.data
+
+    @pytest.mark.parametrize("h", [{"publish_bar_updates": True, "handle_revised_bars": True}], indirect=True)
+    def test_failing_bar_listener_cannot_suppress_native_updates_or_completion(self, h, bar_type):
+        calls = []
+
+        def broken(event):
+            calls.append(event.bar)
+            raise RuntimeError("listener failed")
+
+        h.msgbus.subscribe(topic=FutuBarUpdate.TOPIC, handler=broken)
+        h.client._handle_push_kl(kl_push(1718400000.0, 345.1))
+        h.client._handle_push_kl(kl_push(1718400060.0, 345.2))
+        assert calls == [h.data[0], h.data[2]]
+        assert [b.is_revision for b in h.data] == [True, False, True]
+        assert h.data[1].ts_init == calls[0].ts_init
 
     def test_revisions_emitted_when_enabled(self):
         harness = Harness(handle_revised_bars=True)

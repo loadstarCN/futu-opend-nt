@@ -54,8 +54,11 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
         Allow last price, spread and daily volume to stand in for a missing order book.
     handle_revised_bars : bool, default False
         When True, every K-line push for the *current* (unfinished) bar is
-        forwarded with ``is_revision=True``.  When False only completed bars
-        are emitted.
+        forwarded to the data engine with ``is_revision=True``. Leave False
+        when validating data sequences to keep partial bars out of the cache.
+    publish_bar_updates : bool, default False
+        Also publish unfinished bars as local FutuBarUpdate events. This uses
+        the existing subscription and is independent of handle_revised_bars.
     """
 
     host: str = "127.0.0.1"
@@ -72,6 +75,7 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
     order_book_depth: int = 10
     allow_synthetic_quotes: bool = False
     routing: RoutingConfig = FUTU_DEFAULT_ROUTING
+    publish_bar_updates: bool = False
 
     def __post_init__(self) -> None:
         if type(self.rehab_type) is not int or self.rehab_type not in (0, 1, 2):

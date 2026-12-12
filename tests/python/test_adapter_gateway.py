@@ -6,15 +6,19 @@ receives any order submission or unlock command.
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from time import time
 from types import SimpleNamespace
 
 import pytest
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.core.uuid import UUID4
+from nautilus_trader.data.config import DataEngineConfig
 from nautilus_trader.data.engine import DataEngine
-from nautilus_trader.data.messages import SubscribeInstrument, UnsubscribeInstrument
+from nautilus_trader.data.messages import SubscribeBars, SubscribeInstrument, UnsubscribeBars, UnsubscribeInstrument
 from nautilus_trader.execution.messages import QueryAccount
+from nautilus_trader.model.data import BarType
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.events import OrderAccepted, OrderFilled
 from nautilus_trader.model.identifiers import ClientOrderId
@@ -22,7 +26,7 @@ from nautilus_trader.model.objects import Price, Quantity
 from nautilus_trader.test_kit.stubs.events import TestEventStubs
 from nautilus_trader.test_kit.stubs.execution import TestExecStubs
 
-from futu_opend_nt import FutuFillRevision
+from futu_opend_nt import FutuBarUpdate, FutuFillRevision
 from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
 from futu_opend_nt.factories import FutuLiveDataClientFactory, FutuLiveExecClientFactory
 from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint, static_equity_response
@@ -52,6 +56,17 @@ def _trade(sequence):
         + f_double(12, 1.58)
     )
     return 3011, _ok(f_bytes(1, security) + f_bytes(2, trade))
+
+
+def _minute(stamp, close):
+    security = f_varint(1, 1) + f_str(2, "00700")
+    label = datetime.fromtimestamp(stamp, timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+    row = (
+        f_str(1, label) + f_varint(2, 0)
+        + f_double(3, 320) + f_double(4, 300) + f_double(5, 290) + f_double(6, close)
+        + f_varint(8, 100) + f_double(13, stamp)
+    )
+    return 3007, _ok(f_varint(1, 1) + f_varint(2, 1) + f_bytes(3, security) + f_bytes(4, row))
 
 
 def _deal(status=0, update=1, qty=1.58):
@@ -103,7 +118,7 @@ async def _until(condition):
 
 
 @asynccontextmanager
-async def _clients(*, execution_first=False):
+async def _clients(*, execution_first=False, validate_data_sequence=False, **data_options):
     server = FakeOpenD().start()
     account = header() + f_varint(4, 1) + f_varint(9, 0)
     funds = b"".join(f_double(tag, value) for tag, value in enumerate([900, 1000, 1000, 0, 100, 0, 900], 1))
@@ -116,7 +131,8 @@ async def _clients(*, execution_first=False):
     bus = MessageBus(trader_id=TRADER_ID, clock=clock)
     cache = Cache()
     cache.add_instrument(HK_INSTRUMENT)
-    engine = DataEngine(msgbus=bus, cache=cache, clock=clock)
+    config = DataEngineConfig(validate_data_sequence=validate_data_sequence)
+    engine = DataEngine(msgbus=bus, cache=cache, clock=clock, config=config)
     events, reports, balances, revisions = [], [], [], []
 
     def on_event(event):
@@ -131,7 +147,7 @@ async def _clients(*, execution_first=False):
     bus.subscribe(topic=FutuFillRevision.TOPIC, handler=revisions.append)
     settings = dict(host="127.0.0.1", port=server.port, request_timeout=2.0, reconnect_interval=0.05)
     kwargs = dict(loop=asyncio.get_running_loop(), name="FUTU", msgbus=bus, cache=cache, clock=clock)
-    data = FutuLiveDataClientFactory.create(config=FutuDataClientConfig(**settings), **kwargs)
+    data = FutuLiveDataClientFactory.create(config=FutuDataClientConfig(**settings, **data_options), **kwargs)
     execution = FutuLiveExecClientFactory.create(
         config=FutuExecClientConfig(**settings, trd_env=1, acc_id=ACC_ID, trd_market=1), **kwargs
     )
@@ -190,6 +206,64 @@ def test_instrument_updates_after_reconnect_without_a_quote_subscription():
             requests = [p for p, _ in h.server.received]
             assert requests.count(3202) == 2 and len(updates) == 2
             assert 3001 not in requests
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("mode", ["completed", "native_revisions", "local_updates"])
+@pytest.mark.parametrize("replay_partial", [False, True])
+def test_live_bars_roll_over_and_recover_without_finalizing_a_stale_partial(mode, replay_partial):
+    async def exercise():
+        async with _clients(
+            validate_data_sequence=mode == "local_updates",
+            publish_bar_updates=mode == "local_updates",
+            handle_revised_bars=mode == "native_revisions",
+        ) as h:
+            h.engine.register_client(h.data)
+            bars, notices = [], []
+            listener = bars.append
+            h.bus.subscribe(topic="data.bars.*", handler=listener)
+            h.bus.subscribe(topic=FutuBarUpdate.TOPIC, handler=notices.append)
+            bar_type = BarType.from_str(f"{IID}-1-MINUTE-LAST-EXTERNAL")
+            args = dict(bar_type=bar_type, client_id=h.data.id, venue=IID.venue, ts_init=1)
+            h.engine.execute(SubscribeBars(command_id=UUID4(), **args))
+            await _until(lambda: bool(h.data._active_streams))
+            # Keep the timer from closing the synthetic bars during this burst.
+            start = (int(time()) // 60 + 1) * 60
+            h.server.push_batch([_minute(start, 300), _minute(start, 301), _minute(start + 60, 302)])
+            await _until(lambda: h.cache.bar_count(bar_type) == 1)
+            assert float(h.cache.bar(bar_type).close) == 301
+
+            h.server.drop_connections()
+            await _until(lambda: h.data._restored_generation == 2 and h.execution._restored_generation == 2)
+            assert not h.data._partial_bars
+            # A completed minute may be replayed. The unfinished minute may be
+            # absent or have a new close after the outage.
+            burst = [_minute(start, 310)]
+            if replay_partial:
+                burst.append(_minute(start + 60, 303))
+            burst.extend([
+                _minute(start + 120, 304), _minute(start + 60, 311),
+                _minute(start + 120, 305), _minute(start + 180, 306),
+            ])
+            h.server.push_batch(burst)
+            await _until(lambda: float(h.cache.bar(bar_type).close) == 305)
+            completed = [(start, 301), (start + 120, 305)]
+            updates = [300, 301, 302, 304, 305, 306]
+            if replay_partial:
+                completed.insert(1, (start + 60, 303))
+                updates.insert(3, 303)
+            final_bars = [b for b in bars if not b.is_revision]
+            assert [(b.ts_event, float(b.close)) for b in final_bars] == [(ts * 10**9, p) for ts, p in completed]
+            assert h.cache.bars(bar_type) == final_bars[::-1]
+            assert [float(b.close) for b in bars if b.is_revision] == (updates if mode == "native_revisions" else [])
+            assert [float(e.bar.close) for e in notices] == (updates if mode == "local_updates" else [])
+            assert all(e.client_id == h.data.id and e.bar.is_revision and e.bar.bar_type == bar_type for e in notices)
+            h.bus.unsubscribe(topic="data.bars.*", handler=listener)
+            h.engine.execute(UnsubscribeBars(command_id=UUID4(), **args))
+            await _until(lambda: not h.data._active_streams)
+            assert not h.data._partial_bars and not h.data.subscribed_bars()
+            assert sum(proto == 3001 for proto, _ in h.server.received) == 3
 
     asyncio.run(exercise())
 

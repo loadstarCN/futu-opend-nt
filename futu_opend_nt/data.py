@@ -52,6 +52,7 @@ from futu_opend_nt.constants import (
 )
 from futu_opend_nt.limits import RequestWindow
 from futu_opend_nt.markets import (
+    FutuBarUpdate,
     FutuDataRequestFailure,
     FutuMarketState,
     FutuTradingDay,
@@ -540,9 +541,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 continue
             if bar is None or not bar.ts_event:
                 continue
-            self._on_bar_update(bar_type, bar, kl, instrument, ts_init)
+            self._on_bar_update(bar_type, bar)
 
-    def _on_bar_update(self, bar_type: BarType, bar: Bar, kl: dict, instrument, ts_init: int) -> None:
+    def _on_bar_update(self, bar_type: BarType, bar: Bar) -> None:
         last_emitted = self._last_emitted_bar_ts.get(bar_type, -1)
         if bar.ts_event <= last_emitted:
             return  # late update for a bar already emitted as complete
@@ -555,10 +556,22 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 self._emit_complete_bar(bar_type, partial)
         self._partial_bars[bar_type] = bar
 
+        if not (self._config.publish_bar_updates or self._config.handle_revised_bars):
+            return
+        revision = Bar(
+            bar_type=bar_type, open=bar.open, high=bar.high, low=bar.low, close=bar.close,
+            volume=bar.volume, ts_event=bar.ts_event, ts_init=bar.ts_init, is_revision=True,
+        )
+        if self._config.publish_bar_updates:
+            # Under sequence validation, DataEngine may cache a revision as
+            # a new bar and later append a second record for its final value.
+            event = FutuBarUpdate(client_id=self.id, bar=revision)
+            try:
+                self._msgbus.publish(topic=event.TOPIC, msg=event, external_pub=False)
+            except Exception:
+                self._log.error("Failed to publish FutuBarUpdate to a local handler")
         if self._config.handle_revised_bars:
-            revision = parse_futu_bar(kl, bar_type, instrument, ts_init=ts_init, is_revision=True)
-            if revision is not None:
-                self._handle_data(revision)
+            self._handle_data(revision)
 
     def _emit_complete_bar(self, bar_type: BarType, bar: Bar) -> None:
         self._last_emitted_bar_ts[bar_type] = bar.ts_event
