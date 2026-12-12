@@ -13,6 +13,7 @@ from nautilus_trader.execution.reports import (
     PositionStatusReport,
 )
 from nautilus_trader.model.enums import (
+    ContingencyType,
     LiquiditySide,
     OrderSide,
     OrderStatus,
@@ -262,11 +263,37 @@ def client_order_id_from_remark(remark: str | None) -> ClientOrderId | None:
 
 def _fill_outside_rth_from_tags(tags: list[str] | None) -> bool | None:
     """Read the ``FUTU_RTH:0|1`` order tag."""
+    selected = None
     for tag in tags or []:
         if tag.startswith(FUTU_TAG_FILL_OUTSIDE_RTH + ":"):
             value = tag.split(":", 1)[1].strip().lower()
-            return value in ("1", "true", "yes")
-    return None
+            if value not in ("1", "true", "yes", "0", "false", "no"):
+                raise ValueError("Expected FUTU_RTH:0 or FUTU_RTH:1")
+            enabled = value in ("1", "true", "yes")
+            if selected is not None and selected != enabled:
+                raise ValueError("Conflicting FUTU_RTH tags")
+            selected = enabled
+    return selected
+
+
+def _validate_order_constraints(order: Order) -> None:
+    """Avoid silently changing the order's units, execution rules or trigger source."""
+    if order.contingency_type != ContingencyType.NO_CONTINGENCY or order.linked_order_ids or order.parent_order_id:
+        raise ValueError("Cannot transmit linked orders independently")
+    if order.is_post_only:
+        raise ValueError("Futu does not support post-only orders")
+    if order.is_reduce_only:
+        raise ValueError("The adapter cannot enforce reduce-only on OpenD")
+    if order.is_quote_quantity:
+        raise ValueError("OpenD expects units or contracts, cannot submit quote quantity")
+    if getattr(order, "display_qty", None) is not None:
+        raise ValueError("The adapter cannot transmit a display quantity")
+    if order.emulation_trigger != TriggerType.NO_TRIGGER and order.status != OrderStatus.RELEASED:
+        raise ValueError("A locally emulated order must be released before submission")
+    if getattr(order, "trigger_instrument_id", None) not in (None, order.instrument_id):
+        raise ValueError("The adapter cannot transmit a different trigger instrument")
+    if getattr(order, "trigger_type", None) not in (None, TriggerType.DEFAULT, TriggerType.LAST_PRICE):
+        raise ValueError("The adapter cannot transmit the requested trigger source")
 
 
 def build_futu_order_params(
@@ -278,8 +305,7 @@ def build_futu_order_params(
     Raises ``ValueError`` for combinations Futu cannot express (IOC/FOK, post-only,
     unsupported order types), so the caller can reject the order up front.
     """
-    if order.is_post_only:
-        raise ValueError("Futu does not support post-only orders")
+    _validate_order_constraints(order)
 
     order_type = nautilus_order_type_to_futu(order.order_type)
     params: dict[str, Any] = {

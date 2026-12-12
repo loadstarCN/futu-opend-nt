@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reject order constraints the adapter cannot preserve, including quote-denominated quantity, reduce-only, display size and unsupported trigger sources. Deny new members of `SubmitOrderList` locally without splitting brackets or linked orders.
 - Handle NautilusTrader `QueryAccount` with account validation and optional `refresh_cache`. Serialize balance reads, share per-account query limits within the event loop, and follow up when a new fill arrives during a refresh.
 - Discard stale balances and reconciliation results after connection or account changes, including changes during quota waits. Scope deal revisions to their order. Reconcile duplicate net positions across market routes and report conflicting snapshots.
 - Require explicit success on all seven OpenD push types. Discard failed frames without exposing the gateway message or losing the next valid update.

@@ -148,6 +148,10 @@ self.cancel_all_orders(instrument_id)
 `LIMIT_IF_TOUCHED`、`TRAILING_STOP_MARKET`、`TRAILING_STOP_LIMIT`；有效期 `DAY` / `GTC`。
 美股盘前盘后成交通过 `FutuExecClientConfig.fill_outside_rth` 或订单 tag `FUTU_RTH:1` 开启。
 
+**委托约束（当前源码）** 单笔委托到达适配器时，数量必须是证券数量或合约张数。仍按金额计量的 `quote_quantity`、只减仓 `reduce_only`、只挂单 `post_only`、指定展示量、尚未释放的本地模拟触发单，以及无法映射的触发价格来源或跨合约触发条件，都会在本地拒绝。美股时段标签可用 `FUTU_RTH:0` 或 `FUTU_RTH:1`，互相矛盾或格式错误的值会导致拒单。
+
+适配器不会拆分 `SubmitOrderList`、括号单或其他关联委托。收到委托列表时，会为每个尚未提交的新订单生成 `OrderDenied`。单独递交仍带关联关系的订单也会被拒绝。下方的美股期权组合通过独立的组合接口整单提交。
+
 ### 美股期权组合（仅模拟）
 
 从 0.7.0 起支持美股期权组合。协议按富途 SDK 10.9.6908 的

@@ -17,7 +17,7 @@ from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.common.providers import InstrumentProvider
 from nautilus_trader.core.datetime import dt_to_unix_nanos
-from nautilus_trader.execution.messages import QueryAccount
+from nautilus_trader.execution.messages import QueryAccount, SubmitOrderList
 from nautilus_trader.execution.reports import (
     FillReport,
     OrderStatusReport,
@@ -1049,13 +1049,32 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     # Commands
     # ------------------------------------------------------------------
 
+    def _is_new_submission(self, order: Order) -> bool:
+        key = order.client_order_id.value
+        return (
+            key not in self._submitting and key not in self._lookup_tasks
+            and order.status in (OrderStatus.INITIALIZED, OrderStatus.RELEASED)
+            and self._cache.venue_order_id(order.client_order_id) is None
+        )
+
+    async def _submit_order_list(self, command: SubmitOrderList) -> None:
+        """Decline each new member. Splitting a list could remove its execution constraints."""
+        reason = "OpenD adapter does not support SubmitOrderList or linked orders"
+        for order in command.order_list.orders:
+            if self._is_new_submission(order):
+                self.generate_order_denied(
+                    strategy_id=order.strategy_id,
+                    instrument_id=order.instrument_id,
+                    client_order_id=order.client_order_id,
+                    reason=reason,
+                    ts_event=self._clock.timestamp_ns(),
+                )
+
     async def _submit_order(self, command: Any) -> None:
         """Submit a new order."""
         order: Order = command.order
         key = order.client_order_id.value
-        if key in self._submitting or key in self._lookup_tasks or order.status not in (
-            OrderStatus.INITIALIZED, OrderStatus.RELEASED,
-        ):
+        if not self._is_new_submission(order):
             self._log.warning(f"Ignoring repeated submission of {key}")
             return
         self._submitting.add(key)
@@ -1098,8 +1117,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     raise ValueError("Spread underlying or multiplier does not match its legs")
                 if order.order_type != OrderType.LIMIT or order.time_in_force != TimeInForce.DAY:
                     raise ValueError("Option spreads require LIMIT and DAY")
-                if order.is_reduce_only or order.is_quote_quantity or params["fill_outside_rth"]:
-                    raise ValueError("Option spreads do not support reduce-only, quote quantity or extended hours")
+                if params["fill_outside_rth"]:
+                    raise ValueError("Option spreads do not support extended hours")
                 if not params["qty"].is_integer() or params["qty"] <= 0:
                     raise ValueError("Option spread quantity must be a positive integer")
                 legs = combo_legs(instrument_id, order.side)
