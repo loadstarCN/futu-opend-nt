@@ -13,24 +13,13 @@ from futu_opend_nt.cli import _version_support, main
 from futu_opend_nt.parsing.market_data import HAS_OPTION_GREEKS
 from tests.integration.test_connect import main as check_connection
 from tests.python.fake_opend import FakeOpenD, error_response, f_bytes, f_double, f_str, f_varint
+from tests.python.fake_opend import global_state_response as _state
 
 rust = pytest.importorskip("futu_opend_nt._rust")
 
 
 def _reply(payload):
     return f_varint(1, 0) + f_bytes(4, payload)
-
-
-def _state(quote=True, trade=True):
-    return _reply(
-        b"".join(f_varint(tag, 1) for tag in range(1, 6))
-        + f_varint(6, int(quote))
-        + f_varint(7, int(trade))
-        + f_varint(8, 1090)
-        + f_varint(9, 6908)
-        + f_varint(10, 1800000000)
-        + f_str(13, "private-internal-server")
-    )
 
 
 def _account(idx, kind, *, market=2, env=0, status=0):

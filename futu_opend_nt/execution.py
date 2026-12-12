@@ -1298,6 +1298,22 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     # Commands
     # ------------------------------------------------------------------
 
+    async def _check_session_version(self, generation: int, timeout: float) -> None:
+        # Resolve 9.4's build before reserving a dispatch. The native client
+        # caches the result on that socket and verifies it again at placement.
+        try:
+            version = self._client.server_version()
+            if type(version) is int and version > 904:
+                return
+            if type(version) is int and version == 904:
+                async with asyncio.timeout(timeout):
+                    build = await asyncio.to_thread(self._client.get_server_build_no, **self._pin(generation))
+                if type(build) is int and build >= 5408:
+                    return
+        except Exception:
+            raise ValueError("Unable to verify OpenD support for the requested US order session") from None
+        raise ValueError("Explicit US order session requires OpenD 9.4.5408 or newer")
+
     async def _write_trade[T](
         self, order: Order, market: int, method: Callable[..., T], *args: Any, change: _OrderChange | None = None,
         order_session: int | None = None,
@@ -1317,7 +1333,15 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             return lambda: method(session.env, session.account, market, *args, **pin)
 
         try:
-            return await window.dispatch(self._config.request_timeout, prepare)
+            timeout = self._config.request_timeout
+            if order_session is not None:
+                self._check_dispatch(session, market, order, change)
+                deadline = monotonic() + timeout
+                await self._check_session_version(session.generation, timeout)
+                timeout = deadline - monotonic()
+                if timeout <= 0:
+                    raise ValueError("OpenD order expired while verifying session support")
+            return await window.dispatch(timeout, prepare)
         except ValueError as exc:
             if dispatched:
                 raise

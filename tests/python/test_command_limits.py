@@ -226,6 +226,7 @@ def test_us_simulation_rejects_extended_hours_before_sending(h, tag):
 @pytest.mark.parametrize(("env", "tag", "session"), [(0, "RTH", 1), (1, "ETH", 2), (1, "ALL", 3), (1, "OVERNIGHT", 4)])
 def test_explicit_us_session_reaches_only_the_mocked_order_method(h, env, tag, session):
     h.client._trd_env = env
+    h.rust.server_version.return_value = 1005
     order = h.add_limit_order(
         instrument=US_INSTRUMENT, submitted=False, time_in_force=TimeInForce.DAY, tags=[f"FUTU_SESSION:{tag}"],
     )
@@ -234,6 +235,36 @@ def test_explicit_us_session_reaches_only_the_mocked_order_method(h, env, tag, s
     args, kwargs = h.rust.place_order.call_args
     assert args[0] == env and args[11] is None
     assert kwargs["session"] == session
+    h.rust.get_server_build_no.assert_not_called()
+
+
+@pytest.mark.parametrize(("version", "build", "supported"), [
+    (None, 5418, False), (903, 5418, False), (904, 5407, False), (904, 5408, True), (904, 5418, True),
+    (904, TimeoutError("unknown"), False), (904, None, False),
+])
+def test_session_build_is_checked_before_dispatch(h, version, build, supported):
+    h.rust.server_version.return_value = version
+    h.rust.get_server_build_no.side_effect = [build]
+    order = h.add_limit_order(instrument=US_INSTRUMENT, submitted=False, tags=["FUTU_SESSION:RTH"])
+    h.run(h.client._submit_order(command_for(order, order=order)))
+    assert h.rust.get_server_build_no.call_count == int(version == 904)
+    assert h.rust.place_order.call_count == int(supported)
+    assert (order.status == OrderStatus.REJECTED) == (not supported)
+    h.rust.get_order_list.assert_not_called()
+
+
+def test_session_build_lookup_cannot_move_an_order_to_a_new_socket(h):
+    h.rust.server_version.return_value = 904
+
+    def reconnect(**kwargs):
+        h.rust.connection_generation.return_value = 2
+        return 5418
+
+    h.rust.get_server_build_no.side_effect = reconnect
+    order = h.add_limit_order(instrument=US_INSTRUMENT, submitted=False, tags=["FUTU_SESSION:RTH"])
+    h.run(h.client._submit_order(command_for(order, order=order)))
+    h.rust.place_order.assert_not_called()
+    assert "session changed" in h.events_of(OrderRejected)[0].reason
 
 
 def test_cancel_during_ambiguous_submit_lookup_keeps_bounded_read_only_confirmation(h, monkeypatch):

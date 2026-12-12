@@ -5,7 +5,7 @@ pub mod dispatcher;
 
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, OnceCell};
 
 use crate::config::FutuConfig;
 use crate::protocol::FutuMessage;
@@ -20,6 +20,7 @@ pub struct FutuClient {
     keepalive_handle: Option<tokio::task::JoinHandle<()>>,
     recv_handle: Option<tokio::task::JoinHandle<()>>,
     init_response: Option<InitConnectResponse>,
+    server_build: OnceCell<i32>,
     /// `true` from a successful `init()` until the recv loop exits for any
     /// reason (peer closed, IO error, keepalive failure) or `disconnect()`.
     connected_tx: watch::Sender<bool>,
@@ -44,6 +45,7 @@ impl FutuClient {
             keepalive_handle: None,
             recv_handle: None,
             init_response: None,
+            server_build: OnceCell::new(),
             connected_tx,
             request_timeout,
         })
@@ -178,6 +180,19 @@ impl FutuClient {
     /// Get the init response.
     pub fn init_response(&self) -> Option<&InitConnectResponse> {
         self.init_response.as_ref()
+    }
+
+    /// Resolve the build omitted by InitConnect. A replacement socket gets
+    /// a new client. Share one successful lookup only within this connection.
+    pub async fn get_server_build_no(&self) -> Result<i32, init::InitError> {
+        let info = self.init_response().ok_or(ConnectionError::Disconnected)?;
+        self.server_build.get_or_try_init(|| async {
+            let response = init::get_global_state(self, info.login_user_id).await?;
+            response.s2c
+                .filter(|state| state.server_ver == info.server_ver && state.server_build_no > 0)
+                .map(|state| state.server_build_no)
+                .ok_or_else(|| init::InitError::Decode("missing or inconsistent OpenD build".into()))
+        }).await.copied()
     }
 
     /// Clear all pending requests so callers get `Disconnected` instead of hanging.

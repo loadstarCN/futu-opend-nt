@@ -314,6 +314,14 @@ impl PyFutuClient {
             .filter(|version| *version > 0)
     }
 
+    /// Read the build once for this exact connection via GetGlobalState.
+    #[pyo3(signature = (*, expected_generation=None))]
+    fn get_server_build_no(&self, py: Python<'_>, expected_generation: Option<u64>) -> PyResult<i32> {
+        let client = self.client_at(expected_generation)?;
+        py.detach(|| self.runtime.block_on(client.get_server_build_no()))
+            .map_err(|_| PyRuntimeError::new_err("Unable to verify the OpenD build"))
+    }
+
     /// Check if the client is connected to Futu OpenD *and* the connection is
     /// still alive (recv loop running).
     fn is_connected(&self) -> bool {

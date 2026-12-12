@@ -72,6 +72,19 @@ def init_connect_response(conn_id: int = 7, user_id: int = 42, keepalive: int = 
     return f_varint(1, 0) + f_bytes(4, s2c)
 
 
+def global_state_response(quote=True, trade=True, *, version=1090, build=6908):
+    state = (
+        b"".join(f_varint(tag, 1) for tag in range(1, 6))
+        + f_varint(6, int(quote))
+        + f_varint(7, int(trade))
+        + f_varint(8, version)
+        + f_varint(9, build)
+        + f_varint(10, 1800000000)
+        + f_str(13, "private-internal-server")
+    )
+    return f_varint(1, 0) + f_bytes(4, state)
+
+
 def keepalive_response() -> bytes:
     return f_varint(1, 0) + f_bytes(4, f_varint(1, int(time.time())))
 

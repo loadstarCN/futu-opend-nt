@@ -12,7 +12,16 @@ import time
 
 import pytest
 
-from tests.python.fake_opend import FakeOpenD, basic_qot_push, f_bytes, f_double, f_str, f_varint, init_connect_response
+from tests.python.fake_opend import (
+    FakeOpenD,
+    basic_qot_push,
+    f_bytes,
+    f_double,
+    f_str,
+    f_varint,
+    global_state_response,
+    init_connect_response,
+)
 
 pytest.importorskip("futu_opend_nt._rust", reason="Rust extension not built (run `maturin develop`)")
 
@@ -215,9 +224,40 @@ def test_push_requires_explicit_success_even_with_a_payload(connected, server, p
 
 
 def test_explicit_order_session_fails_closed_on_legacy_opend(connected, server):
-    with pytest.raises(ValueError, match="newer than 9.4"):
+    with pytest.raises(ValueError, match="9.4.5408"):
         connected.place_order(1, 42, 2, 1, 1, "AAPL", 1.0, 123.0, session=4)
-    assert not any(proto == 2202 for proto, _ in server.received)
+    assert not any(proto in (1002, 2202) for proto, _ in server.received)
+
+
+def test_session_build_is_bound_to_one_connection_and_cannot_be_forged_by_a_mismatched_response(server):
+    server.handlers[1001] = lambda _: init_connect_response(version=904)
+    header = f_varint(1, 0) + f_varint(2, 42) + f_varint(3, 2)
+    server.handlers[2202] = lambda _: f_varint(1, 0) + f_bytes(4, f_bytes(1, header) + f_varint(2, 801))
+    client = PyFutuClient()
+    args = (0, 42, 2, 1, 1, "AAPL", 1.0, 123.0)
+    _connect(client, server)
+    try:
+        first = client.connection_generation()
+        client.place_order(*args)
+        assert not any(p == 1002 for p, _ in server.received)
+        server.handlers[1002] = lambda _: global_state_response(version=1005, build=6508)
+        with pytest.raises(ValueError, match="9.4.5408"):
+            client.place_order(*args, session=1)
+        server.handlers[1002] = lambda _: global_state_response(version=904, build=5408)
+        assert client.get_server_build_no(expected_generation=first) == 5408
+        assert client.place_order(*args, session=1)["order_id"] == 801
+        assert sum(p == 1002 for p, _ in server.received) == 2
+        client.disconnect()
+        _connect(client, server)
+        server.handlers[1002] = lambda _: global_state_response(version=904, build=5407)
+        with pytest.raises(ValueError, match="generation"):
+            client.get_server_build_no(expected_generation=first)
+        with pytest.raises(ValueError, match="9.4.5408"):
+            client.place_order(*args, session=1)
+        assert sum(p == 1002 for p, _ in server.received) == 3
+        assert sum(p == 2202 for p, _ in server.received) == 2
+    finally:
+        client.disconnect()
 
 
 def test_order_session_wire_and_reconciliation(server):
