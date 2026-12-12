@@ -158,6 +158,7 @@ def test_blocked_executor_cannot_move_a_write_to_another_session(h, op, reason):
     assert not h.client._lookup_tasks
     if reason == "task_cancel":
         assert [(it.operation, it.outcome) for it in notices] == [(op, "NOT_SENT")]
+        assert order.status == (OrderStatus.REJECTED if op == "submit" else OrderStatus.ACCEPTED)
     elif reason != "shutdown":
         cls = {"submit": OrderRejected, "modify": OrderModifyRejected, "cancel": OrderCancelRejected}[op]
         assert len(h.events_of(cls)) == 1
@@ -219,3 +220,95 @@ def test_us_simulation_rejects_extended_hours_before_sending(h):
     h.run(h.client._submit_order(command_for(order, order=order)))
     h.rust.place_order.assert_not_called()
     assert "extended hours" in h.events_of(OrderRejected)[0].reason
+
+
+def test_cancel_during_ambiguous_submit_lookup_keeps_bounded_read_only_confirmation(h, monkeypatch):
+    monkeypatch.setattr(execution, "_CONFIRMATION_DELAYS", (0.01,))
+    order = h.add_limit_order(submitted=False)
+    h.rust.place_order.side_effect = TimeoutError("write acknowledged too late")
+    entered = asyncio.Event()
+    release = Event()
+
+    def query(*args):
+        if h.rust.get_order_list.call_count == 1:
+            h.loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return []
+        return [h.order_push(remark=order.client_order_id.value)["order"]]
+
+    async def exercise():
+        h.rust.get_order_list.side_effect = query
+        submit = asyncio.create_task(h.client._submit_order(command_for(order, order=order)))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            submit.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await submit
+            assert order.status == OrderStatus.SUBMITTED and h.client._lookup_tasks
+        finally:
+            release.set()
+        await asyncio.gather(*h.client._lookup_tasks.values())
+
+    h.run(exercise())
+    assert order.status == OrderStatus.ACCEPTED
+    assert h.rust.place_order.call_count == 1 and h.rust.get_order_list.call_count == 2
+
+
+@pytest.mark.parametrize("op", ["modify", "cancel"])
+def test_change_canceled_before_original_submit_ack_is_not_dispatched(h, op):
+    order = h.add_limit_order()
+    (h.pending_update if op == "modify" else h.pending_cancel)(order)
+    key = order.client_order_id.value
+    h.client._submission_ready[key] = asyncio.Event()
+    issues = []
+    h.msgbus.subscribe(topic=FutuOrderCommandIssue.TOPIC, handler=issues.append)
+
+    async def exercise():
+        task = asyncio.create_task(getattr(h.client, f"_{op}_order")(command_for(order)))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        h.client._handle_push_order(h.order_push(remark=key))
+
+    h.run(exercise())
+    assert [(issue.operation, issue.outcome) for issue in issues] == [(op, "NOT_SENT")]
+    assert order.status == OrderStatus.ACCEPTED and not h.client._lookup_tasks
+    h.rust.modify_order.assert_not_called()
+
+
+@pytest.mark.parametrize("op", ["modify", "cancel"])
+def test_change_canceled_during_write_keeps_only_read_only_lookups(h, op, monkeypatch):
+    monkeypatch.setattr(execution, "_CONFIRMATION_DELAYS", (0.01,))
+    order = h.add_limit_order()
+    h.accept(order)
+    (h.pending_update if op == "modify" else h.pending_cancel)(order)
+    entered = asyncio.Event()
+    release = Event()
+
+    def send(*args):
+        h.loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+
+    async def exercise():
+        h.rust.modify_order.side_effect = send
+        h.rust.get_order_list.return_value = [h.order_push(status=5 if op == "modify" else 15, price=301)["order"]]
+        task = asyncio.create_task(getattr(h.client, f"_{op}_order")(command_for(order)))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert h.client._lookup_tasks
+        finally:
+            release.set()
+        await asyncio.gather(*h.client._lookup_tasks.values())
+
+    h.run(exercise())
+    h.rust.modify_order.assert_called_once()
+    h.rust.get_order_list.assert_called_once()
+    assert not h.client._pending_cancels and not h.client._pending_edits
+    if op == "modify":
+        assert order.status == OrderStatus.ACCEPTED and float(order.price) == 301
+    else:
+        assert order.status == OrderStatus.CANCELED

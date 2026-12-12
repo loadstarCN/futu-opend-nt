@@ -340,7 +340,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     def _command_issue(self, order: Order, operation: OrderOperation, outcome: CommandOutcome) -> None:
         issue = FutuOrderCommandIssue(
-            account_id=self.account_id_str, instrument_id=order.instrument_id, client_order_id=order.client_order_id,
+            account_id=order.account_id or self.account_id_str,
+            instrument_id=order.instrument_id, client_order_id=order.client_order_id,
             venue_order_id=order.venue_order_id or self._cache.venue_order_id(order.client_order_id),
             operation=operation, outcome=outcome, ts_init=self._clock.timestamp_ns(),
         )
@@ -348,6 +349,32 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._msgbus.publish(topic=issue.TOPIC, msg=issue, external_pub=False)
         except Exception:
             self._log.error("Failed to publish FutuOrderCommandIssue to a local handler")
+
+    def _withdraw_unsent(self, order: Order, operation: OrderOperation) -> None:
+        """Roll back the pending command only when Nautilus has a prior state."""
+        if order.is_closed:
+            return
+        self._command_issue(order, operation, "NOT_SENT")
+        if not self._owns_order(order):
+            return
+        reason = "Command task canceled before dispatch to OpenD"
+        if operation == "submit":
+            if self._cache.venue_order_id(order.client_order_id) is None:
+                self.generate_order_rejected(
+                    strategy_id=order.strategy_id, instrument_id=order.instrument_id,
+                    client_order_id=order.client_order_id, reason=reason, ts_event=self._clock.timestamp_ns(),
+                )
+            return
+        if order.venue_order_id is None:
+            return  # no rollback to SUBMITTED before first acceptance
+        status = OrderStatus.PENDING_UPDATE if operation == "modify" else OrderStatus.PENDING_CANCEL
+        if order.status == status:
+            reject = self.generate_order_modify_rejected if operation == "modify" else self.generate_order_cancel_rejected
+            reject(
+                strategy_id=order.strategy_id, instrument_id=order.instrument_id,
+                client_order_id=order.client_order_id, venue_order_id=order.venue_order_id,
+                reason=reason, ts_event=self._clock.timestamp_ns(),
+            )
 
     @staticmethod
     def _awaiting_acceptance(order: Order) -> bool:
@@ -1254,14 +1281,20 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             # Cancelling the caller does not cancel a socket write. Only an
             # already dispatched command can require a read-only lookup.
             if not self._confirmation_received(order, change):
-                if dispatched and self._lifecycle == session.lifecycle:
+                if (
+                    dispatched and self._lifecycle == session.lifecycle and self._owns_order(order)
+                    and (self._trd_env, self._acc_id) == (session.env, session.account)
+                ):
                     self._schedule_confirmation(order, market, change, acknowledged=True)
                 else:
                     if change is not None:
                         pending = self._pending_edits if change.terms is not None else self._pending_cancels
                         pending.pop(change.venue_id.value, None)
                     op: OrderOperation = "submit" if change is None else "modify" if change.terms is not None else "cancel"
-                    self._command_issue(order, op, "UNKNOWN" if dispatched else "NOT_SENT")
+                    if dispatched:
+                        self._command_issue(order, op, "UNKNOWN")
+                    else:
+                        self._withdraw_unsent(order, op)
             raise
 
     def _check_dispatch(
@@ -1410,6 +1443,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         except Exception as e:
             if self._cache.venue_order_id(order.client_order_id) is not None:
                 self._log.warning(f"Received a push for {order.client_order_id} before submission failed: {e}")
+                if self._acquired and not self._submission_confirmed(order):
+                    self._schedule_confirmation(order, trd_market)
                 return
             if outcome_unknown(e):
                 await self._resolve_uncertain_submit(order, trd_market, str(e))
@@ -1538,8 +1573,21 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     async def _resolve_uncertain_submit(self, order: Order, market: int, reason: str) -> None:
         """Only query. The venue might already have accepted the original request."""
         self._log.warning(f"Submission outcome unknown for {order.client_order_id}: {reason}")
-        if not await self._lookup_confirmation(order, market):
-            self._schedule_confirmation(order, market)
+        session = self._query_session()
+        try:
+            if await self._lookup_confirmation(order, market):
+                return
+        finally:
+            if (
+                session.lifecycle == self._lifecycle and market in self._trd_market_auth_list
+                and (session.env, session.account) == (self._trd_env, self._acc_id)
+                and not self._submission_confirmed(order)
+            ):
+                # Even cancellation of the caller during the first lookup
+                # cannot prove that the venue did not accept the order.
+                self._schedule_confirmation(order, market)
+            elif not self._submission_confirmed(order):
+                self._command_issue(order, "submit", "UNKNOWN")
 
     async def _change_venue_id(self, order: Order, requested: VenueOrderId | None) -> VenueOrderId | None:
         """The submit reply may be indexed before an order push updates the order."""
@@ -1632,6 +1680,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 float(trigger_price) if trigger_price is not None else None,
                 change=change,
             )
+        except asyncio.CancelledError:
+            if change is None:
+                self._withdraw_unsent(order, "modify")
+            raise
         except Exception as e:
             if change is not None:
                 if self._confirmation_received(order, change):
@@ -1713,6 +1765,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if self._acquired and not self._confirmation_received(order, change):
                 self._schedule_confirmation(order, market, change, acknowledged=True)
             self._log.info(f"Cancel requested: {order.client_order_id} ({venue_order_id})")
+        except asyncio.CancelledError:
+            if change is None:
+                self._withdraw_unsent(order, "cancel")
+            raise
         except Exception as e:
             if change is not None:
                 if self._confirmation_received(order, change):
