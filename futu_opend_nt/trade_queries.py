@@ -42,10 +42,12 @@ _TRADE_LIMITS: WeakKeyDictionary[asyncio.AbstractEventLoop, TradeQueryLimit] = W
 class TradeQueryLimit:
     """Share OpenD's independent account limits between clients in a loop."""
 
+    CHANGES_PER_WINDOW = 20
+
     def __init__(self) -> None:
         self._windows: dict[tuple[int, str], RequestWindow] = defaultdict(lambda: RequestWindow(10))
         self._placements: dict[int, CommandWindow] = defaultdict(lambda: CommandWindow(15, 0.02))
-        self._changes: dict[int, CommandWindow] = defaultdict(lambda: CommandWindow(20, 0.04))
+        self._changes: dict[int, CommandWindow] = defaultdict(lambda: CommandWindow(TradeQueryLimit.CHANGES_PER_WINDOW, 0.04))
 
     @classmethod
     def for_loop(cls, loop: asyncio.AbstractEventLoop) -> TradeQueryLimit:

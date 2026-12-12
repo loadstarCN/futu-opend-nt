@@ -202,6 +202,62 @@ def test_fill_above_previous_order_size_follows_the_amendment_event(h):
     assert h.order.quantity == 120 and h.order.filled_qty == 110 and h.order.leaves_qty == 10
 
 
+@pytest.mark.parametrize("timing", ["replayed", "unversioned", "first_after_ack", "push_before_ack"])
+def test_delayed_acceptance_cannot_reverse_a_successful_amendment(h, timing):
+    old = h.order_push(update_timestamp=None if timing == "unversioned" else 1718400001.0)
+    new = h.order_push(qty=120, price=310, update_timestamp=1718400002.0)
+    if timing != "first_after_ack":
+        h.client._handle_push_order(old)
+    h.rust.modify_order.side_effect = None
+    if timing == "push_before_ack":
+        async def confirm():
+            h.client._handle_push_order(dict(new, order=dict(new["order"], update_timestamp=1718400001.0)))
+
+        def modify(*args):
+            asyncio.run_coroutine_threadsafe(confirm(), h.loop).result(timeout=2)
+
+        h.rust.modify_order.side_effect = modify
+    request(h)
+    assert h.order.quantity == 120 and float(h.order.price) == 310
+    for update in (old, old, new, new):
+        h.client._handle_push_order(update)
+        assert h.order.quantity == 120 and float(h.order.price) == 310
+    assert len(h.events_of(OrderUpdated)) == 1
+    # New broker evidence can legitimately restore the original price and size.
+    h.client._handle_push_order(h.order_push(update_timestamp=1718400003.0))
+    assert h.order.quantity == 100 and float(h.order.price) == 300
+    assert len(h.events_of(OrderUpdated)) == 2
+    h.rust.modify_order.assert_called_once()
+
+
+def test_two_amendments_and_an_intentional_reversal_at_the_same_broker_timestamp(h):
+    old = h.order_push()
+    middle = h.order_push(qty=120, price=310)
+    h.client._handle_push_order(old)
+    h.rust.modify_order.side_effect = None
+    request(h)
+    h.command.quantity = Quantity.from_int(140)
+    request(h)
+    for update in (old, middle, old):
+        h.client._handle_push_order(update)
+    assert h.order.quantity == 140 and float(h.order.price) == 310
+    assert len(h.events_of(OrderUpdated)) == 2
+
+    async def reverse():
+        h.client._handle_push_order(old)
+
+    def modify(*args):
+        asyncio.run_coroutine_threadsafe(reverse(), h.loop).result(timeout=2)
+
+    h.rust.modify_order.side_effect = modify
+    h.command.quantity = Quantity.from_int(100)
+    h.command.price = Price.from_str("300.000")
+    request(h)
+    assert h.order.quantity == 100 and float(h.order.price) == 300
+    assert len(h.events_of(OrderUpdated)) == 3
+    assert h.rust.modify_order.call_count == 3
+
+
 def test_amendment_ack_can_be_ahead_of_cache_and_the_first_order_push(h):
     h.rust.modify_order.side_effect = None
     h.client.generate_order_updated = MagicMock()

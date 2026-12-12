@@ -168,7 +168,9 @@ def test_queued_paper_order_amend_partial_fills_and_cancel():
             amended = _row(5, 2, qty=120, price=301)
             first = _row(10, 3, qty=120, price=301, filled=40, average=297)
             second = _row(10, 4, qty=120, price=301, filled=60, average=298)
-            _push(p.server, amended, first, first, second, first)
+            # Force a duplicate of the original acceptance to arrive after
+            # the command reply and before the updated broker row.
+            _push(p.server, accepted, amended, first, first, second, first)
             await _until(lambda: order.filled_qty == 60)
             _change(p, order, cancel=True)
             await _until(lambda: len(p.calls) == 3)

@@ -6,6 +6,7 @@
 
 The candidate includes the 0.8 market data and 0.9 execution milestones below. The remaining gateway checks are tracked in the [readiness checklist](docs/1.0-readiness.md). This candidate has not been published to PyPI.
 
+- Prevent a delayed copy of a pre-amendment order from reverting a confirmed edit. Allow a newer broker revision or an explicit matching amendment to restore earlier terms.
 - Publish local `FutuSessionStatus` transitions separately for data and execution. Discard order pushes polled across a socket replacement. Verify the public example with a full `TradingNode`, including two reconnections and a missed fill, using a loopback gateway.
 - Allow an explicit `FUTU_SESSION` on a US equity limit order with a compatible gateway. Keep quote settings and the legacy hours flag separate. Retain the returned session code on order pushes and queries.
 - Expose the lazy top-level Python API to static type checkers and verify each exported object against the installed package.

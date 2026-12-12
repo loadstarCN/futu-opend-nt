@@ -192,6 +192,19 @@ class _OrderProgress:
     terms: _OrderTerms | None = None
     deferred: dict | None = None
     missing_total: bool = False
+    superseded: tuple[_OrderTerms, ...] = ()
+
+    def current_terms(self, order: Order) -> _OrderTerms:
+        return self.terms or (
+            order.quantity, order.price if order.has_price else None, order.trigger_price if order.has_trigger_price else None,
+        )
+
+    def record_terms(self, before: _OrderTerms, after: _OrderTerms) -> None:
+        if before != after:
+            # Several changes can share a broker timestamp. Bound the replay
+            # history to one full burst of modifications per working order.
+            self.superseded = (*self.superseded, before)[-TradeQueryLimit.CHANGES_PER_WINDOW:]
+        self.terms = after
 
     @property
     def terminal_seen(self) -> bool:
@@ -897,7 +910,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     deferred = dict(data, order=data["order"].copy())
                     gap = _OrderProgress(
                         max(updated, previous.updated), previous.filled, None, previous.terms,
-                        deferred, missing_total=True,
+                        deferred, missing_total=True, superseded=previous.superseded,
                     )
                     if not previous.terminal_seen or gap.terminal_seen:
                         self._save_progress(order_id, gap)
@@ -929,18 +942,23 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     self._handle_push_order(dict(deferred, order=row))
                 return
 
-            terms = previous.terms
+            progress = _OrderProgress(
+                max(previous.updated, updated), filled, terms=previous.terms, superseded=previous.superseded,
+            )
             # A fill can be the first evidence of an amendment. The engine
             # must see the new quantity before any fill above the old size.
             if nt_status == OrderStatus.ACCEPTED or (
                 order_id in self._pending_edits
                 and nt_status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED, OrderStatus.CANCELED)
             ):
-                terms = self._on_venue_accepted(order, order_data, venue_order_id, instrument, ts_event, terms)
+                self._on_venue_accepted(
+                    order, order_data, venue_order_id, instrument, ts_event, progress,
+                    newer=0 < previous.updated < updated,
+                )
             if nt_status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED):
                 self._accept_once(order, venue_order_id, ts_event)
             if order_data.get("fill_qty") and self._trd_env == FUTU_TRD_ENV_SIMULATE:
-                limit = terms[0] if terms is not None else order.quantity
+                limit = progress.terms[0] if progress.terms is not None else order.quantity
                 if Decimal(str(filled)) > limit.as_decimal():
                     raise ValueError("Cumulative quantity exceeds the confirmed order size")
                 self._apply_simulated_fill(order, venue_order_id, order_data, ts_event)
@@ -948,8 +966,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 # A cancellation terminal would prevent the engine from
                 # applying a missing fill. Preserve the high-water mark and
                 # allow the same revision with complete details to settle it.
-                gap = _OrderProgress(max(previous.updated, updated), filled, None, terms, dict(data, order=data["order"].copy()))
-                self._save_progress(order_id, gap)
+                progress.deferred = dict(data, order=data["order"].copy())
+                self._save_progress(order_id, progress)
                 if previous.deferred is None or previous.filled < filled:
                     self._check_missing_fills(order, venue_order_id)
                 return
@@ -986,9 +1004,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
             terminal = nt_status if nt_status in (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED) else None
             if terminal is not None:
+                progress.terminal = terminal
+                progress.superseded = ()
                 self._pending_edits.pop(order_id, None)
                 self._pending_cancels.pop(order_id, None)
-            self._save_progress(order_id, _OrderProgress(max(previous.updated, updated), filled, terminal, terms))
+            self._save_progress(order_id, progress)
             self._schedule_account_refresh()
         except Exception as e:
             self._log.error(f"Unexpected error in _handle_push_order: {e}")
@@ -1061,17 +1081,17 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     def _on_venue_accepted(
         self, order: Order, order_data: dict, venue_order_id: VenueOrderId, instrument,
-        ts_event: int, previous: _OrderTerms | None,
-    ) -> _OrderTerms | None:
+        ts_event: int, progress: _OrderProgress, *, newer: bool,
+    ) -> None:
         """A SUBMITTED status from Futu: initial acceptance or post-modify acknowledgement."""
         if self._awaiting_acceptance(order) and venue_order_id.value not in self._accepted:
             self._accept_once(order, venue_order_id, ts_event)
             if venue_order_id.value not in self._pending_edits:
-                return None
+                return
 
         pending = self._pending_edits.get(venue_order_id.value)
         if order.status == OrderStatus.PENDING_UPDATE and pending is None:
-            return previous  # the engine has queued the request or its acknowledgement
+            return  # the engine has queued the request or its acknowledgement
 
         new_qty = make_qty(order_data["qty"], instrument)
         if new_qty <= 0:
@@ -1083,16 +1103,18 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             # A stale working order cannot acknowledge a different price or
             # quantity. Never fill missing fields from the local amendment.
             if pending.terms != (new_qty, new_price, new_trigger):
-                return previous
-            del self._pending_edits[venue_order_id.value]
-        current = previous or (
-            order.quantity, order.price if order.has_price else None, order.trigger_price if order.has_trigger_price else None,
-        )
+                return
+        current = progress.current_terms(order)
         terms = (
             new_qty,
             new_price if new_price is not None and current[1] is not None else current[1],
             new_trigger if new_trigger is not None and current[2] is not None else current[2],
         )
+        # The 2205 reply confirms the edit but has no broker timestamp. A
+        # repeated 2208 must not undo it. A later revision or a matching
+        # outstanding edit can deliberately return to the original terms.
+        if pending is None and not newer and terms in progress.superseded:
+            return
         if (pending is not None or terms != current) and not order.is_closed:
             self.generate_order_updated(
                 strategy_id=order.strategy_id,
@@ -1104,7 +1126,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 trigger_price=terms[2],
                 ts_event=ts_event,
             )
-        return terms
+        if pending is not None:
+            self._pending_edits.pop(venue_order_id.value, None)
+        progress.record_terms(current, terms)
 
     def _apply_simulated_fill(self, order: Order, venue_id: VenueOrderId, update: dict, ts: int) -> None:
         """OpenD sends cumulative executions, but no deal stream for simulated accounts."""
@@ -1789,6 +1813,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if self._confirmation_received(order, change):
             return
         del self._pending_edits[venue_order_id.value]
+        progress = self._order_progress.get(venue_order_id.value) or _OrderProgress()
+        before = progress.current_terms(order)
         self.generate_order_updated(
             strategy_id=order.strategy_id,
             instrument_id=order.instrument_id,
@@ -1799,8 +1825,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             trigger_price=trigger_price,
             ts_event=self._clock.timestamp_ns(),
         )
-        progress = self._order_progress.get(venue_order_id.value) or _OrderProgress()
-        progress.terms = (quantity, price, trigger_price)
+        progress.record_terms(before, (quantity, price, trigger_price))
         self._save_progress(venue_order_id.value, progress)
         self._log.info(f"Order modified: {order.client_order_id} ({venue_order_id})")
 
