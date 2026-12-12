@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 0.9.0 · Local verification build
+
+This build includes the 0.8 market data work and the 0.9 execution changes. The public release baseline is 0.7.0. See [the acceptance record](docs/1.0-readiness.md) for the tested environments and remaining gateway checks.
+
 - Reject order quantities and prices that would change in transit. Check simulation account products, trading sessions and the Stock Connect amendment restriction before dispatch. Retain fractional quantities on incoming reports.
 - Reject ambiguous position sides, contradictory order totals, unknown order constraints and missing execution averages during reconciliation. Keep new submissions disabled until a complete reconnect snapshot is available.
 - Add an explicit `doctor --paper-check HK|US` probe. Verify a unique simulated stock account across a reconnect, convert its balances and individual reports, and print counts without identifiers or amounts.
