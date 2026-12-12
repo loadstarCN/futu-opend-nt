@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from tests.python.fake_opend import FakeOpenD, basic_qot_push
+from tests.python.fake_opend import FakeOpenD, basic_qot_push, f_bytes, f_double, f_str, f_varint
 
 pytest.importorskip("futu_opend_nt._rust", reason="Rust extension not built (run `maturin develop`)")
 
@@ -151,3 +151,97 @@ class TestConnectionLifecycle:
 
         asyncio.run(run())
         client.disconnect()
+
+
+@pytest.fixture
+def connected(server):
+    client = PyFutuClient()
+    _connect(client, server)
+    try:
+        yield client
+    finally:
+        client.disconnect()
+
+
+def _trade_event(proto_id: int, order_id: int) -> tuple[int, bytes]:
+    header = f_varint(1, 1) + f_varint(2, 12345) + f_varint(3, 1)
+    time_text = "2026-09-01 10:00:00"
+    row = (
+        f_varint(1, 1)
+        + f_varint(2, 1 if proto_id == 2208 else order_id + 10000)
+        + (f_varint(3, 5) if proto_id == 2208 else f_str(3, f"F{order_id}"))
+        + f_varint(4, order_id)
+        + f_str(5, f"O{order_id}")
+        + f_str(6, "00700")
+        + f_str(7, "TENCENT")
+        + f_double(8, 100)
+        + f_double(9, 290)
+        + f_str(10, time_text)
+        + (f_str(11, time_text) if proto_id == 2208 else b"")
+    )
+    return proto_id, f_varint(1, 0) + f_bytes(4, f_bytes(1, header) + f_bytes(2, row))
+
+
+def test_interleaved_trade_frames_remain_in_wire_order(connected, server):
+    stream = connected.start_push([2208, 2218, 2208])
+    expected = [(proto, number) for number in range(1, 129) for proto in (2208, 2218)]
+    server.push_batch(_trade_event(*event) for event in expected)
+    for proto, order_id in expected:
+        msg = connected.poll_push(stream, 2000)
+        assert msg["proto_id"] == proto
+        assert msg["data"]["order" if proto == 2208 else "fill"]["order_id"] == order_id
+    assert connected.poll_push(stream, 20) is None
+
+
+def test_consumers_join_and_leave_without_disrupting_peers(connected, server):
+    with pytest.raises(ValueError, match="protocol"):
+        connected.start_push([])
+    original = connected.start_push([3005])
+    server.push(3005, basic_qot_push(cur_price=11))
+    connected.subscribe([(1, "00700")], [1], True)  # barrier after the first push
+    other = connected.start_push([3005])
+    server.push(3005, basic_qot_push(cur_price=22))
+    for channel, price in ((original, 11), (other, 22), (original, 22)):
+        assert connected.poll_push(channel, 2000)["data"][0]["cur_price"] == price
+    assert connected.stop_push(original)
+    assert not connected.stop_push(original)
+    with pytest.raises(RuntimeError, match="Unknown push channel"):
+        connected.poll_push(original)
+    server.push(3005, basic_qot_push(cur_price=33))
+    assert connected.poll_push(other, 2000)["data"][0]["cur_price"] == 33
+    assert connected.start_push([3005]) > other
+
+
+def test_stopping_one_consumer_wakes_all_its_waiters(connected):
+    async def run():
+        channel = connected.start_push([3005])
+        polls = [connected.poll_push_async(channel) for _ in range(3)]
+        assert connected.stop_push(channel)
+        results = await asyncio.wait_for(asyncio.gather(*polls, return_exceptions=True), 2)
+        assert all(isinstance(result, ConnectionError) for result in results)
+        assert connected.is_connected()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_reconnect_discards_old_backlog_and_preserves_channel_ids(connected, server, overflow):
+    active = connected.start_push([3005])
+    removed = connected.start_push([3005])
+    assert connected.stop_push(removed)
+    if overflow:
+        server.push_batch([(3005, basic_qot_push(cur_price=11))] * 4097)
+        assert _wait(lambda: not connected.is_connected())
+    else:
+        server.push(3005, basic_qot_push(cur_price=11))
+        connected.subscribe([(1, "00700")], [1], True)
+        connected.disconnect()
+    with pytest.raises(ConnectionError):
+        connected.poll_push(active, 1000)
+    _connect(connected, server)
+    assert connected.connection_generation() == 2
+    assert _wait(lambda: server.connection_count == 1)
+    server.push(3005, basic_qot_push(cur_price=22))
+    assert connected.poll_push(active, 2000)["data"][0]["cur_price"] == 22
+    with pytest.raises(RuntimeError, match="Unknown push channel"):
+        connected.poll_push(removed)

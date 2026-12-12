@@ -83,7 +83,9 @@ impl FutuClient {
                     result = conn.recv() => {
                         match result {
                             Ok(msg) => {
-                                dispatcher.dispatch(msg).await;
+                                if !dispatcher.dispatch(msg).await {
+                                    break;
+                                }
                             }
                             Err(ConnectionError::Disconnected) => {
                                 tracing::warn!("Connection disconnected");
@@ -133,16 +135,16 @@ impl FutuClient {
         }
         // Register BEFORE sending to avoid race with recv loop
         let serial_no = self.conn.next_serial();
-        let rx = self.dispatcher.register_request(serial_no).await;
+        let rx = self.dispatcher.register_request(proto_id, serial_no).await;
         if let Err(e) = self.conn.send_with_serial(proto_id, body, serial_no).await {
-            self.dispatcher.remove_pending(serial_no).await;
+            self.dispatcher.remove_pending(proto_id, serial_no).await;
             return Err(e);
         }
         match tokio::time::timeout(self.request_timeout, rx).await {
             Ok(Ok(msg)) => Ok(msg),
             Ok(Err(_)) => Err(ConnectionError::Disconnected),
             Err(_) => {
-                self.dispatcher.remove_pending(serial_no).await;
+                self.dispatcher.remove_pending(proto_id, serial_no).await;
                 tracing::warn!("Request proto_id={} serial_no={} timed out after {:?}", proto_id, serial_no, self.request_timeout);
                 Err(ConnectionError::Timeout(self.request_timeout.as_secs(), proto_id))
             }
@@ -155,8 +157,12 @@ impl FutuClient {
     }
 
     /// Register a handler for push notifications of a specific proto_id.
-    pub async fn subscribe_push(&self, proto_id: u32) -> mpsc::UnboundedReceiver<FutuMessage> {
+    pub async fn subscribe_push(&self, proto_id: u32) -> mpsc::Receiver<FutuMessage> {
         self.dispatcher.register_push(proto_id).await
+    }
+
+    pub(crate) async fn subscribe_stream(&self, proto_ids: &[u32]) -> mpsc::Receiver<FutuMessage> {
+        self.dispatcher.register_stream(proto_ids).await
     }
 
     /// Get the connection reference.

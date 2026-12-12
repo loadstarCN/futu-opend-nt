@@ -292,6 +292,8 @@ self.subscribe_option_chain(series, strike_range=strikes)
 
 当前源码在同一事件循环中复用连接。行情和交易配置的主机、端口、客户端 ID、版本、密钥路径和超时均相同时共享一条连接。不同配置会分别建连。使用 [OpenD 加密通信](https://openapi.futunn.com/futu-api-doc/ftapi/protocol.html) 时，请在两个配置中都指定相同的 `rsa_key_path`。不指定密钥时沿用明文模式。
 
+行情和交易各自按 OpenD 送达顺序接收推送。停止一个客户端不会停止另一个。每个推送通道最多缓存 4096 帧，超过上限会断开共享连接，避免无提示地漏掉成交。启用 `reconnect` 后会重新订阅并对账。重连会丢弃旧会话的积压消息，断线期间的逐笔行情不会自动补齐。
+
 ## 订单与账户恢复
 
 - **模拟交易** 根据订单推送的累计成交数量和均价推算增量成交。同一数量的重复推送不会再次计入。两次更新之间的多笔成交会合并，无法还原每笔原始成交。富途的[成交推送](https://openapi.futunn.com/futu-api-doc/trade/update-order-fill.html)和[当日成交查询](https://openapi.futunn.com/futu-api-doc/trade/get-order-fill-list.html)仅支持实盘。

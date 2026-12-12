@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Preserve push order across protocols on each consumer. Release stopped consumers independently and discard stale queues on reconnect. End the session on queue overflow so recovery can reconcile execution state.
 - Correct encrypted OpenD framing. Use RSA for InitConnect, AES-CBC for subsequent packets and the plaintext checksum required by the protocol. Refuse plaintext fallback when a key is configured. Share connections only for matching transport settings on the same event loop.
 - Map native 3- and 10-minute, 2- to 4-hour, quarterly and yearly OpenD bars. Use market-local calendar boundaries, protect in-progress bars from stale updates and accept only LAST price bars.
 - Complete failed or unsupported market data requests once. Preserve order book timestamps, filter by event time and reject mismatched securities, missing payloads and incomplete history pagination.

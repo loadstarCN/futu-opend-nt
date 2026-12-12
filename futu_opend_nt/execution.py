@@ -428,6 +428,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 except (asyncio.CancelledError, Exception):
                     pass
                 setattr(self, attr, None)
+        if self._push_channel_id is not None and hasattr(self._client, "stop_push"):
+            self._client.stop_push(self._push_channel_id)
+            self._push_channel_id = None
         self._refresh_scheduled = False
         self._recovering = False
         self._restored_generation = -1

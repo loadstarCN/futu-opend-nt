@@ -14,7 +14,7 @@ import hashlib
 import struct
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 
 HEADER_FMT = "<2sIBBII20s8s"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
@@ -214,10 +214,15 @@ class FakeOpenD:
 
     def push(self, proto_id: int, body: bytes) -> None:
         """Send an unsolicited push frame to every connected client."""
+        self.push_batch([(proto_id, body)])
+
+    def push_batch(self, messages: Iterable[tuple[int, bytes]]) -> None:
+        """Send a burst in one write, preserving the exact frame order."""
+        payload = b"".join(frame(proto_id, 0, body) for proto_id, body in messages)
 
         async def _push() -> None:
             for w in list(self._writers):
-                w.write(frame(proto_id, 0, body))
+                w.write(payload)
                 await w.drain()
 
         asyncio.run_coroutine_threadsafe(_push(), self._loop).result(5)

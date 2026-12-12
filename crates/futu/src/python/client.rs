@@ -1,12 +1,14 @@
 #![allow(clippy::useless_conversion)]
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use pyo3::prelude::*;
 use pyo3::exceptions::{PyConnectionError, PyRuntimeError, PyValueError};
 use parking_lot::Mutex as SyncMutex;
 use tokio::runtime::Runtime;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
+use crate::protocol::FutuMessage;
 
 use crate::config::FutuConfig;
 use crate::client::FutuClient;
@@ -43,26 +45,56 @@ fn history_filter(
     })
 }
 
-type PushMessage = (u32, Vec<u8>);
-type PushSender = mpsc::UnboundedSender<PushMessage>;
-type PushReceiver = Arc<Mutex<mpsc::UnboundedReceiver<PushMessage>>>;
+type PushReceiver = Arc<Mutex<mpsc::Receiver<FutuMessage>>>;
 
-enum PollOutcome {
-    Message(PushMessage),
-    Timeout,
-    Disconnected,
+/// A consumer keeps its channel ID across reconnects. Its queue belongs to
+/// one session only. Dropping the binding also wakes any outstanding poll.
+struct PushBinding {
+    rx: PushReceiver,
+    connected: watch::Receiver<bool>,
+    lifetime: watch::Sender<()>,
 }
 
-/// One consumer of push messages (a data client or an execution client).
-///
-/// The channel outlives the TCP connection: on every (re)connect the
-/// forwarder tasks are rebuilt from `proto_ids`, so a `channel_id` handed out
-/// by `start_push()` stays valid for the life of the `PyFutuClient`.
+impl PushBinding {
+    fn new(runtime: &Runtime, client: &FutuClient, proto_ids: &[u32]) -> Self {
+        let queue = runtime.block_on(client.subscribe_stream(proto_ids));
+        Self {
+            rx: Arc::new(Mutex::new(queue)),
+            connected: client.connected_watch(),
+            lifetime: watch::channel(()).0,
+        }
+    }
+}
+
 struct PushChannel {
-    tx: PushSender,
-    rx: PushReceiver,
     proto_ids: Vec<u32>,
-    handles: Vec<tokio::task::JoinHandle<()>>,
+    binding: Option<PushBinding>,
+}
+
+struct PushPoll {
+    rx: PushReceiver,
+    connected: watch::Receiver<bool>,
+    stopped: watch::Receiver<()>,
+}
+
+impl PushPoll {
+    async fn next(mut self) -> Option<FutuMessage> {
+        tokio::select! {
+            biased;
+            _ = self.stopped.changed() => None,
+            _ = self.connected.wait_for(|live| !*live) => None,
+            msg = async { self.rx.lock().await.recv().await } => msg,
+        }
+    }
+}
+
+fn decode_push(py: Python<'_>, message: Option<FutuMessage>) -> PyResult<Py<PyAny>> {
+    let message = message.ok_or_else(|| PyConnectionError::new_err("Disconnected from Futu OpenD"))?;
+    let data = super::push_decode::decode_push_message(py, message.proto_id, &message.body)?;
+    let dict = pyo3::types::PyDict::new(py);
+    dict.set_item("proto_id", message.proto_id)?;
+    dict.set_item("data", data)?;
+    Ok(dict.into_any().unbind())
 }
 
 /// Python-facing Futu client.
@@ -76,7 +108,8 @@ pub struct PyFutuClient {
     client: SyncMutex<Option<Arc<FutuClient>>>,
     /// Each `start_push()` call creates its own channel so data and
     /// execution clients don't compete for the same receiver.
-    push_channels: SyncMutex<Vec<PushChannel>>,
+    push_channels: SyncMutex<HashMap<usize, PushChannel>>,
+    next_channel: AtomicUsize,
     /// Incremented on every successful `connect()`.  Consumers compare it
     /// against the value they last saw to learn that a reconnect happened
     /// (possibly triggered by another consumer) and re-subscribe.
@@ -98,53 +131,22 @@ impl PyFutuClient {
             .ok_or_else(|| PyRuntimeError::new_err("Not connected"))
     }
 
-    /// Like `get_client` but also verifies the recv loop is alive.
-    /// Both "never connected / explicitly disconnected" and "link died" map to
-    /// `ConnectionError` so a polling loop can treat them alike and reconnect.
-    fn get_live_client(&self) -> PyResult<Arc<FutuClient>> {
-        let client = self
-            .client
-            .lock()
-            .as_ref()
-            .cloned()
+    fn push_poll(&self, channel_id: usize) -> PyResult<PushPoll> {
+        let channels = self.push_channels.lock();
+        let channel = channels.get(&channel_id)
+            .ok_or_else(|| PyRuntimeError::new_err(format!("Unknown push channel_id={channel_id}")))?;
+        let binding = channel.binding.as_ref()
             .ok_or_else(|| PyConnectionError::new_err("Not connected to Futu OpenD"))?;
-        if !client.is_connected() {
-            return Err(PyConnectionError::new_err("Disconnected from Futu OpenD"));
-        }
-        Ok(client)
+        Ok(PushPoll {
+            rx: Arc::clone(&binding.rx),
+            connected: binding.connected.clone(),
+            stopped: binding.lifetime.subscribe(),
+        })
     }
 
-    /// (Re)build the forwarder tasks of every registered push channel against
-    /// `client`.  Must be called with no `SyncMutex` held by the caller.
-    fn wire_push_channels(&self, client: &Arc<FutuClient>) {
-        let mut channels = self.push_channels.lock();
-        for channel in channels.iter_mut() {
-            for handle in channel.handles.drain(..) {
-                handle.abort();
-            }
-            for proto_id in channel.proto_ids.clone() {
-                let mut push_rx = self.runtime.block_on(client.subscribe_push(proto_id));
-                let tx = channel.tx.clone();
-                let handle = self.runtime.spawn(async move {
-                    while let Some(msg) = push_rx.recv().await {
-                        if tx.send((msg.proto_id, msg.body)).is_err() {
-                            break;
-                        }
-                    }
-                });
-                channel.handles.push(handle);
-            }
-        }
-    }
-
-    /// Abort every forwarder task but keep the channels (and any queued
-    /// messages) so consumers survive a reconnect.
-    fn unwire_push_channels(&self) {
-        let mut channels = self.push_channels.lock();
-        for channel in channels.iter_mut() {
-            for handle in channel.handles.drain(..) {
-                handle.abort();
-            }
+    fn wire_push_channels(&self, client: &FutuClient) {
+        for channel in self.push_channels.lock().values_mut() {
+            channel.binding = Some(PushBinding::new(&self.runtime, client, &channel.proto_ids));
         }
     }
 }
@@ -158,7 +160,8 @@ impl PyFutuClient {
         Ok(Self {
             runtime,
             client: SyncMutex::new(None),
-            push_channels: SyncMutex::new(Vec::new()),
+            push_channels: SyncMutex::new(HashMap::new()),
+            next_channel: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             connect_lock: SyncMutex::new(()),
         })
@@ -236,18 +239,16 @@ impl PyFutuClient {
     ///
     /// Push channels are kept so a later `connect()` re-attaches them.
     fn disconnect(&self, py: Python<'_>) -> PyResult<()> {
-        self.unwire_push_channels();
-
-        // Take the Arc out — when the last Arc reference is dropped,
-        // FutuClient::drop() aborts keepalive and recv handles.
-        let client = self.client.lock().take();
-        if let Some(client) = client {
-            py.detach(|| {
-                self.runtime.block_on(async {
-                    client.clear_pending().await;
-                });
-            });
-        }
+        py.detach(|| {
+            let _serialised = self.connect_lock.lock();
+            for channel in self.push_channels.lock().values_mut() {
+                channel.binding = None;
+            }
+            let old = self.client.lock().take();
+            if let Some(client) = old {
+                self.runtime.block_on(client.clear_pending());
+            }
+        });
         tracing::info!("Disconnected from Futu OpenD");
         Ok(())
     }
@@ -924,44 +925,29 @@ impl PyFutuClient {
         }).map_err(|e| PyRuntimeError::new_err(format!("Sub acc push failed: {}", e)))
     }
 
-    /// Start receiving push notifications for the given proto_ids.
-    /// Each call creates a **new** channel and returns its index.
-    /// Data and execution clients should each call this once and store
-    /// their own `channel_id` for use with `poll_push()`.
-    ///
-    /// The channel survives reconnects: after `connect()` replaces a dead
-    /// connection, pushes for the same proto_ids keep flowing into it.
-    fn start_push(
-        &self,
-        _py: Python<'_>,
-        proto_ids: Vec<u32>,
-    ) -> PyResult<usize> {
-        let (tx, rx) = mpsc::unbounded_channel::<PushMessage>();
-        let rx = Arc::new(Mutex::new(rx));
-
-        let channel_id = {
-            let mut channels = self.push_channels.lock();
-            let id = channels.len();
-            channels.push(PushChannel { tx, rx, proto_ids, handles: Vec::new() });
-            id
-        };
-
-        // Attach immediately when a live connection exists; otherwise the
-        // next `connect()` will do it.
-        if let Ok(client) = self.get_live_client() {
-            self.wire_push_channels(&client);
+    /// Register one ordered, bounded stream for a set of push protocols.
+    /// Active channels automatically receive a fresh queue on reconnect.
+    fn start_push(&self, py: Python<'_>, proto_ids: Vec<u32>) -> PyResult<usize> {
+        if proto_ids.is_empty() {
+            return Err(PyValueError::new_err("At least one push protocol is required"));
         }
-
-        Ok(channel_id)
+        Ok(py.detach(|| {
+            let _serialised = self.connect_lock.lock();
+            let binding = self.client.lock().as_ref()
+                .filter(|client| client.is_connected())
+                .map(|client| PushBinding::new(&self.runtime, client, &proto_ids));
+            let id = self.next_channel.fetch_add(1, Ordering::Relaxed);
+            self.push_channels.lock().insert(id, PushChannel { proto_ids, binding });
+            id
+        }))
     }
 
-    /// Poll for the next push message on a specific channel.
-    /// channel_id: index returned by `start_push()`
-    /// timeout_ms: how long to wait for a message (in milliseconds)
-    ///
-    /// Returns `None` on timeout.  Raises `ConnectionError` when the
-    /// connection is down so callers can trigger a reconnect instead of
-    /// spinning forever.
+    /// Release this consumer only. Existing IDs never alias a later consumer.
+    fn stop_push(&self, channel_id: usize) -> bool {
+        self.push_channels.lock().remove(&channel_id).is_some()
+    }
+
+    /// Return None on timeout. A disconnected session never yields stale messages.
     #[pyo3(signature = (channel_id, timeout_ms=100))]
     fn poll_push(
         &self,
@@ -969,93 +955,27 @@ impl PyFutuClient {
         channel_id: usize,
         timeout_ms: u64,
     ) -> PyResult<Option<Py<PyAny>>> {
-        let rx = {
-            let channels = self.push_channels.lock();
-            match channels.get(channel_id) {
-                Some(channel) => Arc::clone(&channel.rx),
-                None => return Err(PyRuntimeError::new_err(format!("Unknown push channel_id={}", channel_id))),
-            }
-        };
-        let client = self.get_live_client()?;
-        let mut connected = client.connected_watch();
-
+        let poll = self.push_poll(channel_id)?;
         let timeout = std::time::Duration::from_millis(timeout_ms);
-
-        let result = py.detach(|| {
-            self.runtime.block_on(async {
-                let mut guard = rx.lock().await;
-                // Drain queued messages first even if the link just died so
-                // nothing that already arrived is lost.
-                if let Ok(msg) = guard.try_recv() {
-                    return PollOutcome::Message(msg);
-                }
-                tokio::select! {
-                    res = tokio::time::timeout(timeout, guard.recv()) => match res {
-                        Ok(Some(msg)) => PollOutcome::Message(msg),
-                        Ok(None) => PollOutcome::Disconnected,
-                        Err(_) => PollOutcome::Timeout,
-                    },
-                    _ = connected.wait_for(|c| !*c) => PollOutcome::Disconnected,
-                }
-            })
-        });
-
+        let result = py.detach(|| self.runtime.block_on(async {
+            tokio::time::timeout(timeout, poll.next()).await
+        }));
         match result {
-            PollOutcome::Message((proto_id, body)) => {
-                let data = super::push_decode::decode_push_message(py, proto_id, &body)?;
-                let dict = pyo3::types::PyDict::new(py);
-                dict.set_item("proto_id", proto_id)?;
-                dict.set_item("data", data)?;
-                Ok(Some(dict.into_any().unbind()))
-            }
-            PollOutcome::Timeout => Ok(None),
-            PollOutcome::Disconnected => Err(PyConnectionError::new_err("Disconnected from Futu OpenD")),
+            Ok(message) => decode_push(py, message).map(Some),
+            Err(_) => Ok(None),
         }
     }
 
-    /// Awaitable variant of `poll_push()` for asyncio callers.
-    ///
-    /// Resolves with the next push dict, or raises `ConnectionError` when the
-    /// connection dies.  No worker thread is blocked while waiting.
+    /// Wait for the next frame without occupying a Python worker thread.
     fn poll_push_async<'py>(
         &self,
         py: Python<'py>,
         channel_id: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let rx = {
-            let channels = self.push_channels.lock();
-            match channels.get(channel_id) {
-                Some(channel) => Arc::clone(&channel.rx),
-                None => return Err(PyRuntimeError::new_err(format!("Unknown push channel_id={}", channel_id))),
-            }
-        };
-        let client = self.get_live_client()?;
-        let mut connected = client.connected_watch();
-
+        let poll = self.push_poll(channel_id)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let mut guard = rx.lock().await;
-            let outcome = if let Ok(msg) = guard.try_recv() {
-                PollOutcome::Message(msg)
-            } else {
-                tokio::select! {
-                    res = guard.recv() => match res {
-                        Some(msg) => PollOutcome::Message(msg),
-                        None => PollOutcome::Disconnected,
-                    },
-                    _ = connected.wait_for(|c| !*c) => PollOutcome::Disconnected,
-                }
-            };
-            drop(guard);
-            match outcome {
-                PollOutcome::Message((proto_id, body)) => Python::attach(|py| {
-                    let data = super::push_decode::decode_push_message(py, proto_id, &body)?;
-                    let dict = pyo3::types::PyDict::new(py);
-                    dict.set_item("proto_id", proto_id)?;
-                    dict.set_item("data", data)?;
-                    Ok(dict.into_any().unbind())
-                }),
-                _ => Err(PyConnectionError::new_err("Disconnected from Futu OpenD")),
-            }
+            let message = poll.next().await;
+            Python::attach(|py| decode_push(py, message))
         })
     }
 

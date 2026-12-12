@@ -206,6 +206,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 except (asyncio.CancelledError, Exception):
                     pass
                 setattr(self, attr, None)
+        if self._push_channel_id is not None and hasattr(self._client, "stop_push"):
+            self._client.stop_push(self._push_channel_id)
+            self._push_channel_id = None
         if not self._acquired:
             return
         self._acquired = False

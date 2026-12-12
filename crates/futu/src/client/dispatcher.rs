@@ -2,14 +2,20 @@ use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use crate::protocol::FutuMessage;
 
+/// Bound queued frames per consumer. Overflow invalidates the session so
+/// clients restore subscriptions and reconcile rather than silently lose pushes.
+const PUSH_CAPACITY: usize = 4096;
+
+type PendingRequests = HashMap<(u32, u32), oneshot::Sender<FutuMessage>>;
+
 /// Dispatches incoming messages to the appropriate handler.
-/// - Request/response messages are matched by serial number.
+/// - Request/response messages are matched by protocol and serial number.
 /// - Push messages are dispatched by proto_id.
 pub struct Dispatcher {
-    /// Pending request-response pairs, keyed by serial number.
-    pending: Mutex<HashMap<u32, oneshot::Sender<FutuMessage>>>,
+    /// Pending request-response pairs, keyed by (protocol, serial number).
+    pending: Mutex<PendingRequests>,
     /// Push notification handlers, keyed by proto_id.
-    push_handlers: Mutex<HashMap<u32, Vec<mpsc::UnboundedSender<FutuMessage>>>>,
+    push_handlers: Mutex<HashMap<u32, Vec<mpsc::Sender<FutuMessage>>>>,
 }
 
 impl Default for Dispatcher {
@@ -27,16 +33,16 @@ impl Dispatcher {
     }
 
     /// Register a pending request. Returns a receiver for the response.
-    pub async fn register_request(&self, serial_no: u32) -> oneshot::Receiver<FutuMessage> {
+    pub async fn register_request(&self, proto_id: u32, serial_no: u32) -> oneshot::Receiver<FutuMessage> {
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(serial_no, tx);
+        self.pending.lock().await.insert((proto_id, serial_no), tx);
         rx
     }
 
     /// Remove a pending request (e.g. after the caller timed out) so a late
     /// response is not mistaken for a push and the map does not grow forever.
-    pub async fn remove_pending(&self, serial_no: u32) -> bool {
-        self.pending.lock().await.remove(&serial_no).is_some()
+    pub async fn remove_pending(&self, proto_id: u32, serial_no: u32) -> bool {
+        self.pending.lock().await.remove(&(proto_id, serial_no)).is_some()
     }
 
     /// Number of in-flight requests (for diagnostics/tests).
@@ -44,14 +50,25 @@ impl Dispatcher {
         self.pending.lock().await.len()
     }
 
-    /// Register a push handler for a specific proto_id.
-    /// Returns a receiver that will receive push messages.
-    pub async fn register_push(&self, proto_id: u32) -> mpsc::UnboundedReceiver<FutuMessage> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.push_handlers.lock().await
-            .entry(proto_id)
-            .or_default()
-            .push(tx);
+    pub async fn register_push(&self, proto_id: u32) -> mpsc::Receiver<FutuMessage> {
+        self.register_stream(&[proto_id]).await
+    }
+
+    /// One sender per consumer for all of its protocols. The receive loop
+    /// dispatches them in wire order without racing per-protocol forwarders.
+    pub async fn register_stream(&self, proto_ids: &[u32]) -> mpsc::Receiver<FutuMessage> {
+        let (tx, rx) = mpsc::channel(PUSH_CAPACITY);
+        let mut handlers = self.push_handlers.lock().await;
+        handlers.retain(|_, senders| {
+            senders.retain(|s| !s.is_closed());
+            !senders.is_empty()
+        });
+        for &proto_id in proto_ids {
+            let senders = handlers.entry(proto_id).or_default();
+            if !senders.iter().any(|sender| sender.same_channel(&tx)) {
+                senders.push(tx.clone());
+            }
+        }
         rx
     }
 
@@ -73,30 +90,22 @@ impl Dispatcher {
         self.push_handlers.lock().await.clear();
     }
 
-    /// Dispatch an incoming message.
-    pub async fn dispatch(&self, msg: FutuMessage) {
-        // First try to match as a response to a pending request
-        let mut pending = self.pending.lock().await;
-        if let Some(tx) = pending.remove(&msg.serial_no) {
+    /// Return false on overflow. Do not block pending replies behind a slow consumer.
+    pub async fn dispatch(&self, msg: FutuMessage) -> bool {
+        if let Some(tx) = self.pending.lock().await.remove(&(msg.proto_id, msg.serial_no)) {
             let _ = tx.send(msg);
-            return;
+            return true;
         }
-        drop(pending);
-
-        // Push: copy senders under lock, then send without lock held
-        let senders = {
-            let mut handlers = self.push_handlers.lock().await;
-            if let Some(senders) = handlers.get_mut(&msg.proto_id) {
-                senders.retain(|s| !s.is_closed());
-                senders.clone()
-            } else {
-                tracing::debug!("No handler for proto_id={}, serial_no={}", msg.proto_id, msg.serial_no);
-                return;
+        let mut handlers = self.push_handlers.lock().await;
+        let Some(senders) = handlers.get_mut(&msg.proto_id) else { return true };
+        senders.retain(|s| !s.is_closed());
+        for sender in senders {
+            if let Err(mpsc::error::TrySendError::Full(_)) = sender.try_send(msg.clone()) {
+                tracing::error!("OpenD push queue full for proto_id={}, disconnecting", msg.proto_id);
+                return false;
             }
-        };
-        for sender in &senders {
-            let _ = sender.send(msg.clone());
         }
+        true
     }
 }
 
@@ -115,7 +124,7 @@ mod tests {
     #[tokio::test]
     async fn test_request_response_dispatch() {
         let dispatcher = Dispatcher::new();
-        let rx = dispatcher.register_request(100).await;
+        let rx = dispatcher.register_request(1001, 100).await;
         let msg = make_msg(1001, 100, b"response");
         dispatcher.dispatch(msg).await;
         let received = rx.await.unwrap();
@@ -134,10 +143,10 @@ mod tests {
     #[tokio::test]
     async fn test_remove_pending() {
         let dispatcher = Dispatcher::new();
-        let rx = dispatcher.register_request(7).await;
+        let rx = dispatcher.register_request(1001, 7).await;
         assert_eq!(dispatcher.pending_count().await, 1);
-        assert!(dispatcher.remove_pending(7).await);
-        assert!(!dispatcher.remove_pending(7).await);
+        assert!(dispatcher.remove_pending(1001, 7).await);
+        assert!(!dispatcher.remove_pending(1001, 7).await);
         assert_eq!(dispatcher.pending_count().await, 0);
         // Sender dropped -> receiver errors instead of hanging
         assert!(rx.await.is_err());
@@ -179,7 +188,7 @@ mod tests {
     async fn test_serial_no_priority_over_proto_id() {
         let dispatcher = Dispatcher::new();
         // Register both a request handler (serial_no=50) and a push handler (proto_id=3001)
-        let rx_req = dispatcher.register_request(50).await;
+        let rx_req = dispatcher.register_request(3001, 50).await;
         let mut rx_push = dispatcher.register_push(3001).await;
         // Message matches both serial_no=50 and proto_id=3001 → request path wins
         let msg = make_msg(3001, 50, b"priority");
@@ -191,9 +200,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn push_with_same_serial_does_not_steal_request() {
+        let dispatcher = Dispatcher::new();
+        let reply = dispatcher.register_request(2201, 42).await;
+        let mut events = dispatcher.register_stream(&[2208, 2218, 2208]).await;
+        for proto in [2218, 2208, 2218] {
+            assert!(dispatcher.dispatch(make_msg(proto, 42, b"event")).await);
+        }
+        assert_eq!(dispatcher.pending_count().await, 1);
+        assert!(dispatcher.dispatch(make_msg(2201, 42, b"reply")).await);
+        assert_eq!(reply.await.unwrap().body, b"reply");
+        for proto in [2218, 2208, 2218] {
+            assert_eq!(events.try_recv().unwrap().proto_id, proto);
+        }
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn overflow_is_explicit_and_closed_consumers_are_removed() {
+        let dispatcher = Dispatcher::new();
+        let events = dispatcher.register_push(3005).await;
+        for _ in 0..PUSH_CAPACITY {
+            assert!(dispatcher.dispatch(make_msg(3005, 0, b"tick")).await);
+        }
+        assert!(!dispatcher.dispatch(make_msg(3005, 0, b"overflow")).await);
+        drop(events);
+        assert!(dispatcher.dispatch(make_msg(3005, 0, b"unsubscribed")).await);
+    }
+
+    #[tokio::test]
     async fn test_request_oneshot_consumed() {
         let dispatcher = Dispatcher::new();
-        let rx = dispatcher.register_request(77).await;
+        let rx = dispatcher.register_request(1001, 77).await;
         // First dispatch — consumed by the oneshot
         dispatcher.dispatch(make_msg(1001, 77, b"first")).await;
         let received = rx.await.unwrap();
