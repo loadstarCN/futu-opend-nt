@@ -169,6 +169,30 @@ def test_partial_fill_also_confirms_matching_amendment(h):
     assert len(h.events_of(OrderUpdated)) == len(h.events_of(OrderFilled)) == 1
 
 
+def test_fill_above_previous_order_size_follows_the_amendment_event(h):
+    h.rust.get_order_list.return_value = [
+        row(h, FUTU_ORDER_STATUS_FILLED_PART, qty=120, price=310, fill_qty=110, fill_avg_price=299),
+    ]
+    request(h)
+    settle(h)
+    assert [type(e) for e in h.events] == [OrderUpdated, OrderFilled]
+    assert h.order.quantity == 120 and h.order.filled_qty == 110 and h.order.leaves_qty == 10
+
+
+def test_amendment_ack_can_be_ahead_of_cache_and_the_first_order_push(h):
+    h.rust.modify_order.side_effect = None
+    h.client.generate_order_updated = MagicMock()
+    h.client.generate_order_filled = MagicMock()
+    request(h)
+    assert h.order.quantity == 100
+    h.client._handle_push_order(h.order_push(
+        status=FUTU_ORDER_STATUS_FILLED_PART, qty=120, price=310, fill_qty=110, fill_avg_price=299,
+    ))
+    h.client.generate_order_updated.assert_called_once()
+    h.client.generate_order_filled.assert_called_once()
+    assert h.client.generate_order_filled.call_args.kwargs["last_qty"] == 110
+
+
 def test_disconnect_cancels_retry_and_does_not_keep_an_old_amendment(h, monkeypatch):
     monkeypatch.setattr(execution, "_CONFIRMATION_DELAYS", (60.0,))
     h.rust.get_order_list.return_value = []

@@ -481,6 +481,10 @@ msgbus.subscribe(topic=FutuOrderCommandIssue.TOPIC, handler=on_issue)
 
 ### 历史对账（尚未发布）
 
+#### 累计成交量和已交付的成交不一致
+
+假设已记入 40 股，撤单回报显示累计成交 60 股。如模拟单缺少成交均价，或实盘缺少其余 20 股的逐笔明细，执行客户端会暂缓发送撤单事件，依次等待 1、3、6 秒只读回查。模拟单查委托，实盘查逐笔成交。补齐后先交付差额，再关闭订单。若仍有差额，客户端会在本地 `events.futu.fill_gap` 发布 `FutuFillGap`，其中 `reported_qty` 为网关报告的累计数量，`delivered_qty` 为已交付或缓存中已确认的数量。请据此核对券商记录。不能把两者的差额直接当成一笔有价格的成交。
+
 #### 逐笔成交更正与撤销
 
 同一委托的同一笔成交按网关更新时间选择最新记录，时间相同时依次优先采用撤销、更正和普通成交。若[成交状态](https://openapi.futunn.com/futu-api-doc/trade/trade.html)在本地订单号关联前发生变化，只交付最终有效的成交。已交付的成交又被更正或撤销时，适配器会在本地消息总线发布 `FutuFillRevision`，并请求刷新账户。不会再次生成 `OrderFilled`、自动冲销持仓或提交反向订单。

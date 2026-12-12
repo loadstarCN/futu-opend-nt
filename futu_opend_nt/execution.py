@@ -83,7 +83,7 @@ from futu_opend_nt.constants import (
     VENUE_TO_FUTU_TRD_SEC_MARKET,
 )
 from futu_opend_nt.fees import FutuOrderFeeReport, fee_report
-from futu_opend_nt.fills import FutuFillRevision
+from futu_opend_nt.fills import FutuFillGap, FutuFillRevision
 from futu_opend_nt.parsing.combo import (
     combo_candidates,
     combo_legs,
@@ -241,6 +241,16 @@ class _OrderProgress:
     filled: float = 0.0
     terminal: OrderStatus | None = None
     terms: _OrderTerms | None = None
+    deferred: dict | None = None
+
+    @property
+    def terminal_seen(self) -> bool:
+        if self.terminal is not None:
+            return True
+        if self.deferred is None:
+            return False
+        status = futu_order_status_to_nautilus(self.deferred["order"]["order_status"])
+        return status in (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED)
 
 
 class FutuLiveExecutionClient(LiveExecutionClient):
@@ -313,12 +323,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._submission_ready: dict[str, asyncio.Event] = {}
         self._submitted_ids: OrderedDict[str, None] = OrderedDict()
         self._pending_cancels: dict[str, _OrderChange] = {}
-        self._lookup_tasks: dict[str | _OrderChange, asyncio.Task] = {}
+        self._lookup_tasks: dict[str | _OrderChange | VenueOrderId, asyncio.Task] = {}
         self._pending_edits: OrderedDict[str, _OrderChange] = OrderedDict()
         self._accepted: OrderedDict[str, None] = OrderedDict()
         self._order_progress: OrderedDict[str, _OrderProgress] = OrderedDict()
         self._early_fills: OrderedDict[tuple[str, str, str, int | None, int], tuple[float, dict]] = OrderedDict()
         self._sim_totals: OrderedDict[str, tuple[Decimal, Decimal]] = OrderedDict()
+        self._delivered_qty: OrderedDict[str, Decimal] = OrderedDict()
         self._connect_lock = connect_lock or asyncio.Lock()  # backwards compat
         self._acc_id = config.acc_id
         self._trd_env = config.trd_env
@@ -877,17 +888,46 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 return
             if previous.terminal is not None and not (previous.terminal == nt_status == OrderStatus.FILLED):
                 return
-            if self._trd_env == FUTU_TRD_ENV_SIMULATE and order_data.get("fill_qty"):
-                self._apply_simulated_fill(order, venue_order_id, order_data, ts_event)
+            if previous.deferred and previous.terminal_seen and nt_status not in (
+                OrderStatus.CANCELED, OrderStatus.FILLED, OrderStatus.REJECTED,
+            ):
+                # A working snapshot cannot reopen the canceled order. An
+                # average for exactly the same total can complete its record.
+                if (
+                    self._trd_env == FUTU_TRD_ENV_SIMULATE and filled == previous.filled
+                    and order_data.get("fill_avg_price") is not None
+                ):
+                    deferred = previous.deferred
+                    row = dict(deferred["order"], fill_avg_price=data["order"].get("fill_avg_price"))
+                    self._handle_push_order(dict(deferred, order=row))
+                return
 
             terms = previous.terms
-            if nt_status == OrderStatus.ACCEPTED:
+            # A fill can be the first evidence of an amendment. The engine
+            # must see the new quantity before any fill above the old size.
+            if nt_status == OrderStatus.ACCEPTED or (
+                order_id in self._pending_edits
+                and nt_status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED, OrderStatus.CANCELED)
+            ):
                 terms = self._on_venue_accepted(order, order_data, venue_order_id, instrument, ts_event, terms)
-            elif nt_status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED):
+            if nt_status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED):
                 self._accept_once(order, venue_order_id, ts_event)
-                if nt_status == OrderStatus.PARTIALLY_FILLED and order_id in self._pending_edits:
-                    terms = self._on_venue_accepted(order, order_data, venue_order_id, instrument, ts_event, terms)
-            elif nt_status == OrderStatus.REJECTED:
+            if order_data.get("fill_qty") and self._trd_env == FUTU_TRD_ENV_SIMULATE:
+                limit = terms[0] if terms is not None else order.quantity
+                if Decimal(str(filled)) > limit.as_decimal():
+                    raise ValueError("Cumulative quantity exceeds the confirmed order size")
+                self._apply_simulated_fill(order, venue_order_id, order_data, ts_event)
+            if Decimal(str(filled)) > self._delivered(order, order_id) and not order.is_closed:
+                # A cancellation terminal would prevent the engine from
+                # applying a missing fill. Preserve the high-water mark and
+                # allow the same revision with complete details to settle it.
+                gap = _OrderProgress(max(previous.updated, updated), filled, None, terms, dict(data, order=data["order"].copy()))
+                self._save_progress(order_id, gap)
+                if previous.deferred is None or previous.filled < filled:
+                    self._check_missing_fills(order, venue_order_id)
+                return
+
+            if nt_status == OrderStatus.REJECTED:
                 if self._awaiting_acceptance(order) and order_id not in self._accepted:
                     self.generate_order_rejected(
                         strategy_id=order.strategy_id,
@@ -921,13 +961,73 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if terminal is not None:
                 self._pending_edits.pop(order_id, None)
                 self._pending_cancels.pop(order_id, None)
-            self._order_progress[order_id] = _OrderProgress(max(previous.updated, updated), filled, terminal, terms)
-            self._order_progress.move_to_end(order_id)
-            if len(self._order_progress) > _SEEN_FILLS_MAX:
-                self._order_progress.popitem(last=False)
+            self._save_progress(order_id, _OrderProgress(max(previous.updated, updated), filled, terminal, terms))
             self._schedule_account_refresh()
         except Exception as e:
             self._log.error(f"Unexpected error in _handle_push_order: {e}")
+
+    def _save_progress(self, key: str, progress: _OrderProgress) -> None:
+        self._order_progress[key] = progress
+        self._order_progress.move_to_end(key)
+        if len(self._order_progress) > _SEEN_FILLS_MAX:
+            self._order_progress.popitem(last=False)
+
+    def _delivered(self, order: Order, key: str) -> Decimal:
+        # Reconciliation may have updated the cache behind the adapter, or
+        # the live execution queue may still hold the latest fill events.
+        return max(order.filled_qty.as_decimal(), self._delivered_qty.get(key, Decimal(0)))
+
+    def _check_missing_fills(self, order: Order, venue: VenueOrderId) -> None:
+        if not self._acquired or venue in self._lookup_tasks:
+            return
+        env, account = self._trd_env, self._acc_id
+        market = self._trd_market_for(order.instrument_id)
+
+        def outstanding() -> _OrderProgress | None:
+            progress = self._order_progress.get(venue.value)
+            if (
+                order.is_closed or progress is None or progress.deferred is None
+                or (env, account) != (self._trd_env, self._acc_id) or market not in self._trd_market_auth_list
+            ):
+                return None
+            return progress
+
+        async def recover() -> None:
+            try:
+                for delay in _CONFIRMATION_DELAYS:
+                    await asyncio.sleep(delay)
+                    if outstanding() is None:
+                        return
+                    if self._recovering or not self._conn.is_connected:
+                        continue
+                    try:
+                        session = self._query_session()
+                        if env == FUTU_TRD_ENV_REAL:
+                            fills = await self._query_trade_rows(session, market, fills=True)
+                            self._replay_early_fills(venue.value, fills)
+                        else:
+                            rows = await self._fetch_orders([market])
+                            self._check_query_session(session, market)
+                            for row in rows:
+                                if order_row_id(row) == venue.value and self._matches_order(order, row):
+                                    self._handle_push_order({"acc_id": account, "trd_env": env, "order": row})
+                    except Exception as exc:
+                        self._log.warning(f"Unable to recover fills for {venue}: {exc}")
+                    if outstanding() is None:
+                        return
+                if progress := outstanding():
+                    issue = FutuFillGap(
+                        account_id=self.account_id_str, instrument_id=order.instrument_id,
+                        client_order_id=order.client_order_id, venue_order_id=venue,
+                        reported_qty=Decimal(str(progress.filled)), delivered_qty=self._delivered(order, venue.value),
+                        ts_event=progress.updated, ts_init=self._clock.timestamp_ns(),
+                    )
+                    self._log.error(f"Incomplete fills for {venue}, reconcile with OpenD")
+                    self._msgbus.publish(topic=issue.TOPIC, msg=issue, external_pub=False)
+            finally:
+                self._lookup_tasks.pop(venue, None)
+
+        self._lookup_tasks[venue] = self.create_task(recover())
 
     def _on_venue_accepted(
         self, order: Order, order_data: dict, venue_order_id: VenueOrderId, instrument,
@@ -998,7 +1098,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             prev_value = cached_qty * Decimal(str(order.avg_px))
         if qty <= prev_qty:
             return
-        if qty > order.quantity.as_decimal() or (not is_combo and avg <= 0):
+        if not is_combo and avg <= 0:
             self._log.warning(f"Unusable cumulative execution for {key}: qty={qty}, avg={avg}")
             return
         delta = qty - prev_qty
@@ -1025,6 +1125,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if last_qty <= 0 or (last_px <= 0 and not isinstance(instrument, OptionSpread)):
             raise ValueError(f"Invalid quantity or price in fill {fill_id}")
         self._accept_once(order, venue_id, ts)
+        delivered = self._delivered(order, venue_id.value) + last_qty.as_decimal()
         self.generate_order_filled(
             strategy_id=order.strategy_id,
             instrument_id=order.instrument_id,
@@ -1041,6 +1142,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
             ts_event=ts,
         )
+        self._delivered_qty[venue_id.value] = delivered
+        self._delivered_qty.move_to_end(venue_id.value)
+        if len(self._delivered_qty) > _SEEN_FILLS_MAX:
+            self._delivered_qty.popitem(last=False)
 
     def _replay_early_fills(self, order_id: str, snapshot: list[dict] | None = None) -> None:
         """Merge buffered pushes with any confirmation snapshot before emitting a deal."""
@@ -1152,6 +1257,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._fill_versions.popitem(last=False)
         if booked:
             self._schedule_account_refresh()
+            progress = self._order_progress.get(venue_id.value)
+            if (
+                progress is not None and progress.deferred is not None
+                and self._delivered(order, venue_id.value) >= Decimal(str(progress.filled))
+            ):
+                self._handle_push_order(progress.deferred)
 
     # ------------------------------------------------------------------
     # Commands
@@ -1203,8 +1314,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             raise _NotDispatched("Trading session changed before dispatch")
         if order.is_closed or self._confirmation_received(order, change):
             raise _NotDispatched("Order already resolved before dispatch")
-        if change is not None and change.terms is not None:
-            latest = self._order_progress.get(change.venue_id.value)
+        if change is None:
+            return
+        latest = self._order_progress.get(change.venue_id.value)
+        if latest and latest.terminal_seen:
+            raise _NotDispatched("Order already terminal at OpenD")
+        if change.terms is not None:
             qty = change.terms[0]
             if qty <= order.filled_qty or (latest and qty.as_decimal() <= Decimal(str(latest.filled))):
                 raise _NotDispatched("Order filled while waiting to amend")
@@ -1494,6 +1609,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if not key.isascii() or not key.isdecimal() or key.startswith("0") or len(key) > 20 or int(key) >= 2**64:
                 raise ValueError("Expected a positive numeric OpenD order ID")
         progress = self._order_progress.get(venue_id.value)
+        if progress is not None and progress.deferred is not None and progress.terminal_seen:
+            raise ValueError("Order already terminal at OpenD, fill reconciliation pending")
         return None if progress is not None and progress.terminal is not None else venue_id
 
     async def _modify_order(self, command: Any) -> None:
@@ -1591,8 +1708,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             trigger_price=trigger_price,
             ts_event=self._clock.timestamp_ns(),
         )
-        if progress := self._order_progress.get(venue_order_id.value):
-            progress.terms = (quantity, price, trigger_price)
+        progress = self._order_progress.get(venue_order_id.value) or _OrderProgress()
+        progress.terms = (quantity, price, trigger_price)
+        self._save_progress(venue_order_id.value, progress)
         self._log.info(f"Order modified: {order.client_order_id} ({venue_order_id})")
 
     async def _cancel_order(self, command: Any) -> None:
