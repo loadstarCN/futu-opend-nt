@@ -11,10 +11,25 @@ other one triggered and restore its own subscriptions.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from contextlib import suppress
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
+
+_LOG = logging.getLogger(__name__)
+# OpenD rejects removal within the first minute. Bound retries even if a
+# gateway keeps denying the request for a different reason.
+_UNSUBSCRIBE_RETRY = 60.0
+type QuoteKey = tuple[int, str, int]
+
+
+@dataclass(slots=True)
+class _QuoteStream:
+    options: dict[str, int]
+    owners: set[object]
+    cleanup: asyncio.Task[None] | None = None
 
 
 async def _lifecycle_call[T](operation: Callable[[], T], rollback: Callable[[T], None] | None = None) -> T:
@@ -23,7 +38,11 @@ async def _lifecycle_call[T](operation: Callable[[], T], rollback: Callable[[T],
     Cancelling to_thread() cannot stop an already running worker. Keep the
     calling manager's lock until that worker settles and undo unclaimed state.
     """
-    worker = asyncio.create_task(asyncio.to_thread(operation))
+    return await settle_task(asyncio.create_task(asyncio.to_thread(operation)), rollback)
+
+
+async def settle_task[T](worker: asyncio.Task[T], rollback: Callable[[T], None] | None = None) -> T:
+    """Finish the ownership change even when its caller is cancelled."""
     cancelled = None
     while not worker.done():
         try:
@@ -74,6 +93,9 @@ class FutuConnectionManager:
         self.request_timeout = request_timeout
         self._lock = asyncio.Lock()
         self._refcount = 0
+        self._quote_generation = -1
+        self._quotes: dict[QuoteKey, _QuoteStream] = {}
+        self._retire_lock = asyncio.Lock()
 
     @property
     def refcount(self) -> int:
@@ -125,6 +147,7 @@ class FutuConnectionManager:
         if self.is_connected:
             self._check_encryption()
             return False
+        self._clear_quotes()
         rollback = None if self._refcount else lambda _: self.client.disconnect()
         await _lifecycle_call(self._connect_blocking, rollback)
         return True
@@ -151,16 +174,107 @@ class FutuConnectionManager:
             partial(self.client.start_push, proto_ids), getattr(self.client, "stop_push", None),
         )
 
-    async def release(self) -> None:
+    def _clear_quotes(self) -> None:
+        for stream in self._quotes.values():
+            if stream.cleanup is not None:
+                stream.cleanup.cancel()
+        self._quotes.clear()
+        self._quote_generation = -1
+
+    async def _wire_quote(self, key: QuoteKey, options: dict[str, int] | None) -> None:
+        market, code, sub_type = key
+        await asyncio.to_thread(
+            self.client.subscribe, [(market, code)], [sub_type], options is not None, **(options or {}),
+        )
+
+    def owns_quote(self, owner: object | None, key: QuoteKey) -> bool:
+        """Push channels receive all securities, including other clients' sessions."""
+        stream = self._quotes.get(key)
+        return stream is not None and owner in stream.owners
+
+    async def _retire_quote(self, key: QuoteKey, stream: _QuoteStream, delay: float) -> None:
+        """Retry until released, reclaimed or invalidated by a new connection."""
+        while True:
+            if delay:
+                await asyncio.sleep(delay)
+            # Queue at most one cleanup ahead of foreground connection work.
+            async with self._retire_lock, self._lock:
+                if self._quotes.get(key) is not stream or stream.owners:
+                    return
+                if self.is_connected and self.generation == self._quote_generation:
+                    try:
+                        await self._wire_quote(key, None)
+                    except Exception:
+                        _LOG.warning("OpenD unsubscribe failed for %s, retrying in %ss", key, _UNSUBSCRIBE_RETRY)
+                        delay = _UNSUBSCRIBE_RETRY
+                        continue
+                del self._quotes[key]
+                return
+
+    async def change_quote(
+        self, owner: object, generation: int, key: QuoteKey, options: dict[str, int] | None,
+    ) -> None:
+        """Share one physical subscription. None releases the caller's claim."""
+        async with self._lock:
+            if generation != self.generation:
+                return
+            if generation != self._quote_generation:
+                self._clear_quotes()
+                self._quote_generation = generation
+            stream = self._quotes.get(key)
+            if options is not None:
+                if stream is not None and stream.owners:
+                    if options != stream.options:
+                        raise ValueError("Conflicting quote session or adjustment on a shared OpenD connection")
+                    stream.owners.add(owner)
+                    return
+                # A previous removal may have succeeded without its ACK. Ask
+                # OpenD again before cancelling the old cleanup.
+                # An initial push can precede the ACK. Reserve only for this
+                # consumer until OpenD confirms the requested session.
+                self._quotes[key] = _QuoteStream(options, {owner})
+                try:
+                    await self._wire_quote(key, options)
+                except (Exception, asyncio.CancelledError):
+                    if stream is None:
+                        del self._quotes[key]
+                    else:
+                        self._quotes[key] = stream
+                    raise
+                if stream is not None and stream.cleanup is not None:
+                    stream.cleanup.cancel()
+                return
+            if stream is None or owner not in stream.owners:
+                return
+            stream.owners.remove(owner)
+            if stream.owners:
+                return
+            try:
+                await self._wire_quote(key, None)
+            except Exception:
+                stream.cleanup = asyncio.create_task(self._retire_quote(key, stream, _UNSUBSCRIBE_RETRY))
+                raise
+            del self._quotes[key]
+
+    async def release(self, *, quote_owner: object | None = None) -> None:
         """Unregister a consumer; disconnect when the last one leaves."""
         async with self._lock:
             self._refcount = max(0, self._refcount - 1)
             if self._refcount == 0:
+                self._clear_quotes()
                 with suppress(Exception):
                     await _lifecycle_call(self.client.disconnect)
+            elif quote_owner is not None:
+                # Do not make a retiring data client wait for every OpenD reply.
+                for key, stream in self._quotes.items():
+                    if quote_owner in stream.owners:
+                        stream.owners.remove(quote_owner)
+                        if not stream.owners:
+                            stream.cleanup = asyncio.create_task(self._retire_quote(key, stream, 0))
 
     async def force_disconnect(self) -> None:
         """Tear the link down regardless of consumers (used before a reconnect)."""
         async with self._lock:
+            self._clear_quotes()
             with suppress(Exception):
                 await _lifecycle_call(self.client.disconnect)

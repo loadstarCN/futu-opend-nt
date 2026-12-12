@@ -25,7 +25,7 @@ from futu_opend_nt.common import (
     security_ids,
 )
 from futu_opend_nt.config import FutuDataClientConfig
-from futu_opend_nt.connection import FutuConnectionManager
+from futu_opend_nt.connection import FutuConnectionManager, QuoteKey, settle_task
 from futu_opend_nt.constants import (
     FUTU_KL_TYPE_TO_SUB_TYPE,
     FUTU_PROTO_BASIC_QOT,
@@ -167,7 +167,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._acquired = False
         self._restore_task: asyncio.Task | None = None
         self._stream_generation = -1
-        self._active_streams: set[tuple[int, str, int]] = set()
+        self._active_streams: set[QuoteKey] = set()
+        self._quote_owner: object | None = object()
         self._stream_lock = asyncio.Lock()
         self._push_task: asyncio.Task | None = None
         self._bar_flush_task: asyncio.Task | None = None
@@ -187,6 +188,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
         try:
             created = await self._conn.acquire()
             self._acquired = True
+            if self._quote_owner is None:
+                self._quote_owner = object()
             self._log.info("Connected to Futu OpenD" if created else "Reusing existing Futu OpenD connection")
 
             await self._instrument_provider.initialize()
@@ -226,10 +229,16 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._acquired = False
         self._restored_generation = -1
         try:
-            await self._conn.release()
+            await settle_task(asyncio.create_task(self._release_streams()))
             self._log.info("Released Futu OpenD connection")
         except Exception as e:
             self._log.error(f"Error disconnecting: {e}")
+
+    async def _release_streams(self) -> None:
+        async with self._stream_lock:
+            owner, self._quote_owner = self._quote_owner, None
+            self._active_streams.clear()
+            await self._conn.release(quote_owner=owner)
 
     async def _poll_push(self) -> dict | None:
         if self._use_async_push:
@@ -272,9 +281,13 @@ class FutuLiveDataClient(LiveMarketDataClient):
             if proto_id == FUTU_PROTO_ORDER_BOOK:
                 self._handle_push_order_book(data)
             elif proto_id == FUTU_PROTO_TICKER:
-                self._handle_push_ticker(data)
+                key = (data["market"], data["code"], FUTU_SUB_TYPE_TICKER)
+                if self._conn.owns_quote(self._quote_owner, key):
+                    self._handle_push_ticker(data)
             elif proto_id == FUTU_PROTO_KL:
-                self._handle_push_kl(data)
+                sub_type = FUTU_KL_TYPE_TO_SUB_TYPE.get(data["kl_type"])
+                if sub_type is not None and self._conn.owns_quote(self._quote_owner, (data["market"], data["code"], sub_type)):
+                    self._handle_push_kl(data)
             elif proto_id == FUTU_PROTO_BASIC_QOT:
                 self._handle_push_basic_qot(data)
             elif proto_id == FUTU_PROTO_NOTIFY:
@@ -552,7 +565,17 @@ class FutuLiveDataClient(LiveMarketDataClient):
             return False
         market, code = instrument_id_to_futu_security(instrument_id)
         key = (market, code, sub_type)
+        # A cancelled to_thread call can still change the remote subscription.
+        # Apply its reply to both local and shared state before releasing the lock.
+        return await settle_task(asyncio.create_task(self._change_stream(instrument_id, key, is_sub, restoring)))
+
+    async def _change_stream(
+        self, instrument_id: InstrumentId, key: QuoteKey, is_sub: bool, restoring: bool,
+    ) -> bool:
+        market, code, sub_type = key
         async with self._stream_lock:
+            if self._quote_owner is None:
+                return True  # demand will be restored when this consumer reconnects
             generation = self._conn.generation
             self._sync_stream_generation(generation)
             if restoring and not self._wants_stream(market, code, sub_type):
@@ -562,9 +585,11 @@ class FutuLiveDataClient(LiveMarketDataClient):
             if is_sub and key in self._active_streams:
                 return True
             try:
-                options = self._subscription_options(market, sub_type) if is_sub else {}
-                await asyncio.to_thread(self._client.subscribe, [(market, code)], [sub_type], is_sub, **options)
+                options = self._subscription_options(market, sub_type) if is_sub else None
+                await self._conn.change_quote(self._quote_owner, generation, key, options)
             except Exception as e:
+                if not is_sub:
+                    self._active_streams.discard(key)  # the manager owns any retries
                 if generation != self._conn.generation:
                     self._sync_stream_generation(self._conn.generation)
                     return True  # the new session restores current demand

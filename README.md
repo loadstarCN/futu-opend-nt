@@ -260,6 +260,12 @@ data_config = FutuDataClientConfig(us_session="ETH", rehab_type=0)
 
 在策略中调用 `self.subscribe_order_book_depth(instrument_id, depth=10)`，通过 `on_order_book_depth` 接收 `OrderBookDepth10`。盘口按实际权限返回，缺失档位使用空委托填充。每档的委托笔数来自 OpenD。同一证券的一档报价、十档快照和 L2 增量共用一次盘口订阅。OpenD 不提供历史十档回放，历史深度请求返回空列表。
 
+### 共享连接与退订
+
+多个行情客户端使用同一条 OpenD 连接时，相同证券和行情类型只订阅一次。美股时段或 K 线复权设置冲突时，后来的订阅会失败并记录原因。需要同时使用不同设置时可给两个客户端配置不同的 `client_id`，使用独立连接。
+
+最后一个使用者退订后，本地立即停止分发对应行情。[OpenD 对新订阅有最短持有时间](https://openapi.futunn.com/futu-api-doc/quote/sub.html)。退订失败时，只要原连接仍在，适配器每隔 60 秒重试。期间重新订阅会向 OpenD 再次确认，成功后取消旧的退订任务。行情客户端退出时会释放独占的行情订阅，交易客户端可继续使用原连接。
+
 ### 期权合约发现与订阅
 
 已连接的 `FutuInstrumentProvider` 可以单独查询到期日，也可以按调用方指定的日期加载[期权链](https://openapi.futunn.com/futu-api-doc/quote/get-option-chain.html)。加载合约不会订阅行情。

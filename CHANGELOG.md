@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Share OpenD subscriptions across data clients and reject incompatible session settings. Retry failed removals on the original connection and release unused streams when a data client stops while execution stays connected.
 - Suppress duplicate trade prints across reconnects while retaining previously unseen out-of-order prints. Preserve fractional market volumes, trade price precision and exchange-local timestamps in tick and bar data. Keep recent queries independent of live deduplication.
 - Expose US quote sessions for live tickers and intraday bars through one hour. Apply K-line price adjustments consistently across pushes and history, including pagination and reconnect. Unregister pushes on unsubscribe.
 - Accept the first trade or K-line push before subscription acknowledgment. Roll back failed Nautilus registrations and never finalize an incomplete bar after its OpenD session ends.
