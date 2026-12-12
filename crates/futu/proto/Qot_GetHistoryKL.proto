@@ -19,6 +19,8 @@ message C2S
 	// 分页请求的key。如果请求时服务器因为数据量太大只返回了部分数据，那么s2c会返回nextReqKey，
 	// 此时用该key再次请求后面的数据
 	optional bytes nextReqKey = 8;
+	optional bool extendedTime = 9; //美股盘前盘后，60 分钟及以下
+	optional int32 session = 10; //Common.Session，美股时段，60 分钟及以下
 }
 
 message S2C

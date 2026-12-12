@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Expose US quote sessions for live tickers and intraday bars through one hour. Apply K-line price adjustments consistently across pushes and history, including pagination and reconnect. Unregister pushes on unsubscribe.
 - Accept the first trade or K-line push before subscription acknowledgment. Roll back failed Nautilus registrations and never finalize an incomplete bar after its OpenD session ends.
 - Test installed wheels outside the checkout, lock the Rust dependency graph and check wheel ABIs, package contents and version tags before publishing.
 - Clean up late connections and push registrations when startup is cancelled. Serialize the next connection attempt with any in-progress disconnect.

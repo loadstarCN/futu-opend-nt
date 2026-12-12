@@ -12,6 +12,17 @@ pub async fn subscribe(
     sub_types: Vec<i32>,
     is_sub: bool,
 ) -> Result<(), QuoteError> {
+    subscribe_with_options(client, securities, sub_types, is_sub, None, None).await
+}
+
+pub(crate) async fn subscribe_with_options(
+    client: &FutuClient,
+    securities: Vec<(i32, String)>,
+    sub_types: Vec<i32>,
+    is_sub: bool,
+    rehab_type: Option<i32>,
+    session: Option<i32>,
+) -> Result<(), QuoteError> {
     let security_list: Vec<crate::generated::qot_common::Security> = securities
         .into_iter()
         .map(|(market, code)| crate::generated::qot_common::Security { market, code })
@@ -21,7 +32,9 @@ pub async fn subscribe(
         security_list,
         sub_type_list: sub_types,
         is_sub_or_un_sub: is_sub,
-        is_reg_or_un_reg_push: Some(true),
+        is_reg_or_un_reg_push: Some(is_sub),
+        reg_push_rehab_type_list: rehab_type.filter(|_| is_sub).into_iter().collect(),
+        session: session.filter(|_| is_sub),
         ..Default::default()
     };
 

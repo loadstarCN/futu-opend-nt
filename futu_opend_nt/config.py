@@ -9,7 +9,7 @@ from nautilus_trader.config import (
     RoutingConfig,
 )
 
-from futu_opend_nt.constants import FUTU_ROUTING_VENUES
+from futu_opend_nt.constants import FUTU_QUOTE_SESSIONS, FUTU_ROUTING_VENUES
 
 # Route HKEX/NYSE/NASDAQ/SSE/SZSE/SGX instruments to the FUTU clients by default.
 FUTU_DEFAULT_ROUTING = RoutingConfig(venues=FUTU_ROUTING_VENUES)
@@ -36,7 +36,10 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
     instrument_provider : InstrumentProviderConfig
         The instrument provider configuration.
     rehab_type : int, default 1
-        Rehabilitation type for K-line data: 0=None, 1=Forward, 2=Backward.
+        Adjustment for live and historical K-lines. 0=None, 1=Forward, 2=Backward.
+    us_session : str, default "NONE"
+        OpenD trading session for US tickers and K-lines up to 60 minutes.
+        Accepts NONE (gateway default), RTH, ETH or ALL. Does not configure orders.
     reconnect : bool, default True
         Whether to auto-reconnect on connection loss.
     reconnect_interval : float, default 5.0
@@ -63,11 +66,18 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
     request_timeout: float = 15.0
     instrument_provider: InstrumentProviderConfig = InstrumentProviderConfig()
     rehab_type: int = 1
+    us_session: str = "NONE"
     reconnect: bool = True
     reconnect_interval: float = 5.0
     order_book_depth: int = 10
     allow_synthetic_quotes: bool = False
     routing: RoutingConfig = FUTU_DEFAULT_ROUTING
+
+    def __post_init__(self) -> None:
+        if type(self.rehab_type) is not int or self.rehab_type not in (0, 1, 2):
+            raise ValueError("rehab_type must be 0, 1 or 2")
+        if not isinstance(self.us_session, str) or self.us_session not in FUTU_QUOTE_SESSIONS:
+            raise ValueError("us_session must be NONE, RTH, ETH or ALL")
 
 
 class FutuExecClientConfig(LiveExecClientConfig, frozen=True):

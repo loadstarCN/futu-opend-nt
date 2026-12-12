@@ -26,6 +26,12 @@ pub struct C2s {
     /// 此时用该key再次请求后面的数据
     #[prost(bytes = "vec", optional, tag = "8")]
     pub next_req_key: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// 美股盘前盘后，60 分钟及以下
+    #[prost(bool, optional, tag = "9")]
+    pub extended_time: ::core::option::Option<bool>,
+    /// Common.Session，美股时段，60 分钟及以下
+    #[prost(int32, optional, tag = "10")]
+    pub session: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct S2c {

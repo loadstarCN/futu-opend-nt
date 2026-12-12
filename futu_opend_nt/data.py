@@ -33,9 +33,14 @@ from futu_opend_nt.constants import (
     FUTU_PROTO_ORDER_BOOK,
     FUTU_PROTO_TICKER,
     FUTU_QOT_MARKET_TO_TZ,
+    FUTU_QOT_MARKET_US,
+    FUTU_QUOTE_SESSIONS,
+    FUTU_REHAB_TYPE_FORWARD,
+    FUTU_SESSION_KL_TYPES,
     FUTU_SUB_TYPE_BASIC,
     FUTU_SUB_TYPE_ORDER_BOOK,
     FUTU_SUB_TYPE_TICKER,
+    FUTU_SUB_TYPE_TO_KL_TYPE,
     FUTU_VENUE,
 )
 from futu_opend_nt.parsing.combo import is_spread_id
@@ -424,6 +429,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
         bar_type = self._subscribed_bars.get((instrument_id, kl_type))
         if bar_type is None:
             return
+        if data.get("rehab_type", FUTU_REHAB_TYPE_FORWARD) != self._config.rehab_type:
+            self._log.warning(f"Ignoring {instrument_id} K-line with unexpected rehab_type={data.get('rehab_type')}")
+            return
 
         instrument = self._instrument_for(instrument_id)
         ts_init = self._clock.timestamp_ns()
@@ -491,6 +499,23 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._log.warning(f"No direct market data for {instrument_id}. Request the individual option legs.")
         return False
 
+    def _session_options(self, market: int, kl_type: int | None) -> dict[str, int]:
+        # A missing K-line type denotes the ticker stream, never level-1/depth.
+        if market != FUTU_QOT_MARKET_US or (kl_type is not None and kl_type not in FUTU_SESSION_KL_TYPES):
+            return {}
+        session = FUTU_QUOTE_SESSIONS[self._config.us_session]
+        return {"session": session} if session else {}
+
+    def _subscription_options(self, market: int, sub_type: int) -> dict[str, int]:
+        kl_type = FUTU_SUB_TYPE_TO_KL_TYPE.get(sub_type)
+        if kl_type is None and sub_type != FUTU_SUB_TYPE_TICKER:
+            return {}
+        options = self._session_options(market, kl_type)
+        if kl_type is not None and self._config.rehab_type != FUTU_REHAB_TYPE_FORWARD:
+            # With no regPushRehabTypeList OpenD uses forward adjustment.
+            options["rehab_type"] = self._config.rehab_type
+        return options
+
     async def _futu_subscribe(
         self, instrument_id: InstrumentId, sub_type: int, is_sub: bool, *, restoring: bool = False,
     ) -> bool:
@@ -510,7 +535,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
             if is_sub and key in self._active_streams:
                 return True
             try:
-                await asyncio.to_thread(self._client.subscribe, [(market, code)], [sub_type], is_sub)
+                options = self._subscription_options(market, sub_type) if is_sub else {}
+                await asyncio.to_thread(self._client.subscribe, [(market, code)], [sub_type], is_sub, **options)
             except Exception as e:
                 if generation != self._conn.generation:
                     self._sync_stream_generation(self._conn.generation)
@@ -845,6 +871,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 result = await asyncio.to_thread(
                     self._client.get_history_kl,
                     market, code, rehab_type, kl_type, begin_str, end_str, limit,
+                    **self._session_options(market, kl_type),
                 )
                 parsed = parse_futu_bars(result, bar_type, self._instrument_for(instrument_id))
                 # Adjacent pages can share an opening time. Use the later revision.

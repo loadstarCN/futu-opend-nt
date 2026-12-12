@@ -164,6 +164,10 @@ enum KLType
 	KLType_60Min = 9; //60分K		
 	KLType_3Min = 10; //3分K
 	KLType_Quarter = 11; //季K
+	KLType_10Min = 12; //10分K
+	KLType_120Min = 13; //120分K
+	KLType_180Min = 14; //180分K
+	KLType_240Min = 15; //240分K
 }
 
 enum KLFields
@@ -202,6 +206,10 @@ enum SubType
 	SubType_KL_Qurater = 15; //季K
 	SubType_KL_Year = 16; //年K
 	SubType_KL_3Min = 17; //3分K
+	SubType_KL_10Min = 18; //10分K
+	SubType_KL_120Min = 19; //120分K
+	SubType_KL_180Min = 20; //180分K
+	SubType_KL_240Min = 21; //240分K
 }
 
 enum TickerDirection

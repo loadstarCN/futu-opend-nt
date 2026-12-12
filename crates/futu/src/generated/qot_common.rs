@@ -1223,6 +1223,14 @@ pub enum KlType {
     KlType3min = 10,
     /// 季K
     Quarter = 11,
+    /// 10分K
+    KlType10min = 12,
+    /// 120分K
+    KlType120min = 13,
+    /// 180分K
+    KlType180min = 14,
+    /// 240分K
+    KlType240min = 15,
 }
 impl KlType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1243,6 +1251,10 @@ impl KlType {
             Self::KlType60min => "KLType_60Min",
             Self::KlType3min => "KLType_3Min",
             Self::Quarter => "KLType_Quarter",
+            Self::KlType10min => "KLType_10Min",
+            Self::KlType120min => "KLType_120Min",
+            Self::KlType180min => "KLType_180Min",
+            Self::KlType240min => "KLType_240Min",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1260,6 +1272,10 @@ impl KlType {
             "KLType_60Min" => Some(Self::KlType60min),
             "KLType_3Min" => Some(Self::KlType3min),
             "KLType_Quarter" => Some(Self::Quarter),
+            "KLType_10Min" => Some(Self::KlType10min),
+            "KLType_120Min" => Some(Self::KlType120min),
+            "KLType_180Min" => Some(Self::KlType180min),
+            "KLType_240Min" => Some(Self::KlType240min),
             _ => None,
         }
     }
@@ -1366,6 +1382,14 @@ pub enum SubType {
     KlYear = 16,
     /// 3分K
     Kl3min = 17,
+    /// 10分K
+    Kl10min = 18,
+    /// 120分K
+    Kl120min = 19,
+    /// 180分K
+    Kl180min = 20,
+    /// 240分K
+    Kl240min = 21,
 }
 impl SubType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1391,6 +1415,10 @@ impl SubType {
             Self::KlQurater => "SubType_KL_Qurater",
             Self::KlYear => "SubType_KL_Year",
             Self::Kl3min => "SubType_KL_3Min",
+            Self::Kl10min => "SubType_KL_10Min",
+            Self::Kl120min => "SubType_KL_120Min",
+            Self::Kl180min => "SubType_KL_180Min",
+            Self::Kl240min => "SubType_KL_240Min",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1413,6 +1441,10 @@ impl SubType {
             "SubType_KL_Qurater" => Some(Self::KlQurater),
             "SubType_KL_Year" => Some(Self::KlYear),
             "SubType_KL_3Min" => Some(Self::Kl3min),
+            "SubType_KL_10Min" => Some(Self::Kl10min),
+            "SubType_KL_120Min" => Some(Self::Kl120min),
+            "SubType_KL_180Min" => Some(Self::Kl180min),
+            "SubType_KL_240Min" => Some(Self::Kl240min),
             _ => None,
         }
     }

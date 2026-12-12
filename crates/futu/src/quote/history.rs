@@ -64,6 +64,22 @@ pub async fn get_history_kl(
     max_count: Option<i32>,
     next_req_key: Option<Vec<u8>>,
 ) -> Result<crate::generated::qot_get_history_kl::Response, QuoteError> {
+    history_page(client, market, code, rehab_type, kl_type, begin_time, end_time, max_count, next_req_key, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn history_page(
+    client: &FutuClient,
+    market: i32,
+    code: String,
+    rehab_type: i32,
+    kl_type: i32,
+    begin_time: String,
+    end_time: String,
+    max_count: Option<i32>,
+    next_req_key: Option<Vec<u8>>,
+    session: Option<i32>,
+) -> Result<crate::generated::qot_get_history_kl::Response, QuoteError> {
     let security = crate::generated::qot_common::Security { market, code };
     let c2s = crate::generated::qot_get_history_kl::C2s {
         rehab_type,
@@ -73,6 +89,7 @@ pub async fn get_history_kl(
         end_time,
         max_ack_kl_num: max_count,
         next_req_key,
+        session,
         ..Default::default()
     };
     let request = crate::generated::qot_get_history_kl::Request { c2s };
@@ -110,6 +127,21 @@ pub async fn get_history_kl_all(
     end_time: String,
     max_count: Option<i32>,
 ) -> Result<Vec<crate::generated::qot_common::KLine>, QuoteError> {
+    history_for_session(client, market, code, rehab_type, kl_type, begin_time, end_time, max_count, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn history_for_session(
+    client: &FutuClient,
+    market: i32,
+    code: String,
+    rehab_type: i32,
+    kl_type: i32,
+    begin_time: String,
+    end_time: String,
+    max_count: Option<i32>,
+    session: Option<i32>,
+) -> Result<Vec<crate::generated::qot_common::KLine>, QuoteError> {
     let mut collected: Vec<crate::generated::qot_common::KLine> = Vec::new();
     let mut next_req_key: Option<Vec<u8>> = None;
     let mut seen_keys = HashSet::new();
@@ -121,9 +153,9 @@ pub async fn get_history_kl_all(
         }
         let page_size = Some(remaining.map_or(HISTORY_KL_PAGE_SIZE, |r| r.min(HISTORY_KL_PAGE_SIZE)));
 
-        let response = get_history_kl(
+        let response = history_page(
             client, market, code.clone(), rehab_type, kl_type,
-            begin_time.clone(), end_time.clone(), page_size, next_req_key.take(),
+            begin_time.clone(), end_time.clone(), page_size, next_req_key.take(), session,
         ).await?;
 
         let s2c = response.s2c.ok_or_else(|| QuoteError::Decode("missing history page".into()))?;

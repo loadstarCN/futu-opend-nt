@@ -223,6 +223,20 @@ futu-opend-nt doctor --quotes-only --instrument 00700.HKEX --json
 
 行情查询失败时，适配器会记录错误，并用原请求 ID 返回空结果。适配器发出的响应参数中，`futu_error=query_failed` 表示查询失败，`unsupported` 表示不支持该请求。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
 
+### 美股行情时段与 K 线复权（尚未发布）
+
+在行情配置中选择[美股时段](https://openapi.futunn.com/futu-api-doc/quote/quote.html)。以下配置获取盘前、盘中、盘后的逐笔成交与不复权 K 线。
+
+```python
+from futu_opend_nt import FutuDataClientConfig
+
+data_config = FutuDataClientConfig(us_session="ETH", rehab_type=0)
+```
+
+- `NONE` 为默认值，沿用 OpenD 的默认时段。`RTH` 仅盘中，`ETH` 含盘前、盘中和盘后，`ALL` 包含全部可用时段。网关版本、标的和权限会影响可用数据。仅夜盘的 `OVERNIGHT` 不适用于这些行情接口。
+- 时段选项适用于美股[实时逐笔订阅](https://openapi.futunn.com/futu-api-doc/quote/sub.html)及 60 分钟和更短周期的实时和[历史 K 线](https://openapi.futunn.com/futu-api-doc/quote/request-history-kline.html)，需要 OpenD 9.2.4207 或更新版本。其他市场、较长周期、盘口和订单沿用各自的设置。
+- `rehab_type` 同时控制实时与历史 K 线。0 为不复权，1 为前复权（默认），2 为后复权。重连和历史翻页保留原设置。不同复权类型的推送不会混入同一根 K 线。单次历史请求仍可用 `params["rehab_type"]` 覆盖默认值。
+
 ### K 线周期
 
 历史查询与实时订阅共用下表，价格类型为 `LAST`，数据源为 `EXTERNAL`。例如 `00700.HKEX-3-MINUTE-LAST-EXTERNAL`。每个周期直接对应 [OpenD 的 K 线类型](https://openapi.futunn.com/futu-api-doc/quote/quote.html)。

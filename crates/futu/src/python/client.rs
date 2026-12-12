@@ -14,6 +14,24 @@ use crate::config::FutuConfig;
 use crate::client::FutuClient;
 use crate::trade::order::OrderId;
 
+fn check_rehab_type(value: i32) -> PyResult<()> {
+    crate::generated::qot_common::RehabType::try_from(value)
+        .map(|_| ())
+        .map_err(|_| PyValueError::new_err("rehab_type must be 0, 1 or 2"))
+}
+
+fn quote_session(value: Option<i32>, supported: bool) -> PyResult<Option<i32>> {
+    use crate::generated::common::Session;
+    match value.map(Session::try_from) {
+        None | Some(Ok(Session::None)) => Ok(None),
+        Some(Ok(Session::Rth | Session::Eth | Session::All)) if supported => Ok(value),
+        Some(Ok(Session::Rth | Session::Eth | Session::All)) => {
+            Err(PyValueError::new_err("session requires US tickers, intraday data or K-lines up to 60 minutes"))
+        }
+        _ => Err(PyValueError::new_err("session must be 0 (default), 1 (RTH), 2 (ETH) or 3 (ALL)")),
+    }
+}
+
 fn submit_error(error: crate::trade::TradeError) -> PyErr {
     use crate::trade::TradeError;
     let message = format!("Place order failed: {}", error);
@@ -282,19 +300,40 @@ impl PyFutuClient {
     /// securities: list of (market, code) tuples
     /// sub_types: list of SubType integers
     /// is_sub: True to subscribe, False to unsubscribe
+    /// rehab_type: K-line adjustment, omitted for the OpenD default
+    /// session: optional US quote session, independent of execution settings
+    #[pyo3(signature = (securities, sub_types, is_sub, *, rehab_type=None, session=None))]
     fn subscribe(
         &self,
         py: Python<'_>,
         securities: Vec<(i32, String)>,
         sub_types: Vec<i32>,
         is_sub: bool,
+        rehab_type: Option<i32>,
+        session: Option<i32>,
     ) -> PyResult<()> {
+        use crate::generated::qot_common::{QotMarket, SubType};
+        if let Some(value) = rehab_type {
+            check_rehab_type(value)?;
+        }
+        let session = quote_session(
+            session,
+            !securities.is_empty() && !sub_types.is_empty()
+                && securities.iter().all(|(market, _)| *market == QotMarket::UsSecurity as i32)
+                && sub_types.iter().all(|&sub| matches!(SubType::try_from(sub), Ok(
+                    SubType::Ticker | SubType::Rt | SubType::Kl1min | SubType::Kl3min |
+                    SubType::Kl5min | SubType::Kl10min | SubType::Kl15min |
+                    SubType::Kl30min | SubType::Kl60min
+                ))),
+        )?;
         let client = self.get_client()?;
         let client = &*client;
 
         py.detach(|| {
             self.runtime.block_on(async {
-                crate::quote::subscribe::subscribe(client, securities, sub_types, is_sub).await
+                crate::quote::subscribe::subscribe_with_options(
+                    client, securities, sub_types, is_sub, rehab_type, session,
+                ).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Subscribe failed: {}", e)))
     }
@@ -449,7 +488,7 @@ impl PyFutuClient {
     /// bars are collected (or all bars in the range when `max_count` is None).
     /// Time strings accept "YYYY-MM-DD" or "YYYY-MM-DD HH:MM:SS".
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (market, code, rehab_type, kl_type, begin_time, end_time, max_count=None))]
+    #[pyo3(signature = (market, code, rehab_type, kl_type, begin_time, end_time, max_count=None, *, session=None))]
     fn get_history_kl(
         &self,
         py: Python<'_>,
@@ -460,15 +499,25 @@ impl PyFutuClient {
         begin_time: String,
         end_time: String,
         max_count: Option<i32>,
+        session: Option<i32>,
     ) -> PyResult<Vec<Py<PyAny>>> {
+        use crate::generated::qot_common::{KlType, QotMarket};
+        check_rehab_type(rehab_type)?;
+        let session = quote_session(
+            session,
+            market == QotMarket::UsSecurity as i32 && matches!(KlType::try_from(kl_type), Ok(
+                KlType::KlType1min | KlType::KlType3min | KlType::KlType5min | KlType::KlType10min |
+                KlType::KlType15min | KlType::KlType30min | KlType::KlType60min
+            )),
+        )?;
         let client = self.get_client()?;
         let client = &*client;
 
         let kl_list = py.detach(|| {
             self.runtime.block_on(async {
-                crate::quote::history::get_history_kl_all(
+                crate::quote::history::history_for_session(
                     client, market, code, rehab_type, kl_type,
-                    begin_time, end_time, max_count,
+                    begin_time, end_time, max_count, session,
                 ).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get history KL failed: {}", e)))?;

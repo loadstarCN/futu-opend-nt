@@ -201,6 +201,18 @@ FUTU_SUB_TYPE_TO_KL_TYPE: dict[int, int] = {
 }
 FUTU_KL_TYPE_TO_SUB_TYPE: dict[int, int] = {v: k for k, v in FUTU_SUB_TYPE_TO_KL_TYPE.items()}
 
+# OpenD's session filter is available for US tickers and bars up to one hour.
+FUTU_QUOTE_SESSIONS = {"NONE": 0, "RTH": 1, "ETH": 2, "ALL": 3}
+FUTU_SESSION_KL_TYPES = frozenset({
+    FUTU_KL_TYPE_1MIN,
+    FUTU_KL_TYPE_3MIN,
+    FUTU_KL_TYPE_5MIN,
+    FUTU_KL_TYPE_10MIN,
+    FUTU_KL_TYPE_15MIN,
+    FUTU_KL_TYPE_30MIN,
+    FUTU_KL_TYPE_60MIN,
+})
+
 # Futu RehabType values
 FUTU_REHAB_TYPE_NONE = 0
 FUTU_REHAB_TYPE_FORWARD = 1
