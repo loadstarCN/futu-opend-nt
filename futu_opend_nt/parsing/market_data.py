@@ -157,48 +157,46 @@ def infer_precision(value: float, max_precision: int = MAX_PRECISION) -> int:
 
 
 def make_price(value: float | None, instrument: Instrument | None = None) -> Price:
-    """Build a ``Price`` from a Futu float.
-
-    Uses the instrument's price precision when available, otherwise infers a
-    precision from the value (never exceeding Nautilus' 9-decimal limit, which
-    a raw ``str(float)`` conversion can violate).
-    """
-    value = float(value or 0.0)
-    if instrument is not None:
-        return instrument.make_price(value)
-    precision = infer_precision(value)
-    return Price(round(value, precision), precision)
+    """Keep inbound executions and adjusted quotes finer than the order tick."""
+    value = 0.0 if value is None else value
+    if not _finite_number(value):
+        raise ValueError("Invalid OpenD price")
+    precision = max(instrument.price_precision if instrument is not None else 0, infer_precision(value))
+    return Price(value, precision)
 
 
 def make_qty(value: float | None, instrument: Instrument | None = None) -> Quantity:
-    """Build a ``Quantity`` from a Futu float/int (fractional US shares supported)."""
-    value = float(value or 0.0)
-    if value < 0:
-        value = abs(value)
-    if instrument is not None:
-        return instrument.make_qty(value)
-    precision = infer_precision(value)
-    return Quantity(round(value, precision), precision)
+    """Preserve reported fractions, independently of the order size increment."""
+    value = 0.0 if value is None else value
+    if not _finite_number(value) or value < 0:
+        raise ValueError("Invalid OpenD quantity")
+    precision = instrument.size_precision if instrument is not None else 0
+    if type(value) is float and not value.is_integer():
+        precision = max(precision, infer_precision(value))
+    quantity = Quantity(value, precision)
+    if value and not quantity.raw:
+        raise ValueError("OpenD quantity is below Nautilus precision")
+    return quantity
 
 
 def seconds_to_ns(seconds: float | None, default: int) -> int:
     """Convert a Futu epoch-seconds timestamp to nanoseconds, or ``default``."""
-    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+    if not _finite_number(seconds) or not 0 < seconds < 2**64 / 1_000_000_000:
         return default
-    return int(round(seconds * 1_000_000_000))
+    if int(seconds) == seconds:
+        return int(seconds) * 1_000_000_000
+    # Multiplying a large binary float directly can shift a millisecond boundary.
+    return int(Decimal(str(seconds)) * 1_000_000_000)
 
 
-def _event_ns(row: dict, instrument_id: InstrumentId, default: int) -> int:
+def event_time_ns(row: dict, instrument_id: InstrumentId, default: int, prefix: str = "") -> int:
     """Prefer epoch seconds. Older gateways may only supply a market-local label."""
-    stamp = row.get("timestamp")
-    label = row.get("time")
+    stamp = row.get(prefix + "timestamp")
+    label = row.get(prefix + "time")
     if stamp is None and _finite_number(label):
         stamp = label
-    if _finite_number(stamp) and 0 < stamp < 2**64 / 1_000_000_000:
-        if int(stamp) == stamp:
-            return int(stamp) * 1_000_000_000
-        # Multiplying a large binary float directly can shift a millisecond boundary.
-        return int(Decimal(str(stamp)) * 1_000_000_000)
+    if ns := seconds_to_ns(stamp, 0):
+        return ns
     if not label:
         return default
     try:
@@ -224,16 +222,7 @@ def _market_volume(row: dict, instrument: Instrument | None) -> Quantity | None:
         value = row.get("volume")
     if not _finite_number(value) or value < 0:
         return None
-    precision = instrument.size_precision if instrument is not None else 0
-    if type(value) is float and not value.is_integer():
-        precision = max(precision, infer_precision(value))
-    return Quantity(value, precision)
-
-
-def _market_price(value: float, instrument: Instrument | None) -> Price:
-    """A reported print or adjusted bar can be more precise than an order tick."""
-    precision = max(instrument.price_precision if instrument is not None else 0, infer_precision(value))
-    return Price(value, precision)
+    return make_qty(value, instrument)
 
 
 # ---------------------------------------------------------------------------
@@ -319,18 +308,12 @@ def _quote_tick(
 ) -> QuoteTick:
     # Nautilus requires identical precision on both sides. A price such as
     # 2.50 arrives as 2.5, so inferring each side independently loses scale.
-    if instrument is None:
-        price_precision = max(infer_precision(bid), infer_precision(ask))
-        size_precision = max(infer_precision(bid_vol), infer_precision(ask_vol))
-        bid_price = Price(bid, price_precision)
-        ask_price = Price(ask, price_precision)
-        bid_size = Quantity(abs(bid_vol), size_precision)
-        ask_size = Quantity(abs(ask_vol), size_precision)
-    else:
-        bid_price = make_price(bid, instrument)
-        ask_price = make_price(ask, instrument)
-        bid_size = make_qty(bid_vol, instrument)
-        ask_size = make_qty(ask_vol, instrument)
+    price_precision = max(infer_precision(bid), infer_precision(ask), instrument.price_precision if instrument else 0)
+    size_precision = max(infer_precision(bid_vol), infer_precision(ask_vol), instrument.size_precision if instrument else 0)
+    bid_price = Price(bid, price_precision)
+    ask_price = Price(ask, price_precision)
+    bid_size = Quantity(bid_vol, size_precision)
+    ask_size = Quantity(ask_vol, size_precision)
     return QuoteTick(
         instrument_id=instrument_id,
         bid_price=bid_price,
@@ -431,13 +414,13 @@ def parse_futu_trade_tick(
     else:
         aggressor_side = AggressorSide.NO_AGGRESSOR
 
-    ts_event = _event_ns(data, instrument_id, ts_init)
+    ts_event = event_time_ns(data, instrument_id, ts_init)
     sequence = data.get("sequence")
     trade_id = str(sequence) if sequence else f"{ts_event}"
 
     return TradeTick(
         instrument_id=instrument_id,
-        price=_market_price(data["price"], instrument),
+        price=make_price(data["price"], instrument),
         size=volume,
         aggressor_side=aggressor_side,
         trade_id=TradeId(trade_id),
@@ -471,14 +454,14 @@ def parse_futu_bar(
     volume = _market_volume(kl, instrument)
     if volume is None:
         raise ValueError("Missing or invalid OpenD K-line volume")
-    ts_ns = _event_ns(kl, bar_type.instrument_id, 0)
+    ts_ns = event_time_ns(kl, bar_type.instrument_id, 0)
 
     return Bar(
         bar_type=bar_type,
-        open=_market_price(kl["open_price"], instrument),
-        high=_market_price(kl["high_price"], instrument),
-        low=_market_price(kl["low_price"], instrument),
-        close=_market_price(kl["close_price"], instrument),
+        open=make_price(kl["open_price"], instrument),
+        high=make_price(kl["high_price"], instrument),
+        low=make_price(kl["low_price"], instrument),
+        close=make_price(kl["close_price"], instrument),
         volume=volume,
         ts_event=ts_ns,
         ts_init=ts_init if ts_init is not None else ts_ns,

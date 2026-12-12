@@ -824,6 +824,8 @@ impl PyFutuClient {
                 dict.set_item("can_sell_qty", pos.can_sell_qty)?;
                 dict.set_item("price", pos.price)?;
                 dict.set_item("cost_price", pos.cost_price)?;
+                dict.set_item("average_cost_price", pos.average_cost_price)?;
+                dict.set_item("diluted_cost_price", pos.diluted_cost_price)?;
                 dict.set_item("val", pos.val)?;
                 dict.set_item("pl_val", pos.pl_val)?;
                 dict.set_item("pl_ratio", pos.pl_ratio)?;

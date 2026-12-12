@@ -86,7 +86,7 @@ from futu_opend_nt.constants import (
     VENUE_TO_FUTU_MARKET,
 )
 from futu_opend_nt.parsing.combo import combo_candidates, is_combo_row, normalize_combo
-from futu_opend_nt.parsing.market_data import make_price, make_qty, seconds_to_ns
+from futu_opend_nt.parsing.market_data import event_time_ns, make_price, make_qty
 
 logger = logging.getLogger(__name__)
 
@@ -428,8 +428,8 @@ def parse_futu_order_to_report(
     price = make_price(limit, instrument) if limit or (combo and limit is not None) else None
     avg_px = Decimal(str(avg)) if avg or (combo and filled_qty > 0 and avg is not None) else None
 
-    ts_accepted = seconds_to_ns(order.get("create_timestamp"), 0)
-    ts_last = seconds_to_ns(order.get("update_timestamp"), ts_accepted)
+    ts_accepted = event_time_ns(order, instrument_id, 0, "create_")
+    ts_last = event_time_ns(order, instrument_id, ts_accepted, "update_")
     if ts_init is None:
         ts_init = ts_last
 
@@ -476,7 +476,7 @@ def parse_futu_fill_to_report(
 
     order_side = futu_trd_side_to_nautilus(fill["trd_side"])
 
-    ts_event = seconds_to_ns(fill.get("create_timestamp"), 0)
+    ts_event = event_time_ns(fill, instrument_id, 0, "create_")
     if ts_init is None:
         ts_init = ts_event
 
@@ -484,6 +484,10 @@ def parse_futu_fill_to_report(
     # `get_order_fee`, so commission is reported as zero here.
     currency = instrument.quote_currency if instrument is not None else qot_market_to_currency(market)
     commission = Money(0, currency)
+    last_qty = make_qty(fill["qty"], instrument)
+    last_px = make_price(fill["price"], instrument)
+    if last_qty <= 0 or last_px <= 0:
+        raise ValueError("Invalid OpenD fill quantity or price")
 
     return FillReport(
         account_id=account_id,
@@ -492,8 +496,8 @@ def parse_futu_fill_to_report(
         venue_order_id=VenueOrderId(str(fill.get("order_id") or fill.get("order_id_ex") or 0)),
         trade_id=TradeId(str(fill.get("fill_id") or fill["fill_id_ex"])),
         order_side=order_side,
-        last_qty=make_qty(fill["qty"], instrument),
-        last_px=make_price(fill["price"], instrument),
+        last_qty=last_qty,
+        last_px=last_px,
         commission=commission,
         liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
         report_id=UUID4(),
@@ -525,8 +529,13 @@ def parse_futu_position_to_report(
     else:
         position_side = PositionSide.LONG
 
-    cost = position.get("cost_price")
-    avg_px_open = Decimal(str(cost)) if cost else None
+    # Diluted cost can reflect realized P&L. It is not an opening average.
+    cost = position.get("average_cost_price")
+    if cost is None:
+        cost = position.get("cost_price")
+    avg_px_open = Decimal(str(cost)) if cost is not None else None
+    if avg_px_open is not None and not avg_px_open.is_finite():
+        raise ValueError("Invalid OpenD average cost")
 
     return PositionStatusReport(
         account_id=account_id,

@@ -159,6 +159,8 @@ pub(super) fn order_to_dict<'py>(
     order_dict.set_item("fill_qty", o.fill_qty)?;
     order_dict.set_item("fill_avg_price", o.fill_avg_price)?;
     order_dict.set_item("sec_market", o.sec_market)?;
+    order_dict.set_item("create_time", &o.create_time)?;
+    order_dict.set_item("update_time", &o.update_time)?;
     order_dict.set_item("create_timestamp", o.create_timestamp)?;
     order_dict.set_item("update_timestamp", o.update_timestamp)?;
     order_dict.set_item("time_in_force", o.time_in_force)?;

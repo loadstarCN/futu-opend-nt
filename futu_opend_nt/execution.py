@@ -86,7 +86,7 @@ from futu_opend_nt.parsing.combo import (
     validate_contracts,
 )
 from futu_opend_nt.parsing.instruments import parse_futu_instrument
-from futu_opend_nt.parsing.market_data import make_price, make_qty, seconds_to_ns
+from futu_opend_nt.parsing.market_data import event_time_ns, make_price, make_qty
 from futu_opend_nt.parsing.orders import (
     build_futu_order_params,
     client_order_id_from_remark,
@@ -299,9 +299,6 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     def _instrument_for(self, instrument_id: InstrumentId):
         return self._cache.instrument(instrument_id)
-
-    def _ts_or_now(self, seconds: float | None) -> int:
-        return seconds_to_ns(seconds, self._clock.timestamp_ns())
 
     def _accept_once(self, order: Order, venue_id: VenueOrderId, ts_event: int) -> None:
         # LiveExecEngine processes events asynchronously. A second push can
@@ -689,7 +686,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             nt_status = futu_order_status_to_nautilus(order_status_int)
             instrument_id = order.instrument_id
             instrument = self._instrument_for(instrument_id)
-            ts_event = self._ts_or_now(order_data.get("update_timestamp"))
+            ts_event = event_time_ns(order_data, instrument_id, self._clock.timestamp_ns(), "update_")
             reason = order_data.get("last_err_msg") or f"Futu order status {order_status_int}"
 
             self._replay_early_fills(order_id)
@@ -883,7 +880,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if TradeId(fill_id) in order.trade_ids:
                 return
             self._emit_fill(
-                order, VenueOrderId(str(order_id)), fill_id, qty, price, self._ts_or_now(fill.get("create_timestamp")),
+                order, VenueOrderId(str(order_id)), fill_id, qty, price,
+                event_time_ns(fill, order.instrument_id, self._clock.timestamp_ns(), "create_"),
             )
             self._schedule_account_refresh()
         except Exception as e:
@@ -1471,7 +1469,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 raise ValueError("Conflicting OpenD fee order IDs")
 
         for key, order in latest.items():
-            updated = seconds_to_ns(order.get("update_timestamp"), seconds_to_ns(order.get("create_timestamp"), 0))
+            created = event_time_ns(order, instrument_id, 0, "create_")
+            updated = event_time_ns(order, instrument_id, created, "update_")
             if not self._in_window(updated, start, end):
                 extended.pop(key, None)
 

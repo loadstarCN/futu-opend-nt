@@ -363,6 +363,10 @@ NautilusTrader 的订单和成交报告请求可携带 `start` 和 `end`。两�
 
 订单按最后更新时间、成交按发生时间筛选，包含两个端点。重复记录只返回一次，已撤销的逐笔成交不计入报告。模拟账户只有订单累计成交量，逐笔成交报告为空。历史查询失败、账户不符或响应缺失时会报错，调用方应保留上次成功对账的结果。
 
+成交回报、累计成交量和持仓数量按 OpenD 返回的小数精度转换，最多保留 9 位小数。成交价也可以比合约下单时的最小报价单位更精细。收到碎股回报不代表账户可以提交碎股订单。优先使用网关的时间戳，缺失时按交易所当地时间解析成交或订单时间。夏令时切换造成的歧义时间会报错。
+
+持仓报告的 `avg_px_open` 优先读取[持仓接口](https://openapi.futunn.com/futu-api-doc/trade/get-position-list.html)的 `average_cost_price`。该字段缺失时兼容旧字段 `cost_price`，两者均缺失时为 `None`。底层接口单独返回 `diluted_cost_price`（摊薄成本），不会将其作为开仓均价。
+
 ### 按订单查询费用（尚未发布）
 
 在已连接的实盘 `FutuLiveExecutionClient` 上调用 `query_order_fees`。传入 NautilusTrader 的订单标识即可，适配器负责查找 OpenD 的 `orderIDEx`。历史订单可传 `start` 和 `end`，时间范围按订单最后更新时间计算。
