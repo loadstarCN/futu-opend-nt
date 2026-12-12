@@ -2,11 +2,12 @@ name: Release
 
 on:
   push:
+    branches: ["verify/1.0-rc"]
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -17,20 +18,25 @@ jobs:
       matrix:
         include:
           # Linux x86_64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64
+            platform: linux-x86_64
           # Linux aarch64
-          - os: ubuntu-latest
+          - os: ubuntu-24.04-arm
             target: aarch64
+            platform: linux-aarch64
           # Windows x86_64
           - os: windows-latest
             target: x64
+            platform: windows-x64
           # macOS Apple Silicon
-          - os: macos-latest
+          - os: macos-26
             target: aarch64
-          # macOS x86_64 (cross-compile)
-          - os: macos-latest
+            platform: macos-aarch64
+          # macOS x86_64
+          - os: macos-26-intel
             target: x86_64
+            platform: macos-x86_64
     steps:
       - uses: actions/checkout@v4
 
@@ -50,12 +56,50 @@ jobs:
 
       - name: Check CPython wheels and release version
         shell: bash
-        run: python scripts/check_dist.py dist --tag "$GITHUB_REF_NAME"
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then set -- --tag "$GITHUB_REF_NAME"; fi
+          python scripts/check_dist.py dist --platform "${{ matrix.platform }}" "$@"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          name: wheels-${{ matrix.os }}
           path: dist/*.whl
+          if-no-files-found: error
+
+  verify:
+    name: Install wheels - ${{ matrix.os }} (Python ${{ matrix.python }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest, macos-26, macos-26-intel]
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}
+          path: dist
+      - name: Test the exact release artifact on the target OS and architecture
+        shell: bash
+        run: |
+          python -m venv .venv
+          if [[ "$RUNNER_OS" == Windows ]]; then source .venv/Scripts/activate; else source .venv/bin/activate; fi
+          abi=$(python -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
+          if [[ "${{ matrix.os }}" == macos-26-intel ]]; then
+            # The upstream package has no matching Intel wheel. Verify the Rust transport separately.
+            python -m pip install --no-deps dist/*-"$abi"-"$abi"-*.whl
+            python -m pip install pytest
+            python -I scripts/verify_installed.py --native-only
+          else
+            python -m pip install --only-binary=nautilus-trader 'nautilus_trader==1.231.0' 'pycryptodome>=3.20' pytest dist/*-"$abi"-"$abi"-*.whl
+            python -m pip check
+            python -I scripts/verify_installed.py
+          fi
 
   sdist:
     name: Build source distribution
@@ -71,15 +115,24 @@ jobs:
           command: sdist
           args: --out dist
       - name: Check source archive and release version
-        run: python scripts/check_dist.py dist --source --tag "$GITHUB_REF_NAME"
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then set -- --tag "$GITHUB_REF_NAME"; fi
+          python scripts/check_dist.py dist --source "$@"
+      - name: Run packaging regressions
+        run: |
+          python -m pip install pytest
+          python -m pytest tests/packaging -q
       - uses: actions/upload-artifact@v4
         with:
           name: sdist
           path: dist/*.tar.gz
+          if-no-files-found: error
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [build, sdist]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    needs: [verify, sdist]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -98,8 +151,11 @@ jobs:
 
   publish-github:
     name: Publish to GitHub Releases
-    needs: [build, sdist]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    needs: publish-pypi
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -114,3 +170,4 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, 'rc') }}

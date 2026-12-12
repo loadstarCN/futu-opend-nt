@@ -2,12 +2,15 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "verify/1.0-rc"]
   pull_request:
     branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
 
 jobs:
   rust-check:
@@ -25,15 +28,17 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
 
   python-lint:
-    name: Python Lint (ruff)
+    name: Python quality and artifact checks
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install ruff
+      - run: python -m pip install ruff mypy pytest 'nautilus_trader==1.222.0'
       - run: ruff check futu_opend_nt tests scripts
+      - run: mypy futu_opend_nt scripts
+      - run: python -m pytest tests/packaging -q
 
   python-test:
     name: Python Tests (${{ matrix.python-version }}, ${{ matrix.nautilus }})
@@ -64,9 +69,4 @@ jobs:
           python scripts/check_dist.py dist --python "${{ matrix.python-version }}"
           python -m pip install --no-deps dist/*.whl
           python -m pip check
-          test_dir="$(mktemp -d)"
-          cp -R tests pyproject.toml "$test_dir/"
-          cd "$test_dir"
-          python -I -c 'from futu_opend_nt import _rust, __version__; from importlib.metadata import version; assert __version__ == version("futu-opend-nt")'
-          futu-opend-nt doctor --help
-          python -m pytest tests/python -v
+          python -I scripts/verify_installed.py

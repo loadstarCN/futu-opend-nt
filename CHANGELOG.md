@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Check native architectures, wheel records, source contents and dependencies before upload. Install each built wheel outside the checkout and restrict publication to version tags.
+
 ### 0.9.0 · Local verification build
 
 This build includes the 0.8 market data work and the 0.9 execution changes. The public release baseline is 0.7.0. See [the acceptance record](docs/1.0-readiness.md) for the tested environments and remaining gateway checks.
