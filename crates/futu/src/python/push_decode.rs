@@ -28,12 +28,20 @@ pub fn decode_push_message(py: Python<'_>, proto_id: u32, body: &[u8]) -> PyResu
     }
 }
 
+/// A failed push may still contain data. Only expose the status, as retMsg
+/// can contain account information supplied by the gateway.
+fn push_payload<T>(kind: &str, ret_type: i32, payload: Option<T>) -> PyResult<T> {
+    if ret_type != 0 {
+        return Err(PyValueError::new_err(format!("{kind} push failed (retType={ret_type})")));
+    }
+    payload.ok_or_else(|| PyValueError::new_err(format!("Missing s2c in {kind} push")))
+}
+
 fn decode_basic_qot(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::qot_update_basic_qot::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
-    let s2c = resp.s2c
-        .ok_or_else(|| PyValueError::new_err("Missing s2c in basic qot push"))?;
+    let s2c = push_payload("basic qot", resp.ret_type, resp.s2c)?;
 
     let list = PyList::empty(py);
     for qot in &s2c.basic_qot_list {
@@ -47,8 +55,7 @@ fn decode_ticker(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::qot_update_ticker::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
-    let s2c = resp.s2c
-        .ok_or_else(|| PyValueError::new_err("Missing s2c in ticker push"))?;
+    let s2c = push_payload("ticker", resp.ret_type, resp.s2c)?;
 
     let dict = PyDict::new(py);
     dict.set_item("market", s2c.security.market)?;
@@ -66,8 +73,7 @@ fn decode_order_book(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::qot_update_order_book::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
-    let s2c = resp.s2c
-        .ok_or_else(|| PyValueError::new_err("Missing s2c in order book push"))?;
+    let s2c = push_payload("order book", resp.ret_type, resp.s2c)?;
 
     book_to_dict(
         py, &s2c.security, &s2c.order_book_bid_list, &s2c.order_book_ask_list,
@@ -111,8 +117,7 @@ fn decode_kl(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::qot_update_kl::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
-    let s2c = resp.s2c
-        .ok_or_else(|| PyValueError::new_err("Missing s2c in KL push"))?;
+    let s2c = push_payload("KL", resp.ret_type, resp.s2c)?;
 
     let dict = PyDict::new(py);
     dict.set_item("market", s2c.security.market)?;
@@ -132,11 +137,7 @@ fn decode_trd_order(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::trd_update_order::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
-    if resp.ret_type != 0 {
-        return Err(PyValueError::new_err(format!("Order push failed (retType={})", resp.ret_type)));
-    }
-    let s2c = resp.s2c
-        .ok_or_else(|| PyValueError::new_err("Missing s2c in order push"))?;
+    let s2c = push_payload("order", resp.ret_type, resp.s2c)?;
 
     let dict = PyDict::new(py);
     dict.set_item("trd_env", s2c.header.trd_env)?;
@@ -200,11 +201,7 @@ fn decode_trd_fill(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::trd_update_order_fill::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
-    if resp.ret_type != 0 {
-        return Err(PyValueError::new_err(format!("Fill push failed (retType={})", resp.ret_type)));
-    }
-    let s2c = resp.s2c
-        .ok_or_else(|| PyValueError::new_err("Missing s2c in fill push"))?;
+    let s2c = push_payload("fill", resp.ret_type, resp.s2c)?;
 
     let dict = PyDict::new(py);
     dict.set_item("trd_env", s2c.header.trd_env)?;
@@ -252,8 +249,7 @@ fn decode_notify(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = n::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
-    let s2c = resp.s2c
-        .ok_or_else(|| PyValueError::new_err("Missing s2c in notify push"))?;
+    let s2c = push_payload("notify", resp.ret_type, resp.s2c)?;
 
     let dict = PyDict::new(py);
     dict.set_item("type", s2c.r#type)?;

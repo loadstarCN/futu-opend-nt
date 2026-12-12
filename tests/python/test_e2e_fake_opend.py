@@ -163,6 +163,22 @@ def connected(server):
         client.disconnect()
 
 
+@pytest.mark.parametrize("proto", [1003, 3005, 3007, 3011, 3013, 2208, 2218])
+def test_push_requires_explicit_success_even_with_a_payload(connected, server, proto):
+    stream = connected.start_push([proto, 3005])
+    payload = f_bytes(4, b"")
+    server.push_batch([
+        (proto, f_varint(1, -1) + f_str(2, "private details") + payload),
+        (proto, payload),  # absent retType has a non-success protobuf default
+        (3005, basic_qot_push(cur_price=11.25)),
+    ])
+    for code in (-1, -400):
+        with pytest.raises(ValueError, match=f"retType={code}") as error:
+            connected.poll_push(stream, 2000)
+        assert "private" not in str(error.value)
+    assert connected.poll_push(stream, 2000)["data"][0]["cur_price"] == 11.25
+
+
 def _trade_event(proto_id: int, order_id: int) -> tuple[int, bytes]:
     header = f_varint(1, 1) + f_varint(2, 12345) + f_varint(3, 1)
     time_text = "2026-09-01 10:00:00"
