@@ -12,7 +12,7 @@ from futu_opend_nt import __version__
 from futu_opend_nt.cli import _version_support, main
 from futu_opend_nt.parsing.market_data import HAS_OPTION_GREEKS
 from tests.integration.test_connect import main as check_connection
-from tests.python.fake_opend import FakeOpenD, error_response, f_bytes, f_str, f_varint
+from tests.python.fake_opend import FakeOpenD, error_response, f_bytes, f_double, f_str, f_varint
 
 rust = pytest.importorskip("futu_opend_nt._rust")
 
@@ -88,6 +88,104 @@ def test_read_only_gateway_checks_and_counts(gateway, capsys):
     assert report["opend"] == {"version": 1090, "build": 6908, "quote_login": True, "trade_login": True}
     assert report["subscriptions"] == {"used": 3, "remaining": 17, "option_used": 3, "option_remaining": 0}
     assert report["paper_accounts"] == {"active": 5, "us": 4, "us_option_type": 2, "us_unknown_type": 1}
+
+
+def _paper_gateway(gateway, market=1):
+    from tests.python.test_simulated_gateway import _position, _row
+
+    wire = []
+    gateway.handlers[1002] = lambda _: _state(quote=False)
+    gateway.handlers[2001] = lambda _: _reply(
+        _account(1, 1, market=market, env=1) + _account(2, 2, market=market) + _account(3, 1, market=market)
+        + _account(4, 1, market=market, status=1) + _account(5, 1, market=3 - market)
+    )
+    route = f_varint(1, 0) + f_varint(2, 56789003) + f_varint(3, market)
+    funds = b"".join(f_double(i, v) for i, v in enumerate([99, 1234.56, 1234.56, 0, 5, 0, 1234], 1))
+    payloads = {
+        2101: f_bytes(2, funds + f_varint(8, market)),
+        2201: f_bytes(2, _row(5, 1, remark="private-order")) if market == 1 else b"",
+        2102: f_bytes(2, _position(99, 123.456)) if market == 1 else b"",
+    }
+    for endpoint, fields in payloads.items():
+        def handle(body, tag=endpoint, data=fields):
+            wire.append((tag, body))
+            return _reply(f_bytes(1, route) + data)
+
+        gateway.handlers[endpoint] = handle
+    return wire, route
+
+
+def _run_paper(gateway, capsys, market="HK", *, expected=0, as_json=True):
+    args = ["doctor", "--port", str(gateway.port), "--timeout", "2", "--paper-check", market]
+    assert main(args + ["--json"] if as_json else args) == expected
+    output = capsys.readouterr()
+    for sensitive in ("private", "5678900", "00700", "TENCENT", "1234.56", "123.456", "EX555"):
+        assert sensitive not in output.out and sensitive not in output.err
+    # An allowlist also prevents accidental trade subscriptions or history reads.
+    assert {p for p, _ in gateway.received} <= {1001, 1002, 1004, 2001, 2101, 2102, 2201}
+    return json.loads(output.out) if as_json else output.out
+
+
+@pytest.mark.parametrize("market", [1, 2])
+@pytest.mark.parametrize("as_json", [True, False])
+def test_only_paper_snapshot_reads_twice_on_the_selected_route(gateway, capsys, market, as_json):
+    sent, route = _paper_gateway(gateway, market)
+    selected = "HK" if market == 1 else "US"
+    report = _run_paper(gateway, capsys, selected, as_json=as_json)
+    if as_json:
+        assert report["errors"] == [] and report["reconnected"]
+        assert "paper_accounts" not in report and "subscriptions" not in report
+        assert report["paper_snapshot"] == report["paper_after_reconnect"] == {
+            "market": selected, "balances": 1, "orders": int(market == 1), "positions": int(market == 1),
+            "skipped_combinations": 0,
+        }
+    else:
+        assert "Paper reconnect verified  True" in report and "Refreshed" in report
+    assert [p for p, _ in gateway.received if p != 1004] == [1001, 1002, 2001, 2101, 2201, 2102] * 2
+    assert [proto for proto, _ in sent] == [2101, 2201, 2102] * 2
+    for idx, (proto, body) in enumerate(sent):
+        assert f_bytes(1, route) in body
+        refresh = f_varint({2101: 2, 2201: 4, 2102: 5}[proto], 1)
+        assert (refresh in body) == (idx >= 3)
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("login", "trade_login"), ("real", "paper_selection"), ("multiple", "paper_selection"),
+    ("unknown", "paper_selection"), ("changed", "paper_changed"), ("missing", "paper_funds"),
+    ("funds", "paper_funds"), ("orders", "paper_orders"), ("positions", "paper_positions"),
+])
+def test_paper_probe_stops_on_ambiguous_or_failed_read(gateway, capsys, failure, expected):
+    sent, route = _paper_gateway(gateway)
+    if failure == "login":
+        gateway.handlers[1002] = lambda _: _state(trade=False)
+    elif failure == "real":
+        gateway.handlers[2001] = lambda _: _reply(_account(3, 1, market=1, env=1))
+    elif failure == "multiple":
+        gateway.handlers[2001] = lambda _: _reply(_account(3, 1, market=1) + _account(6, 4, market=1))
+    elif failure == "unknown":
+        gateway.handlers[2001] = lambda _: _reply(_account(3, None, market=1))
+    elif failure == "changed":
+        accounts = iter([_account(3, 1, market=1), _account(7, 1, market=1)])
+        gateway.handlers[2001] = lambda _: _reply(next(accounts))
+    elif failure == "missing":
+        gateway.handlers[2101] = lambda _: _reply(f_bytes(1, route))
+    else:
+        endpoint = {"funds": 2101, "orders": 2201, "positions": 2102}[failure]
+        gateway.handlers[endpoint] = lambda _: error_response("private 56789003")
+    result = _run_paper(gateway, capsys, expected=1)
+    assert expected in result["errors"] and not result.get("reconnected")
+    if failure in ("login", "real", "multiple", "unknown"):
+        assert not sent
+    if failure == "changed":
+        assert [proto for proto, _ in sent] == [2101, 2201, 2102]
+    assert sum(proto == 1001 for proto, _ in gateway.received) == (2 if failure == "changed" else 1)
+
+
+@pytest.mark.parametrize("extra", [["--quotes-only"], ["--check-reconnect"], ["--instrument", "00700.HKEX"]])
+def test_paper_probe_does_not_widen_a_quote_only_request(gateway, extra):
+    with pytest.raises(SystemExit):
+        main(["doctor", "--port", str(gateway.port), "--paper-check", "HK", *extra])
+    assert not gateway.received
 
 
 @pytest.mark.parametrize("as_json", [True, False])
@@ -352,5 +450,6 @@ def test_reconnect_requires_new_generation_and_retains_encryption(monkeypatch, c
         assert "10m/2h/3h/4h bars no" in out.out and "US quote sessions yes" in out.out
         assert "Quote reconnect verified  False" in out.out
         assert client.disconnect.call_count == client.connect.call_count == 2
-        assert client.get_sub_info.call_count == sum(encrypted)
+        client.get_global_state.assert_called_once()
+        client.get_sub_info.assert_called_once()
         client.get_acc_list.assert_not_called()

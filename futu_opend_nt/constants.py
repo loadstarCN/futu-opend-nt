@@ -93,6 +93,7 @@ FUTU_ACC_TYPE_CASH = 1
 FUTU_ACC_TYPE_MARGIN = 2
 
 # Trd_Common.SimAccType is independent of cash vs. margin.
+FUTU_SIM_ACC_TYPE_STOCK = 1
 FUTU_SIM_ACC_TYPE_OPTION = 2
 FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION = 4
 

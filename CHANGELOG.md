@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add an explicit `doctor --paper-check HK|US` probe. Verify a unique simulated stock account across a reconnect, convert its balances and individual reports, and print counts without identifiers or amounts.
 - Settle local pending order states on pre-dispatch task cancellation. Keep read-only confirmation active when a task is canceled during a write or the first lookup after a timeout.
 - Refresh current orders, fills, balances and positions on native session recovery, and request fresh records when resolving a missing response. Coalesce concurrent report refreshes by session, endpoint and market. Report commands also accept a boolean `refresh_cache` parameter.
 - Align order and fill reports with the cached venue ID, account, instrument and side. Treat ambiguous or non-ASCII manual remarks as untrusted. Validate identifiers before calling native constructors and shorten oversized trade IDs consistently across pushes and reports.

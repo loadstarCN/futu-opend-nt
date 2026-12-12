@@ -20,11 +20,17 @@ _MESSAGES = {
     "trade_login": "OpenD trading service is not logged in.",
     "quota": "Cannot read subscription quotas.",
     "accounts": "Cannot read the account list.",
+    "paper_selection": "Expected exactly one active stock simulation account for the selected market.",
+    "paper_changed": "The selected paper account changed on reconnect. No second snapshot was read.",
+    "paper_funds": "Cannot validate cash and margin balances for the simulation account.",
+    "paper_orders": "Cannot read or convert the simulation account's current individual orders.",
+    "paper_positions": "Cannot read or convert the simulation account's positions.",
     "instrument": "OpenD did not return matching instrument metadata. Check the symbol and venue.",
     "snapshot": "OpenD did not return a matching snapshot. Check the symbol and quote permissions.",
     "market_state": "OpenD did not return a matching market state.",
     "calendar": "Cannot read the requested trading calendar. Check the date range and permissions.",
     "reconnect": "The diagnostic connection could not be re-established and verified.",
+    "session_changed": "The connection generation did not advance or the encryption setting changed.",
     "instrument_changed": "Instrument identity, currency, lot or precision changed after reconnect.",
     "disconnect": "OpenD disconnect failed.",
 }
@@ -139,7 +145,86 @@ def _paper_summary(accounts: list[dict]) -> dict[str, int]:
     }
 
 
-def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> tuple | None:
+def _paper_check(client: Any, selected: str, report: dict, previous: tuple | None) -> tuple | None:
+    """Two read-only snapshots. Only counts and fixed error codes may leave this function."""
+    from nautilus_trader.model.identifiers import AccountId
+    from nautilus_trader.model.objects import Currency
+
+    from futu_opend_nt.constants import (
+        FUTU_ACC_TYPE_MARGIN,
+        FUTU_SIM_ACC_TYPE_STOCK,
+        FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION,
+        FUTU_TRD_ENV_SIMULATE,
+        FUTU_TRD_MARKET_HK,
+        FUTU_TRD_MARKET_TO_CURRENCY,
+        FUTU_TRD_MARKET_TO_FUTU_CURRENCY,
+        FUTU_TRD_MARKET_US,
+    )
+    from futu_opend_nt.parsing.accounts import parse_funds
+    from futu_opend_nt.parsing.combo import is_combo_row
+    from futu_opend_nt.parsing.orders import parse_futu_order_to_report, parse_futu_position_to_report
+
+    market = {"HK": FUTU_TRD_MARKET_HK, "US": FUTU_TRD_MARKET_US}[selected]
+    code = "accounts"
+    try:
+        generation = client.connection_generation()
+        candidates = [
+            item for item in client.get_acc_list(None, True)
+            if type(item.get("trd_env")) is int and item["trd_env"] == FUTU_TRD_ENV_SIMULATE
+            and type(item.get("acc_id")) is int and 0 < item["acc_id"] < 2**64
+            and item.get("acc_status") in (None, 0)
+            and market in (item.get("trd_market_auth_list") or [])
+            and item.get("sim_acc_type") in (FUTU_SIM_ACC_TYPE_STOCK, FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION)
+        ]
+        if len(candidates) != 1:
+            report["errors"].append("paper_selection")
+            return None
+        account = candidates[0]
+        identity = account["acc_id"], account["sim_acc_type"], account.get("acc_type")
+        if previous is not None and identity != previous:
+            report["errors"].append("paper_changed")
+            return None
+
+        # Never forward an arbitrary environment from a gateway response.
+        route = (FUTU_TRD_ENV_SIMULATE, account["acc_id"], market)
+        options = {"refresh_cache": previous is not None, "expected_generation": generation}
+        code = "paper_funds"
+        funds = client.get_funds(*route, FUTU_TRD_MARKET_TO_FUTU_CURRENCY[market], **options)
+        snapshot = parse_funds(
+            funds, Currency.from_str(FUTU_TRD_MARKET_TO_CURRENCY[market]),
+            margin_account=account.get("acc_type") == FUTU_ACC_TYPE_MARGIN,
+        )
+        if not snapshot.balances:
+            raise ValueError("No balances")
+        code = "paper_orders"
+        masked = AccountId("FUTU-PAPER")
+        orders = client.get_order_list(*route, **options)
+        skipped = 0
+        for row in orders:
+            if is_combo_row(row):
+                skipped += 1
+            else:
+                parse_futu_order_to_report(row, masked)
+        code = "paper_positions"
+        positions = client.get_position_list(*route, **options)
+        for row in positions:
+            parse_futu_position_to_report(row, masked)
+        if generation != client.connection_generation() or not client.is_connected():
+            raise RuntimeError("Connection changed")
+        report["paper_snapshot"] = {
+            "market": selected, "balances": len(snapshot.balances), "orders": len(orders) - skipped,
+            "skipped_combinations": skipped, "positions": len(positions),
+        }
+        return identity
+    except Exception:
+        report["errors"].append(code)
+        return None
+
+
+def _inspect_gateway(
+    client: Any, args: argparse.Namespace, report: dict, previous: tuple | None = None,
+    previous_session: tuple[int, bool] | None = None,
+) -> tuple | None:
     errors = report["errors"]
     try:
         client.connect(
@@ -158,6 +243,11 @@ def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> tup
     if args.rsa_key_path and not report["encrypted"]:
         errors.append("encryption")
         return None
+    if previous_session is not None:
+        generation, encrypted = previous_session
+        if client.connection_generation() <= generation or report["encrypted"] != encrypted:
+            errors.append("session_changed")
+            return None
 
     # Only allow-listed values enter the report. Raw OpenD errors and responses
     # can include account numbers, connection identifiers and user file paths.
@@ -170,11 +260,14 @@ def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> tup
             "trade_login": state["trd_logined"],
         }
         report["version_support"] = _version_support(state["server_ver"], state["server_build_no"])
-        for key in ("quote_login",) if args.quotes_only else ("quote_login", "trade_login"):
+        logins = ("quote_login",) if args.quotes_only else ("quote_login", "trade_login")
+        for key in ("trade_login",) if args.paper_check else logins:
             if not report["opend"][key]:
                 errors.append(key)
     except Exception:
         errors.append("state")
+    if args.paper_check:
+        return None if errors else _paper_check(client, args.paper_check, report, previous)
     try:
         quota = client.get_sub_info(False)
         report["subscriptions"] = {
@@ -202,15 +295,17 @@ def _check_reconnect(client: Any, args: argparse.Namespace, report: dict, identi
         generation = client.connection_generation()
         client.disconnect()
         second: dict[str, Any] = {"errors": []}
-        after = _inspect_gateway(client, args, second)
+        after = _inspect_gateway(
+            client, args, second, previous=identity, previous_session=(generation, report["encrypted"]),
+        )
         if second["errors"]:
             report["errors"].extend(["reconnect", *second["errors"]])
-        elif client.connection_generation() <= generation or second["encrypted"] != report["encrypted"]:
-            report["errors"].append("reconnect")
         elif identity != after:
             report["errors"].append("instrument_changed")
         else:
             report["reconnected"] = True
+            if args.paper_check:
+                report["paper_after_reconnect"] = second["paper_snapshot"]
     except Exception:
         report["errors"].append("reconnect")
 
@@ -238,7 +333,7 @@ def _doctor(args: argparse.Namespace) -> dict[str, Any]:
         return report
     try:
         identity = _inspect_gateway(client, args, report)
-        if args.check_reconnect and not report["errors"]:
+        if (args.check_reconnect or args.paper_check) and not report["errors"]:
             _check_reconnect(client, args, report, identity)
     finally:
         try:
@@ -273,7 +368,15 @@ def _print_report(report: dict[str, Any]) -> None:
             f"10m/2h/3h/4h bars {labels[support['bars_10m_2h_3h_4h']]}"
         )
     if "reconnected" in report:
-        print(f"Quote reconnect verified  {report['reconnected']}")
+        kind = "Paper" if "paper_snapshot" in report else "Quote"
+        print(f"{kind} reconnect verified  {report['reconnected']}")
+    for key, label in (("paper_snapshot", "Cached"), ("paper_after_reconnect", "Refreshed")):
+        if snapshot := report.get(key):
+            print(
+                f"{label} {snapshot['market']} paper account  Balance currencies {snapshot['balances']}  "
+                f"Orders {snapshot['orders']}  Positions {snapshot['positions']}  "
+                f"Skipped combinations {snapshot['skipped_combinations']}"
+            )
     if paper := report.get("paper_accounts"):
         print(
             f"Paper accounts  {paper['active']} active  {paper['us']} US  {paper['us_option_type']} US option-capable types  "
@@ -303,6 +406,10 @@ def main(argv: list[str] | None = None) -> int:
     doctor.add_argument("--rsa-key-path", help="PEM key for encrypted OpenD connections")
     doctor.add_argument("--quotes-only", action="store_true", help="Skip account queries and trading login checks")
     doctor.add_argument(
+        "--paper-check", choices=("HK", "US"),
+        help="Read a unique simulated stock account's balances, orders and positions twice, with a reconnect and refresh",
+    )
+    doctor.add_argument(
         "--check-reconnect", action="store_true",
         help="Repeat quote checks on a fresh connection and compare instrument metadata (implies --quotes-only)",
     )
@@ -318,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.check_reconnect:
         args.quotes_only = True
+    if args.paper_check and (args.quotes_only or args.instrument is not None):
+        doctor.error("--paper-check cannot be combined with quote probes")
     if not 0 < args.port <= 65535:
         doctor.error("port must be in 1..65535")
     if not 0 < args.timeout <= 2**64 - 1:
