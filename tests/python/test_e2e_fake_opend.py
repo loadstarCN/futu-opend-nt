@@ -40,6 +40,30 @@ def _wait(predicate, timeout: float = 3.0) -> bool:
 
 
 class TestConnectionLifecycle:
+    def test_queued_trade_writes_cannot_use_a_replacement_socket(self, server):
+        client = PyFutuClient()
+        try:
+            _connect(client, server)
+            first = client.connection_generation()
+            client.disconnect()
+            _connect(client, server)
+            assert client.connection_generation() == first + 1
+            for method, args in (
+                (client.sub_acc_push, ([42],)),
+                (client.unlock_trade, (True, "a" * 32)),
+                (client.place_order, (0, 42, 1, 1, 1, "00700", 100, 300)),
+                (client.place_combo_order, (0, 42, 2, [], 1, 1)),
+                (client.modify_order, (0, 42, 1, 555, 1, 100, 300)),
+                (client.modify_order, (0, 42, 1, 555, 2)),
+            ):
+                with pytest.raises(ValueError, match="generation changed"):
+                    method(*args, expected_generation=first)
+            assert all(p in (1001, 1004) for p, _ in server.received)
+            client.sub_acc_push([42], expected_generation=first + 1)
+            assert sum(p == 2008 for p, _ in server.received) == 1
+        finally:
+            client.disconnect()
+
     def test_handshake_timeout_allows_clean_retry(self, server):
         client = PyFutuClient()
         server.ignore_protos.add(1001)

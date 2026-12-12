@@ -29,7 +29,7 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 | 市场 | 行情 | 交易 | 备注 |
 |------|------|------|------|
 | 港股 (HKEX) | ✅ | ✅ | 正股 / ETF / 窝轮 / 牛熊 / 期权 |
-| 美股 (NYSE / NASDAQ) | ✅ | ✅ | 支持盘前盘后成交 |
+| 美股 (NYSE / NASDAQ) | ✅ | ✅ | 盘前盘后成交仅限有权限的实盘 |
 | 沪深 (SSE / SZSE) | ✅ | ✅ | 交易需开通沪深港通（TrdMarket_HKCC），结算币种 CNH |
 | 新加坡 (SGX) | ✅ | — | 期货行情 |
 
@@ -155,7 +155,7 @@ self.cancel_all_orders(instrument_id)
 
 支持的订单类型：`LIMIT`、`MARKET`、`STOP_MARKET`、`STOP_LIMIT`、`MARKET_IF_TOUCHED`、
 `LIMIT_IF_TOUCHED`、`TRAILING_STOP_MARKET`、`TRAILING_STOP_LIMIT`；有效期 `DAY` / `GTC`。
-美股盘前盘后成交通过 `FutuExecClientConfig.fill_outside_rth` 或订单 tag `FUTU_RTH:1` 开启。
+美股实盘可通过 `FutuExecClientConfig.fill_outside_rth` 或订单 tag `FUTU_RTH:1` 申请盘前盘后成交。`FUTU_RTH:0` 可为单笔委托关闭此设置。[富途美股模拟交易](https://openapi.futunn.com/futu-api-doc/trade/place-order.html)不支持盘前盘后及夜盘，模拟单要求盘前盘后成交时会在本地拒绝。
 
 **委托约束（当前源码）** 单笔委托到达适配器时，数量必须是证券数量或合约张数。仍按金额计量的 `quote_quantity`、只减仓 `reduce_only`、只挂单 `post_only`、指定展示量、尚未释放的本地模拟触发单，以及无法映射的触发价格来源或跨合约触发条件，都会在本地拒绝。美股时段标签可用 `FUTU_RTH:0` 或 `FUTU_RTH:1`，互相矛盾或格式错误的值会导致拒单。
 
@@ -451,6 +451,8 @@ self.subscribe_option_chain(series, strike_range=strikes)
 下单、改单和撤单会核对交易者、策略、合约、执行客户端和已知账户。批量撤单还会核对每个子请求与外层命令的归属。同一批次的重复订单只撤一次。改单数量是修改后的委托总量，必须大于已确认的累计成交量。撤销所有剩余数量时请使用撤单命令，详见[富途改撤单说明](https://openapi.futunn.com/futu-api-doc/trade/modify-order.html)。
 
 若提交仍在进行，改撤单会在请求时限内等候原始回执或匹配的推送。仅凭命令携带的券商订单号不能改撤。等待期间连接被替换、会话关闭或原订单已终结，不会在新连接上补发原命令。已收到下单回执或撤单回执、但一直没有状态推送时，连接中的执行客户端也会只读回查。
+
+同一事件循环中的执行客户端按账户共享限频。普通单与组合单共用[下单额度](https://openapi.futunn.com/futu-api-doc/trade/place-order.html)，每 30 秒最多 15 次，间隔至少 20 毫秒。改单和撤单共用[改撤额度](https://openapi.futunn.com/futu-api-doc/trade/modify-order.html)，每 30 秒最多 20 次，间隔至少 40 毫秒。批量撤单逐单计算。短间隔内的请求可以等候，额度耗尽或排队超过 `request_timeout` 时本地拒绝，不会等到下一轮额度恢复再发送。多个进程、其他事件循环或直接调用底层客户端产生的请求不在此计数中，网关仍可能限频。
 
 部分命令结果无法用订单状态变更表达。例如，委托还未获确认时，未发出的撤单不能将原订单标为已撤。可以在本机监听 `FutuOrderCommandIssue`。它不改变缓存中的订单状态。
 

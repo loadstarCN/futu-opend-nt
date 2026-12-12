@@ -25,7 +25,7 @@ from futu_opend_nt.constants import (
     FUTU_TRD_MARKET_US,
     FUTU_TRD_SEC_MARKET_TO_QOT_MARKET,
 )
-from futu_opend_nt.limits import RequestWindow
+from futu_opend_nt.limits import CommandWindow, RequestWindow
 from futu_opend_nt.parsing.market_data import event_time_ns, seconds_to_ns
 
 _MARKET_ZONE = {
@@ -40,10 +40,12 @@ _TRADE_LIMITS: WeakKeyDictionary[asyncio.AbstractEventLoop, TradeQueryLimit] = W
 
 
 class TradeQueryLimit:
-    """Share the 10 calls per 30 seconds window per account and endpoint in a loop."""
+    """Share OpenD's independent account limits between clients in a loop."""
 
     def __init__(self) -> None:
         self._windows: dict[tuple[int, str], RequestWindow] = defaultdict(lambda: RequestWindow(10))
+        self._placements: dict[int, CommandWindow] = defaultdict(lambda: CommandWindow(15, 0.02))
+        self._changes: dict[int, CommandWindow] = defaultdict(lambda: CommandWindow(20, 0.04))
 
     @classmethod
     def for_loop(cls, loop: asyncio.AbstractEventLoop) -> TradeQueryLimit:
@@ -54,6 +56,11 @@ class TradeQueryLimit:
 
     async def acquire(self, account: int, method: str) -> None:
         await self.window(account, method).acquire()
+
+    def command_window(self, account: int, *, change: bool) -> CommandWindow:
+        # Combo and outright orders consume the same placement budget.
+        group = self._changes if change else self._placements
+        return group[account]
 
 
 def _utc(value: datetime) -> datetime:

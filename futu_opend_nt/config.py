@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import isfinite
+
 from nautilus_trader.config import (
     InstrumentProviderConfig,
     LiveDataClientConfig,
@@ -165,6 +167,10 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
             raise ValueError("acc_id must be a uint64, with 0 for automatic selection")
         if type(self.trd_market) is not int or not 0 < self.trd_market < 2**31:
             raise ValueError("trd_market must be a positive int32")
+        if type(self.request_timeout) not in (int, float) or not isfinite(self.request_timeout) or self.request_timeout <= 0:
+            raise ValueError("request_timeout must be a positive, finite number")
+        if type(self.fill_outside_rth) is not bool:
+            raise ValueError("fill_outside_rth must be a boolean")
 
     def __repr__(self) -> str:
         if not self.unlock_pwd_md5:

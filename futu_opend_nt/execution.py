@@ -133,6 +133,10 @@ _CONFIRMATION_DELAYS = (1.0, 3.0, 6.0)
 _TRD_MARKET_CURRENCY = FUTU_TRD_MARKET_TO_CURRENCY
 
 
+class _NotDispatched(ValueError):
+    """The adapter has proof that no command was written to OpenD."""
+
+
 # ---------------------------------------------------------------------------
 # Funds parsing (module-level so it is unit-testable without a client)
 # ---------------------------------------------------------------------------
@@ -431,7 +435,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             await self._discover_account()
             self._set_account_id(self.account_id_str)
 
-            await self._unlock_if_configured()
+            await self._unlock_if_configured(generation)
 
             # Register push consumers BEFORE asking OpenD to push so nothing is lost.
             # Gateway notifications (1003) are reported by whichever client opened
@@ -439,7 +443,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if self._push_channel_id is None:
                 protos = _EXEC_PUSH_PROTOS + ([FUTU_PROTO_NOTIFY] if created else [])
                 self._push_channel_id = await self._conn.start_push(protos)
-            await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id])
+            await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id], **self._pin(generation))
             self._log.info("Subscribed to OpenD account updates")
 
             await self._update_account_state(initial=True)
@@ -492,7 +496,23 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._sim_acc_type = acc.get("sim_acc_type")
         self._log.info(f"Authorized markets: {self._trd_market_auth_list}")
 
-    async def _unlock_if_configured(self) -> None:
+    def _pin(self, generation: int) -> dict[str, int]:
+        # Native clients atomically compare the generation and capture the same
+        # Rust connection. Third-party clients may lack the keyword. Never
+        # retry a write on TypeError to probe support.
+        if self._acquired and self._conn.generation != generation:
+            raise _NotDispatched("OpenD connection changed before dispatch")
+        if self._acquired:
+            try:
+                from futu_opend_nt._rust import PyFutuClient
+            except ImportError:
+                return {}
+
+            if isinstance(self._client, PyFutuClient):
+                return {"expected_generation": generation}
+        return {}
+
+    async def _unlock_if_configured(self, generation: int | None = None) -> None:
         digest = self._config.unlock_pwd_md5
         # Trd_UnlockTrade has no environment selector. A paper client must
         # never issue this gateway-wide command, including during recovery.
@@ -500,8 +520,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             return
         if not isinstance(digest, str) or len(digest) != 32 or any(c not in hexdigits for c in digest):
             raise ValueError("unlock_pwd_md5 must contain exactly 32 hexadecimal characters")
+        pin = self._pin(self._conn.generation if generation is None else generation)
         try:
-            await asyncio.to_thread(self._client.unlock_trade, True, digest.lower(), self._config.security_firm)
+            await asyncio.to_thread(self._client.unlock_trade, True, digest.lower(), self._config.security_firm, **pin)
         except Exception:
             raise RuntimeError("OpenD trade unlock failed, check the gateway") from None
         self._log.info("Trade unlocked")
@@ -614,8 +635,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._recovering = True
         self._log.info(f"Restoring trading session (connection generation {generation})")
         await self._discover_account()
-        await self._unlock_if_configured()
-        await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id])
+        await self._unlock_if_configured(generation)
+        await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id], **self._pin(generation))
         await self._update_account_state(initial=True)
         try:
             report = await self.generate_mass_status()
@@ -1136,6 +1157,60 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     # Commands
     # ------------------------------------------------------------------
 
+    async def _write_trade[T](
+        self, order: Order, market: int, method: Callable[..., T], *args: Any, change: _OrderChange | None = None,
+    ) -> T:
+        """Reserve one dispatch and never migrate an order to another session."""
+        session = self._query_session()
+        window = self._query_limit.command_window(session.account, change=change is not None)
+        dispatched = False
+
+        def prepare() -> Callable[[], T]:
+            nonlocal dispatched
+            self._check_dispatch(session, market, order, change)
+            pin = self._pin(session.generation)
+            dispatched = True
+            return lambda: method(session.env, session.account, market, *args, **pin)
+
+        try:
+            return await window.dispatch(self._config.request_timeout, prepare)
+        except ValueError as exc:
+            if dispatched:
+                raise
+            raise _NotDispatched(str(exc)) from exc
+        except asyncio.CancelledError:
+            # Cancelling the caller does not cancel a socket write. Only an
+            # already dispatched command can require a read-only lookup.
+            if not self._confirmation_received(order, change):
+                if dispatched and self._lifecycle == session.lifecycle:
+                    self._schedule_confirmation(order, market, change, acknowledged=True)
+                else:
+                    if change is not None:
+                        pending = self._pending_edits if change.terms is not None else self._pending_cancels
+                        pending.pop(change.venue_id.value, None)
+                    op: OrderOperation = "submit" if change is None else "modify" if change.terms is not None else "cancel"
+                    self._command_issue(order, op, "UNKNOWN" if dispatched else "NOT_SENT")
+            raise
+
+    def _check_dispatch(
+        self, session: _QuerySession, market: int, order: Order, change: _OrderChange | None,
+    ) -> None:
+        if (
+            session != self._query_session() or market not in session.markets
+            or self._recovering or not self._owns_order(order)
+            or (self._acquired and (self._restored_generation != session.generation or not self._conn.is_connected))
+        ):
+            raise _NotDispatched("Trading session changed before dispatch")
+        if order.is_closed or self._confirmation_received(order, change):
+            raise _NotDispatched("Order already resolved before dispatch")
+        if change is not None and change.terms is not None:
+            latest = self._order_progress.get(change.venue_id.value)
+            qty = change.terms[0]
+            if qty <= order.filled_qty or (latest and qty.as_decimal() <= Decimal(str(latest.filled))):
+                raise _NotDispatched("Order filled while waiting to amend")
+            if change.venue_id.value in self._pending_cancels:
+                raise _NotDispatched("Cancellation already pending")
+
     def _is_new_submission(self, order: Order) -> bool:
         key = order.client_order_id.value
         cached = self._cache.order(order.client_order_id)
@@ -1203,6 +1278,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             params = build_futu_order_params(order, self._config.fill_outside_rth)
             if client_order_id_from_remark(params["remark"]) != order.client_order_id:
                 raise ValueError("Client order ID must fit the 64-byte remark and contain no whitespace")
+            if self._trd_env == FUTU_TRD_ENV_SIMULATE and trd_market == FUTU_TRD_MARKET_US and params["fill_outside_rth"]:
+                raise ValueError("US simulated orders do not support extended hours")
             if is_combo:
                 if self._trd_env != FUTU_TRD_ENV_SIMULATE or trd_market != FUTU_TRD_MARKET_US:
                     raise ValueError("Option spreads require a US simulated account")
@@ -1216,8 +1293,6 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     raise ValueError("Spread underlying or multiplier does not match its legs")
                 if order.order_type != OrderType.LIMIT or order.time_in_force != TimeInForce.DAY:
                     raise ValueError("Option spreads require LIMIT and DAY")
-                if params["fill_outside_rth"]:
-                    raise ValueError("Option spreads do not support extended hours")
                 if not params["qty"].is_integer() or params["qty"] <= 0:
                     raise ValueError("Option spread quantity must be a positive integer")
                 legs = combo_legs(instrument_id, order.side)
@@ -1235,17 +1310,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
         try:
             if is_combo:
-                result = await asyncio.to_thread(
-                    self._client.place_combo_order,
-                    self._trd_env, self._acc_id, trd_market, legs, params["qty"], price, params["remark"],
+                result = await self._write_trade(
+                    order, trd_market, self._client.place_combo_order, legs, params["qty"], price, params["remark"],
                 )
             else:
                 _, code = instrument_id_to_futu_security(instrument_id)
-                result = await asyncio.to_thread(
-                    self._client.place_order,
-                    self._trd_env,
-                    self._acc_id,
-                    trd_market,
+                result = await self._write_trade(
+                    order, trd_market, self._client.place_order,
                     params["trd_side"],
                     params["order_type"],
                     code,
@@ -1474,16 +1545,14 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._pending_edits[venue_order_id.value] = change
             if len(self._pending_edits) > _SEEN_FILLS_MAX:
                 self._pending_edits.popitem(last=False)
-            await asyncio.to_thread(
-                self._client.modify_order,
-                self._trd_env,
-                self._acc_id,
-                market,
+            await self._write_trade(
+                order, market, self._client.modify_order,
                 venue_order_id.value if combo else int(venue_order_id.value),
                 FUTU_MODIFY_ORDER_OP_NORMAL,
                 float(quantity),
                 wire_price,
                 float(trigger_price) if trigger_price is not None else None,
+                change=change,
             )
         except Exception as e:
             if change is not None:
@@ -1497,7 +1566,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if order.is_closed:
                 return
             if order.status == OrderStatus.PENDING_UPDATE and order.venue_order_id is None:
-                self._command_issue(order, "modify", "NOT_SENT" if change is None else "REJECTED")
+                self._command_issue(order, "modify", "NOT_SENT" if change is None or isinstance(e, _NotDispatched) else "REJECTED")
                 return
             self.generate_order_modify_rejected(
                 strategy_id=order.strategy_id,
@@ -1554,15 +1623,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             market = self._trd_market_for(order.instrument_id)
             change = _OrderChange(venue_order_id, market, None)
             self._pending_cancels[venue_order_id.value] = change
-            await asyncio.to_thread(
-                self._client.modify_order,
-                self._trd_env,
-                self._acc_id,
-                market,
+            await self._write_trade(
+                order, market, self._client.modify_order,
                 venue_order_id.value if combo else int(venue_order_id.value),
                 FUTU_MODIFY_ORDER_OP_CANCEL,
                 None,
                 None,
+                change=change,
             )
             if self._acquired and not self._confirmation_received(order, change):
                 self._schedule_confirmation(order, market, change, acknowledged=True)
@@ -1580,7 +1647,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if order.status == OrderStatus.PENDING_CANCEL and order.venue_order_id is None:
                 # Before the first OrderAccepted, Nautilus cannot roll back
                 # PENDING_CANCEL to SUBMITTED via OrderCancelRejected.
-                self._command_issue(order, "cancel", "NOT_SENT" if change is None else "REJECTED")
+                self._command_issue(order, "cancel", "NOT_SENT" if change is None or isinstance(e, _NotDispatched) else "REJECTED")
                 return
             self.generate_order_cancel_rejected(
                 strategy_id=order.strategy_id,

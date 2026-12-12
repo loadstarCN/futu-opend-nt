@@ -118,8 +118,10 @@ class PyFutuClient:
     def get_acc_list(
         self, trd_category: int | None = None, need_general_sec_account: bool | None = None,
     ) -> list[dict[str, Any]]: ...
-    def unlock_trade(self, unlock: bool, pwd_md5: str, security_firm: int = 1) -> None: ...
-    def sub_acc_push(self, acc_ids: list[int]) -> None: ...
+    def unlock_trade(
+        self, unlock: bool, pwd_md5: str, security_firm: int = 1, *, expected_generation: int | None = None,
+    ) -> None: ...
+    def sub_acc_push(self, acc_ids: list[int], *, expected_generation: int | None = None) -> None: ...
     def place_order(
         self,
         trd_env: int,
@@ -139,6 +141,8 @@ class PyFutuClient:
         trail_value: float | None = None,
         trail_spread: float | None = None,
         adjust_limit: float | None = None,
+        *,
+        expected_generation: int | None = None,
     ) -> dict[str, Any]: ...
     def place_combo_order(
         self,
@@ -149,6 +153,8 @@ class PyFutuClient:
         qty: float,
         price: float,
         remark: str | None = None,
+        *,
+        expected_generation: int | None = None,
     ) -> dict[str, str | None]: ...
     def modify_order(
         self,
@@ -163,6 +169,8 @@ class PyFutuClient:
         trail_type: int | None = None,
         trail_value: float | None = None,
         trail_spread: float | None = None,
+        *,
+        expected_generation: int | None = None,
     ) -> None: ...
     def get_order_list(self, trd_env: int, acc_id: int, trd_market: int) -> list[dict[str, Any]]: ...
     def get_order_fill_list(self, trd_env: int, acc_id: int, trd_market: int) -> list[dict[str, Any]]: ...

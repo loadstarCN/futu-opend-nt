@@ -158,8 +158,17 @@ impl PyFutuClient {
     /// The `SyncMutex` guard is dropped immediately so it is never held
     /// across `py.detach()` boundaries.
     fn get_client(&self) -> PyResult<Arc<FutuClient>> {
-        self.client
-            .lock()
+        self.client_at(None)
+    }
+
+    /// Capture the exact socket that was authorized before a call was queued.
+    /// A successful reconnect must never redirect a delayed write to a new session.
+    fn client_at(&self, expected_generation: Option<u64>) -> PyResult<Arc<FutuClient>> {
+        let current = self.client.lock();
+        if expected_generation.is_some_and(|expected| expected != self.generation.load(Ordering::SeqCst)) {
+            return Err(PyValueError::new_err("OpenD connection generation changed before dispatch"));
+        }
+        current
             .as_ref()
             .cloned()
             .ok_or_else(|| PyRuntimeError::new_err("Not connected"))
@@ -261,9 +270,10 @@ impl PyFutuClient {
             }).map_err(|e| e.to_string())?;
 
             let client = Arc::new(client);
-            // Drop the dead client (if any) and install the new one
-            *self.client.lock() = Some(Arc::clone(&client));
             self.wire_push_channels(&client);
+            // Publish socket and generation under the same lock used by client_at.
+            let mut current = self.client.lock();
+            *current = Some(client);
             self.generation.fetch_add(1, Ordering::SeqCst);
             Ok::<_, String>(())
         }).map_err(|e| PyRuntimeError::new_err(format!("Connection failed: {}", e)))
@@ -625,15 +635,16 @@ impl PyFutuClient {
 
     /// Unlock trading.
     /// security_firm: 1=FutuSecurities, 2=FutuInc, 3=FutuSG, etc.
-    #[pyo3(signature = (unlock, pwd_md5, security_firm=1))]
+    #[pyo3(signature = (unlock, pwd_md5, security_firm=1, *, expected_generation=None))]
     fn unlock_trade(
         &self,
         py: Python<'_>,
         unlock: bool,
         pwd_md5: String,
         security_firm: i32,
+        expected_generation: Option<u64>,
     ) -> PyResult<()> {
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         py.detach(|| {
@@ -653,7 +664,8 @@ impl PyFutuClient {
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (trd_env, acc_id, trd_market, trd_side, order_type, code, qty, price=None, sec_market=None,
                         remark=None, time_in_force=None, fill_outside_rth=None, aux_price=None,
-                        trail_type=None, trail_value=None, trail_spread=None, adjust_limit=None))]
+                        trail_type=None, trail_value=None, trail_spread=None, adjust_limit=None,
+                        *, expected_generation=None))]
     fn place_order(
         &self,
         py: Python<'_>,
@@ -674,8 +686,9 @@ impl PyFutuClient {
         trail_value: Option<f64>,
         trail_spread: Option<f64>,
         adjust_limit: Option<f64>,
+        expected_generation: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         let response = py.detach(|| {
@@ -699,7 +712,7 @@ impl PyFutuClient {
 
     /// Place one US simulated DAY limit combo. Legs are (QotMarket, code, side, ratio).
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (trd_env, acc_id, trd_market, legs, qty, price, remark=None))]
+    #[pyo3(signature = (trd_env, acc_id, trd_market, legs, qty, price, remark=None, *, expected_generation=None))]
     fn place_combo_order(
         &self,
         py: Python<'_>,
@@ -710,8 +723,9 @@ impl PyFutuClient {
         qty: f64,
         price: f64,
         remark: Option<String>,
+        expected_generation: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let header = crate::generated::trd_common::TrdHeader { trd_env, acc_id, trd_market };
         let response = py.detach(|| {
             self.runtime.block_on(crate::trade::combo::place_combo_order(
@@ -730,7 +744,8 @@ impl PyFutuClient {
     /// modify_op: 1=Normal (change qty/price), 2=Cancel, 3=Disable, 4=Enable, 5=Delete.
     /// aux_price / trail_*: new trigger / trailing parameters for conditional orders.
     #[pyo3(signature = (trd_env, acc_id, trd_market, order_id, modify_op, qty=None, price=None,
-                        aux_price=None, trail_type=None, trail_value=None, trail_spread=None))]
+                        aux_price=None, trail_type=None, trail_value=None, trail_spread=None,
+                        *, expected_generation=None))]
     fn modify_order(
         &self,
         py: Python<'_>,
@@ -745,13 +760,14 @@ impl PyFutuClient {
         trail_type: Option<i32>,
         trail_value: Option<f64>,
         trail_spread: Option<f64>,
+        expected_generation: Option<u64>,
     ) -> PyResult<()> {
         let order_id = if order_id.is_instance_of::<pyo3::types::PyString>() {
             OrderId::Extended(order_id.extract()?)
         } else {
             OrderId::Numeric(order_id.extract()?)
         };
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         py.detach(|| {
@@ -988,12 +1004,14 @@ impl PyFutuClient {
 
     /// Subscribe to trade account push notifications.
     /// acc_ids: list of account IDs to subscribe
+    #[pyo3(signature = (acc_ids, *, expected_generation=None))]
     fn sub_acc_push(
         &self,
         py: Python<'_>,
         acc_ids: Vec<u64>,
+        expected_generation: Option<u64>,
     ) -> PyResult<()> {
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         py.detach(|| {
