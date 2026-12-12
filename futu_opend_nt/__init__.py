@@ -15,6 +15,8 @@ def __getattr__(name):
         "FutuLiveDataClientFactory": "futu_opend_nt.factories",
         "FutuLiveExecClientFactory": "futu_opend_nt.factories",
         "FutuInstrumentProvider": "futu_opend_nt.providers",
+        "FutuOrderFeeItem": "futu_opend_nt.fees",
+        "FutuOrderFeeReport": "futu_opend_nt.fees",
     }
     if name in _imports:
         import importlib
@@ -34,4 +36,6 @@ __all__ = [
     "FutuLiveDataClientFactory",
     "FutuLiveExecClientFactory",
     "FutuLiveExecutionClient",
+    "FutuOrderFeeItem",
+    "FutuOrderFeeReport",
 ]

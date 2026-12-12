@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
+from itertools import batched
 from math import isfinite
 from time import monotonic
 from typing import Any
@@ -72,6 +74,7 @@ from futu_opend_nt.constants import (
     VENUE_TO_FUTU_TRD_MARKET,
     VENUE_TO_FUTU_TRD_SEC_MARKET,
 )
+from futu_opend_nt.fees import FutuOrderFeeReport, fee_report
 from futu_opend_nt.parsing.combo import (
     combo_candidates,
     combo_legs,
@@ -1415,6 +1418,78 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if self._in_window(report.ts_event, start, end):
                 reports.append(report)
         self._log.info(f"Generated {len(reports)} fill reports")
+        return reports
+
+    async def query_order_fees(
+        self,
+        instrument_id: InstrumentId,
+        venue_order_ids: Sequence[VenueOrderId],
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> list[FutuOrderFeeReport]:
+        """Look up broker fees on demand, once per distinct venue ID in request order.
+
+        Supply time bounds to include historical orders. The bounds apply to
+        the order's last update. No amount is inferred or assigned to fills.
+        """
+        if self._trd_env != FUTU_TRD_ENV_REAL:
+            raise ValueError("OpenD order fees require a live trading account")
+        if is_spread_id(instrument_id):
+            raise ValueError("OpenD order fees are unavailable for simulated option spreads")
+        ids: dict[str, VenueOrderId] = {}
+        for vid in venue_order_ids:
+            if not isinstance(vid, VenueOrderId) or venue_id_value(vid.value) is None:
+                raise ValueError("Expected a valid VenueOrderId for each order")
+            ids.setdefault(vid.value, vid)
+        if not ids:
+            return []
+        market = self._trd_market_for(instrument_id)
+        env, account = self._trd_env, self._acc_id
+        start, end = trade_history_bounds(start, end, self._clock.utc_now())
+        orders = await self._query_trade_rows(
+            market, fills=False, instrument_id=instrument_id, start=start, end=end,
+        )
+        # OpenD's fee endpoint accepts only server orderIDEx values. A numeric
+        # VenueOrderId is not interchangeable with its extended ID.
+        extended: dict[str, str] = {}
+        owners: dict[str, str] = {}
+        latest: dict[str, dict] = {}
+        for row in orders:
+            key = order_row_id(row)
+            if key is None or key not in ids or self._report_id(row, instrument_id) != instrument_id:
+                continue
+            if key not in latest or order_progress(row) > order_progress(latest[key]):
+                latest[key] = row
+            ex = venue_id_value(row.get("order_id_ex"))
+            if ex is None:
+                continue
+            if extended.setdefault(key, ex) != ex or owners.setdefault(ex, key) != key:
+                raise ValueError("Conflicting OpenD fee order IDs")
+
+        for key, order in latest.items():
+            updated = seconds_to_ns(order.get("update_timestamp"), seconds_to_ns(order.get("create_timestamp"), 0))
+            if not self._in_window(updated, start, end):
+                extended.pop(key, None)
+
+        results: dict[str, dict] = {}
+        for batch in batched((extended[key] for key in ids if key in extended), 400):
+            await self._query_limit.acquire(account, "get_order_fee")
+            self._check_query_account(env, account, market)
+            rows = await asyncio.to_thread(self._client.get_order_fee, env, account, market, list(batch))
+            self._check_query_account(env, account, market)
+            expected = set(batch)
+            for row in rows:
+                ex_id = row.get("order_id_ex")
+                if ex_id not in expected:
+                    raise ValueError("Unexpected OpenD fee order ID")
+                if results.setdefault(ex_id, row) != row:
+                    raise ValueError("Conflicting OpenD fee responses")
+        reports = []
+        for key, vid in ids.items():
+            server_id = extended.get(key)
+            result = results.get(server_id) if server_id else None
+            reports.append(fee_report(self.account_id_str, instrument_id, vid, server_id, result))
         return reports
 
     async def generate_position_status_reports(self, command) -> list[PositionStatusReport]:

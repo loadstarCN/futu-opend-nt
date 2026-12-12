@@ -1,6 +1,7 @@
 """Reconciliation at the real Nautilus and protobuf boundaries, without broker access."""
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import call
 
@@ -8,7 +9,7 @@ import pytest
 from nautilus_trader.model.enums import OrderStatus
 from nautilus_trader.model.identifiers import VenueOrderId
 
-from futu_opend_nt import trade_queries
+from futu_opend_nt import FutuOrderFeeItem, FutuOrderFeeReport, trade_queries
 from futu_opend_nt.constants import (
     FUTU_FILL_STATUS_CANCELLED,
     FUTU_FILL_STATUS_CHANGED,
@@ -16,7 +17,7 @@ from futu_opend_nt.constants import (
 )
 from futu_opend_nt.trade_queries import TradeQueryLimit, trade_history_windows
 from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint
-from tests.python.test_execution import ACC_ID, HK_INSTRUMENT, Harness
+from tests.python.test_execution import ACC_ID, ACCOUNT_ID, HK_INSTRUMENT, Harness
 
 START = datetime.fromtimestamp(1718400001, UTC)
 END = START + timedelta(seconds=1)
@@ -255,3 +256,124 @@ def test_empty_and_misdirected_wire_responses_are_not_empty_accounts(gateway):
             server.handlers[proto] = lambda _, h=bad_header: f_varint(1, 0) + f_bytes(4, f_bytes(1, h))
             with pytest.raises(RuntimeError, match="environment mismatch"):
                 method(1, ACC_ID, 1, *extra)
+
+
+def fees(h, *numbers, **kwargs):
+    ids = [VenueOrderId(str(n)) for n in numbers]
+    return h.run(h.client.query_order_fees(HK_INSTRUMENT.id, ids, **kwargs))
+
+
+def test_order_fees_resolve_server_ids_in_input_order_and_preserve_missing_data(h):
+    h.rust.get_order_list.return_value = [
+        h.order_push(1)["order"],
+        h.order_push(2)["order"],
+        h.order_push(3, order_id_ex="")["order"],
+        h.order_push(4, code="09988")["order"],
+        h.order_push(5)["order"],
+        h.order_push(6)["order"],
+    ]
+    h.rust.get_order_fee.return_value = [
+        dict(order_id_ex="EX1", fee_amount=0.0),
+        dict(order_id_ex="EX6", fee_list=[dict(title="pending", value=None)]),
+        dict(
+            order_id_ex="EX2",
+            fee_amount=1.225,
+            fee_list=[
+                dict(title="交易费", value=1.25),
+                dict(title=None, value=-0.025),
+            ],
+        ),
+    ]
+    result = fees(h, 2, 1, 2, 3, 4, 5, 6, 7)
+    assert [r.venue_order_id.value for r in result] == ["2", "1", "3", "4", "5", "6", "7"]
+    assert result[0] == FutuOrderFeeReport(
+        ACCOUNT_ID,
+        HK_INSTRUMENT.id,
+        VenueOrderId("2"),
+        "EX2",
+        True,
+        Decimal("1.225"),
+        (FutuOrderFeeItem("交易费", Decimal("1.25")), FutuOrderFeeItem(None, Decimal("-0.025"))),
+    )
+    assert result[1].available and result[1].fee_amount == Decimal("0")
+    assert not result[2].available and result[2].order_id_ex is None
+    assert not result[3].available and result[3].order_id_ex is None
+    assert not result[4].available and result[4].order_id_ex == "EX5"
+    assert result[5].available and result[5].fee_amount is None
+    assert result[5].fee_items == (FutuOrderFeeItem("pending", None),)
+    assert not result[6].available and result[6].order_id_ex is None
+    h.rust.get_order_fee.assert_called_once_with(1, ACC_ID, 1, ["EX2", "EX1", "EX5", "EX6"])
+    h.rust.get_history_order_list.assert_not_called()
+    assert not h.events and not h.account_states
+
+
+def test_fee_history_resolves_only_requested_orders_within_time_bounds(h):
+    h.rust.get_order_list.return_value = [h.order_push(3, update_timestamp=END.timestamp() + 1)["order"]]
+    h.rust.get_history_order_list.return_value = [h.order_push(n)["order"] for n in (1, 2, 3)]
+    h.rust.get_order_fee.return_value = [dict(order_id_ex="EX1", fee_amount=2.3)]
+    results = fees(h, 1, 3, start=START, end=END)
+    assert len(results) == 2
+    assert results[0].fee_amount == Decimal("2.3")
+    assert not results[1].available
+    h.rust.get_order_fee.assert_called_once_with(1, ACC_ID, 1, ["EX1"])
+    assert h.rust.get_history_order_list.call_args.kwargs["codes"] == ["00700"]
+
+
+def test_fee_query_rejects_simulation_and_invalid_ids_before_io(h):
+    assert fees(h) == []
+    with pytest.raises(ValueError, match="VenueOrderId"):
+        fees(h, 0)
+    h.client._trd_env = 0
+    with pytest.raises(ValueError, match="live trading account"):
+        fees(h, 123)
+    h.rust.get_order_list.assert_not_called()
+    h.rust.get_order_fee.assert_not_called()
+
+
+def test_fee_batches_never_exceed_400_orders(h):
+    h.rust.get_order_list.return_value = [h.order_push(n)["order"] for n in range(1, 402)]
+    h.rust.get_order_fee.side_effect = lambda *args: [dict(order_id_ex=ex, fee_amount=1.0) for ex in args[-1]]
+    results = fees(h, *range(1, 402))
+    assert len(results) == 401 and all(r.available for r in results)
+    assert [len(c.args[-1]) for c in h.rust.get_order_fee.call_args_list] == [400, 1]
+    assert results[-1].order_id_ex == "EX401"
+
+
+@pytest.mark.parametrize("other_id,other_ex", [(1, "UNRELATED"), (2, "EX1")])
+def test_fee_ambiguous_id_mapping_rejected_before_sending(h, other_id, other_ex):
+    h.rust.get_order_list.return_value = [
+        h.order_push(1)["order"],
+        h.order_push(other_id, order_id_ex=other_ex)["order"],
+    ]
+    with pytest.raises(ValueError, match="Conflicting OpenD fee order IDs"):
+        fees(h, 1, 2)
+    h.rust.get_order_fee.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "rows,reason",
+    [
+        ([dict(order_id_ex="EX99")], "Unexpected"),
+        ([dict(order_id_ex="EX1", fee_amount=n) for n in (1, 2)], "Conflicting"),
+        ([dict(order_id_ex="EX1", fee_amount=float("nan"))], "Non-finite"),
+        ([dict(order_id_ex="EX1", fee_list=[dict(value=float("inf"))])], "Non-finite"),
+    ],
+)
+def test_fee_response_cannot_be_assigned_to_wrong_order_or_silently_overwritten(h, rows, reason):
+    h.rust.get_order_list.return_value = [h.order_push(1)["order"]]
+    h.rust.get_order_fee.return_value = rows
+    with pytest.raises(ValueError, match=reason):
+        fees(h, 1)
+
+
+def test_order_fee_protocol_preserves_optional_items(gateway):
+    client, server = gateway
+    sent = []
+    fee = f_str(1, "EX555") + f_double(2, 0.125) + f_bytes(3, f_str(1, "交易费") + f_double(2, 0.125))
+    unpriced = f_str(1, "EX556") + f_bytes(3, b"")
+    server.handlers[2225] = lambda body: sent.append(body) or success(f_bytes(2, fee) + f_bytes(2, unpriced))
+    assert client.get_order_fee(1, ACC_ID, 1, ["EX555", "EX556"]) == [
+        dict(order_id_ex="EX555", fee_amount=0.125, fee_list=[dict(title="交易费", value=0.125)]),
+        dict(order_id_ex="EX556", fee_amount=None, fee_list=[dict(title=None, value=None)]),
+    ]
+    assert sent == [f_bytes(1, f_bytes(1, header()) + f_str(2, "EX555") + f_str(2, "EX556"))]

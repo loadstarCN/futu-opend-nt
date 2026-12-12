@@ -281,6 +281,26 @@ NautilusTrader 的订单和成交报告请求可携带 `start` 和 `end`。两�
 
 订单按最后更新时间、成交按发生时间筛选，包含两个端点。重复记录只返回一次，已撤销的逐笔成交不计入报告。模拟账户只有订单累计成交量，逐笔成交报告为空。历史查询失败、账户不符或响应缺失时会报错，调用方应保留上次成功对账的结果。
 
+### 按订单查询费用（尚未发布）
+
+在已连接的实盘 `FutuLiveExecutionClient` 上调用 `query_order_fees`。传入 NautilusTrader 的订单标识即可，适配器负责查找 OpenD 的 `orderIDEx`。历史订单可传 `start` 和 `end`，时间范围按订单最后更新时间计算。
+
+```python
+from nautilus_trader.model.identifiers import InstrumentId, VenueOrderId
+
+reports = await exec_client.query_order_fees(
+    InstrumentId.from_str("00700.HKEX"),
+    [VenueOrderId("123456789")],  # 替换为自己的订单号
+)
+for report in reports:
+    if report.available:
+        print(report.fee_amount, report.fee_items)
+```
+
+- 每个不同的订单号返回一个 `FutuOrderFeeReport`，顺序与首次请求一致。`order_id_ex is None` 表示所选证券和时间范围内没有匹配到可查询的订单。`available=False` 表示没有收到费用记录。
+- 总额和明细使用 `Decimal`，保留负数、零和缺失值 `None`。[富途订单费用接口](https://openapi.futunn.com/futu-api-doc/trade/order-fee-query.html) 未提供逐笔分摊和币种字段。适配器不会据此修改成交、余额或盈亏。
+- 仅按需查询，每批最多 400 笔。模拟账户调用会抛出 `ValueError`。
+
 ## 注意事项
 
 - 港股普通股票可用 `futu_opend_nt.parsing.instruments.hk_tick_size(price)` 查询最小价位。默认采用 2026 年 8 月 3 日起的普通股票价位表。标准 ETF 传 `table="etp"`，结构性产品传 `table="structured"`。具体适用范围见[港交所交易所规则第二附表](https://www.hkex.com.hk/-/media/HKEX-Market/Services/Rules-and-Forms-and-Fees/Rules/SEHK/Whole_SEHK_e.pdf)。特殊价位表和历史回测需另行核对。

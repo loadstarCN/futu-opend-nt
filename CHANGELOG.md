@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Expose on-demand order fees for live accounts with typed totals and line items, batched server ID lookup and explicit missing values. Keep order totals separate from fill commissions.
 - Reconcile time-bounded orders and live fills against OpenD history and current snapshots. Deduplicate overlapping results, apply fill corrections and cancellations, and reject missing or misrouted account responses.
 - Add standard CPython 3.14 builds and keep 3.12 and 3.13. Test the minimum NautilusTrader 1.222.0 separately and constrain the adapter to the 1.x API.
 - **Migration reminder** The former `nautilus-futu` distribution has been removed from PyPI. Install `futu-opend-nt`, use `futu_opend_nt` imports and refresh dependency locks. See the [migration guide](https://github.com/loadstarCN/futu-opend-nt#迁移说明).
