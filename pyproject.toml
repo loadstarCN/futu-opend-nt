@@ -17,10 +17,11 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "License :: OSI Approved :: MIT License",
 ]
 dependencies = [
-    "nautilus_trader>=1.222",
+    "nautilus_trader>=1.222,<2",
     "tzdata; sys_platform == 'win32'",
 ]
 
@@ -43,6 +44,7 @@ features = ["pyo3/extension-module"]
 manifest-path = "crates/futu/Cargo.toml"
 module-name = "futu_opend_nt._rust"
 include = ["futu_opend_nt/_rust.pyi", "futu_opend_nt/py.typed"]
+exclude = ["futu_opend_nt/*.pdb"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]

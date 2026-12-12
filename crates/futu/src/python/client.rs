@@ -49,7 +49,7 @@ struct PushChannel {
 ///
 /// All `#[pymethods]` take `&self` (not `&mut self`) to avoid PyO3's internal
 /// RefCell exclusive borrow.  Mutable state is guarded by `SyncMutex` and the
-/// lock is never held across `py.allow_threads()` boundaries.
+/// lock is never held across `py.detach()` boundaries.
 #[pyclass]
 pub struct PyFutuClient {
     runtime: Runtime,
@@ -69,7 +69,7 @@ pub struct PyFutuClient {
 impl PyFutuClient {
     /// Lock `self.client`, clone the `Arc`, and return it.
     /// The `SyncMutex` guard is dropped immediately so it is never held
-    /// across `py.allow_threads()` boundaries.
+    /// across `py.detach()` boundaries.
     fn get_client(&self) -> PyResult<Arc<FutuClient>> {
         self.client
             .lock()
@@ -180,7 +180,7 @@ impl PyFutuClient {
         // concurrent callers (a second caller blocks here, then sees the live
         // connection and returns), and neither the tokio work nor the
         // channel re-wiring touches Python objects.
-        py.allow_threads(|| {
+        py.detach(|| {
             let _serialised = self.connect_lock.lock();
 
             if let Some(existing) = self.client.lock().as_ref() {
@@ -216,7 +216,7 @@ impl PyFutuClient {
         // FutuClient::drop() aborts keepalive and recv handles.
         let client = self.client.lock().take();
         if let Some(client) = client {
-            py.allow_threads(|| {
+            py.detach(|| {
                 self.runtime.block_on(async {
                     client.clear_pending().await;
                 });
@@ -265,7 +265,7 @@ impl PyFutuClient {
         let client = self.get_client()?;
         let client = &*client;
 
-        py.allow_threads(|| {
+        py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::subscribe::subscribe(client, securities, sub_types, is_sub).await
             }).map_err(|e| e.to_string())
@@ -279,11 +279,11 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         securities: Vec<(i32, String)>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_static_info(client, securities).await
             }).map_err(|e| e.to_string())
@@ -292,7 +292,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for info in s2c.static_info_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 let basic = &info.basic;
                 let sec = &basic.security;
                 dict.set_item("market", sec.market)?;
@@ -336,21 +336,21 @@ impl PyFutuClient {
         market: i32,
         code: String,
         num: i32,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_order_book(client, market, code, num).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get order book failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
-            let asks = pyo3::types::PyList::empty_bound(py);
+            let asks = pyo3::types::PyList::empty(py);
             for ob in &s2c.order_book_ask_list {
-                let d = pyo3::types::PyDict::new_bound(py);
+                let d = pyo3::types::PyDict::new(py);
                 d.set_item("price", ob.price)?;
                 d.set_item("volume", ob.volume)?;
                 d.set_item("order_count", ob.order_count)?;
@@ -358,9 +358,9 @@ impl PyFutuClient {
             }
             dict.set_item("asks", asks)?;
 
-            let bids = pyo3::types::PyList::empty_bound(py);
+            let bids = pyo3::types::PyList::empty(py);
             for ob in &s2c.order_book_bid_list {
-                let d = pyo3::types::PyDict::new_bound(py);
+                let d = pyo3::types::PyDict::new(py);
                 d.set_item("price", ob.price)?;
                 d.set_item("volume", ob.volume)?;
                 d.set_item("order_count", ob.order_count)?;
@@ -380,11 +380,11 @@ impl PyFutuClient {
         market: i32,
         code: String,
         max_ret_num: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_ticker(client, market, code, max_ret_num).await
             }).map_err(|e| e.to_string())
@@ -393,7 +393,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for t in &s2c.ticker_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("price", t.price)?;
                 dict.set_item("volume", t.volume)?;
                 dict.set_item("dir", t.dir)?;
@@ -414,11 +414,11 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         securities: Vec<(i32, String)>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_basic_qot(client, securities).await
             }).map_err(|e| e.to_string())
@@ -451,11 +451,11 @@ impl PyFutuClient {
         begin_time: String,
         end_time: String,
         max_count: Option<i32>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let kl_list = py.allow_threads(|| {
+        let kl_list = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::history::get_history_kl_all(
                     client, market, code, rehab_type, kl_type,
@@ -482,11 +482,11 @@ impl PyFutuClient {
         rehab_type: i32,
         kl_type: i32,
         req_count: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::history::get_kl(client, market, code, rehab_type, kl_type, req_count).await
             }).map_err(|e| e.to_string())
@@ -508,7 +508,7 @@ impl PyFutuClient {
         py: Python<'_>,
         trd_category: Option<i32>,
         need_general_sec_account: Option<bool>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
@@ -516,7 +516,7 @@ impl PyFutuClient {
             .map(|r| r.login_user_id)
             .unwrap_or(0);
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::account::get_acc_list(client, user_id, trd_category, need_general_sec_account).await
             }).map_err(|e| e.to_string())
@@ -525,7 +525,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for acc in s2c.acc_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("acc_id", acc.acc_id)?;
                 dict.set_item("trd_env", acc.trd_env)?;
                 dict.set_item("trd_market_auth_list", &acc.trd_market_auth_list)?;
@@ -554,7 +554,7 @@ impl PyFutuClient {
         let client = self.get_client()?;
         let client = &*client;
 
-        py.allow_threads(|| {
+        py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::account::unlock_trade(client, unlock, pwd_md5, Some(security_firm)).await
             }).map_err(|e| e.to_string())
@@ -592,11 +592,11 @@ impl PyFutuClient {
         trail_value: Option<f64>,
         trail_spread: Option<f64>,
         adjust_limit: Option<f64>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::order::place_order(
                     client, trd_env, acc_id, trd_market,
@@ -607,7 +607,7 @@ impl PyFutuClient {
             })
         }).map_err(submit_error)?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             dict.set_item("order_id", s2c.order_id)?;
             dict.set_item("order_id_ex", s2c.order_id_ex)?;
@@ -628,15 +628,15 @@ impl PyFutuClient {
         qty: f64,
         price: f64,
         remark: Option<String>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let header = crate::generated::trd_common::TrdHeader { trd_env, acc_id, trd_market };
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(crate::trade::combo::place_combo_order(
                 &client, header, legs, qty, price, remark,
             ))
         }).map_err(submit_error)?;
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             dict.set_item("order_id_ex", s2c.order_id_ex)?;
         }
@@ -672,7 +672,7 @@ impl PyFutuClient {
         let client = self.get_client()?;
         let client = &*client;
 
-        py.allow_threads(|| {
+        py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::order::modify_order(
                     client, trd_env, acc_id, trd_market,
@@ -696,11 +696,11 @@ impl PyFutuClient {
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_order_list(client, trd_env, acc_id, trd_market, None).await
             }).map_err(|e| e.to_string())
@@ -724,11 +724,11 @@ impl PyFutuClient {
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_order_fill_list(client, trd_env, acc_id, trd_market, None).await
             }).map_err(|e| e.to_string())
@@ -737,7 +737,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for fill in s2c.order_fill_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("trd_side", fill.trd_side)?;
                 dict.set_item("fill_id", fill.fill_id)?;
                 dict.set_item("fill_id_ex", &fill.fill_id_ex)?;
@@ -766,11 +766,11 @@ impl PyFutuClient {
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_position_list(client, trd_env, acc_id, trd_market, None).await
             }).map_err(|e| e.to_string())
@@ -779,7 +779,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for pos in s2c.position_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("position_id", pos.position_id)?;
                 dict.set_item("position_side", pos.position_side)?;
                 dict.set_item("code", &pos.code)?;
@@ -811,17 +811,17 @@ impl PyFutuClient {
         acc_id: u64,
         trd_market: i32,
         currency: Option<i32>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_funds(client, trd_env, acc_id, trd_market, currency).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get funds failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             if let Some(funds) = s2c.funds {
                 dict.set_item("power", funds.power)?;
@@ -845,9 +845,9 @@ impl PyFutuClient {
                 dict.set_item("securities_assets", funds.securities_assets)?;
 
                 // Per-currency cash breakdown (unified / futures accounts)
-                let cash_list = pyo3::types::PyList::empty_bound(py);
+                let cash_list = pyo3::types::PyList::empty(py);
                 for ci in &funds.cash_info_list {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     d.set_item("currency", ci.currency)?;
                     d.set_item("cash", ci.cash)?;
                     d.set_item("available_balance", ci.available_balance)?;
@@ -867,11 +867,11 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         securities: Vec<(i32, String)>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_security_snapshot(client, securities).await
             }).map_err(|e| e.to_string())
@@ -880,7 +880,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for snapshot in s2c.snapshot_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 let basic = &snapshot.basic;
                 let sec = &basic.security;
                 dict.set_item("market", sec.market)?;
@@ -923,7 +923,7 @@ impl PyFutuClient {
         let client = self.get_client()?;
         let client = &*client;
 
-        py.allow_threads(|| {
+        py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::push::sub_acc_push(client, acc_ids).await
             }).map_err(|e| e.to_string())
@@ -974,7 +974,7 @@ impl PyFutuClient {
         py: Python<'_>,
         channel_id: usize,
         timeout_ms: u64,
-    ) -> PyResult<Option<PyObject>> {
+    ) -> PyResult<Option<Py<PyAny>>> {
         let rx = {
             let channels = self.push_channels.lock();
             match channels.get(channel_id) {
@@ -987,7 +987,7 @@ impl PyFutuClient {
 
         let timeout = std::time::Duration::from_millis(timeout_ms);
 
-        let result = py.allow_threads(|| {
+        let result = py.detach(|| {
             self.runtime.block_on(async {
                 let mut guard = rx.lock().await;
                 // Drain queued messages first even if the link just died so
@@ -1009,7 +1009,7 @@ impl PyFutuClient {
         match result {
             PollOutcome::Message((proto_id, body)) => {
                 let data = super::push_decode::decode_push_message(py, proto_id, &body)?;
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("proto_id", proto_id)?;
                 dict.set_item("data", data)?;
                 Ok(Some(dict.into_any().unbind()))
@@ -1053,9 +1053,9 @@ impl PyFutuClient {
             };
             drop(guard);
             match outcome {
-                PollOutcome::Message((proto_id, body)) => Python::with_gil(|py| {
+                PollOutcome::Message((proto_id, body)) => Python::attach(|py| {
                     let data = super::push_decode::decode_push_message(py, proto_id, &body)?;
-                    let dict = pyo3::types::PyDict::new_bound(py);
+                    let dict = pyo3::types::PyDict::new(py);
                     dict.set_item("proto_id", proto_id)?;
                     dict.set_item("data", data)?;
                     Ok(dict.into_any().unbind())
@@ -1080,7 +1080,7 @@ impl PyFutuClient {
         base_filters: Option<Vec<(i32, Option<f64>, Option<f64>, Option<i32>)>>,
         accumulate_filters: Option<Vec<(i32, i32, Option<f64>, Option<f64>, Option<i32>)>>,
         financial_filters: Option<Vec<(i32, i32, Option<f64>, Option<f64>, Option<i32>)>>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
@@ -1116,7 +1116,7 @@ impl PyFutuClient {
             }
         }).collect();
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::stock_filter(
                     client, begin, num, market, None, base, accumulate, financial,
@@ -1124,30 +1124,30 @@ impl PyFutuClient {
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Stock filter failed: {}", e)))?;
 
-        let result = pyo3::types::PyDict::new_bound(py);
+        let result = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             result.set_item("last_page", s2c.last_page)?;
             result.set_item("all_count", s2c.all_count)?;
 
-            let data_list = pyo3::types::PyList::empty_bound(py);
+            let data_list = pyo3::types::PyList::empty(py);
             for stock in &s2c.data_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("market", stock.security.market)?;
                 dict.set_item("code", &stock.security.code)?;
                 dict.set_item("name", &stock.name)?;
 
-                let base_data = pyo3::types::PyList::empty_bound(py);
+                let base_data = pyo3::types::PyList::empty(py);
                 for bd in &stock.base_data_list {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     d.set_item("field", bd.field_name)?;
                     d.set_item("value", bd.value)?;
                     base_data.append(d)?;
                 }
                 dict.set_item("base_data", base_data)?;
 
-                let acc_data = pyo3::types::PyList::empty_bound(py);
+                let acc_data = pyo3::types::PyList::empty(py);
                 for ad in &stock.accumulate_data_list {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     d.set_item("field", ad.field_name)?;
                     d.set_item("value", ad.value)?;
                     d.set_item("days", ad.days)?;
@@ -1155,9 +1155,9 @@ impl PyFutuClient {
                 }
                 dict.set_item("accumulate_data", acc_data)?;
 
-                let fin_data = pyo3::types::PyList::empty_bound(py);
+                let fin_data = pyo3::types::PyList::empty(py);
                 for fd in &stock.financial_data_list {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     d.set_item("field", fd.field_name)?;
                     d.set_item("value", fd.value)?;
                     d.set_item("quarter", fd.quarter)?;
@@ -1182,11 +1182,11 @@ impl PyFutuClient {
         plate_code: String,
         sort_field: Option<i32>,
         ascend: Option<bool>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_plate_security(
                     client, plate_market, plate_code, sort_field, ascend,
@@ -1197,7 +1197,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for info in s2c.static_info_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 let basic = &info.basic;
                 let sec = &basic.security;
                 dict.set_item("market", sec.market)?;
@@ -1240,11 +1240,11 @@ impl PyFutuClient {
         acc_id: u64,
         trd_market: i32,
         filter_status_list: Option<Vec<i32>>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_history_order_list(
                     client, trd_env, acc_id, trd_market, None,
@@ -1272,11 +1272,11 @@ impl PyFutuClient {
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_history_order_fill_list(
                     client, trd_env, acc_id, trd_market, None,
@@ -1287,7 +1287,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for fill in s2c.order_fill_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("trd_side", fill.trd_side)?;
                 dict.set_item("fill_id", fill.fill_id)?;
                 dict.set_item("fill_id_ex", &fill.fill_id_ex)?;
@@ -1323,11 +1323,11 @@ impl PyFutuClient {
         code: String,
         price: f64,
         sec_market: Option<i32>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_max_trd_qtys(
                     client, trd_env, acc_id, trd_market,
@@ -1336,7 +1336,7 @@ impl PyFutuClient {
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get max trd qtys failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             if let Some(qtys) = s2c.max_trd_qtys {
                 dict.set_item("max_cash_buy", qtys.max_cash_buy)?;
@@ -1361,11 +1361,11 @@ impl PyFutuClient {
         acc_id: u64,
         trd_market: i32,
         securities: Vec<(i32, String)>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_margin_ratio(
                     client, trd_env, acc_id, trd_market, securities,
@@ -1376,7 +1376,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for info in s2c.margin_ratio_info_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("market", info.security.market)?;
                 dict.set_item("code", &info.security.code)?;
                 dict.set_item("is_long_permit", info.is_long_permit)?;
@@ -1403,11 +1403,11 @@ impl PyFutuClient {
         acc_id: u64,
         trd_market: i32,
         order_id_ex_list: Vec<String>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::trade::query::get_order_fee(
                     client, trd_env, acc_id, trd_market, order_id_ex_list,
@@ -1418,13 +1418,13 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for fee in s2c.order_fee_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("order_id_ex", &fee.order_id_ex)?;
                 dict.set_item("fee_amount", fee.fee_amount)?;
 
-                let fee_list = pyo3::types::PyList::empty_bound(py);
+                let fee_list = pyo3::types::PyList::empty(py);
                 for item in &fee.fee_list {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     d.set_item("title", item.title.as_deref())?;
                     d.set_item("value", item.value)?;
                     fee_list.append(d)?;
@@ -1445,36 +1445,36 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         is_req_all_conn: Option<bool>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_sub_info(client, is_req_all_conn).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get sub info failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             dict.set_item("total_used_quota", s2c.total_used_quota)?;
             dict.set_item("remain_quota", s2c.remain_quota)?;
             dict.set_item("option_used_quota", s2c.option_used_quota)?;
             dict.set_item("option_remain_quota", s2c.option_remain_quota)?;
 
-            let conn_list = pyo3::types::PyList::empty_bound(py);
+            let conn_list = pyo3::types::PyList::empty(py);
             for conn in &s2c.conn_sub_info_list {
-                let d = pyo3::types::PyDict::new_bound(py);
+                let d = pyo3::types::PyDict::new(py);
                 d.set_item("used_quota", conn.used_quota)?;
                 d.set_item("is_own_conn_data", conn.is_own_conn_data)?;
 
-                let sub_list = pyo3::types::PyList::empty_bound(py);
+                let sub_list = pyo3::types::PyList::empty(py);
                 for sub in &conn.sub_info_list {
-                    let sd = pyo3::types::PyDict::new_bound(py);
+                    let sd = pyo3::types::PyDict::new(py);
                     sd.set_item("sub_type", sub.sub_type)?;
-                    let sec_list = pyo3::types::PyList::empty_bound(py);
+                    let sec_list = pyo3::types::PyList::empty(py);
                     for sec in &sub.security_list {
-                        let sec_d = pyo3::types::PyDict::new_bound(py);
+                        let sec_d = pyo3::types::PyDict::new(py);
                         sec_d.set_item("market", sec.market)?;
                         sec_d.set_item("code", &sec.code)?;
                         sec_list.append(sec_d)?;
@@ -1498,25 +1498,25 @@ impl PyFutuClient {
         py: Python<'_>,
         market: i32,
         code: String,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_rt(client, market, code).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get RT failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             dict.set_item("market", s2c.security.market)?;
             dict.set_item("code", &s2c.security.code)?;
             dict.set_item("name", s2c.name.as_deref())?;
 
-            let rt_list = pyo3::types::PyList::empty_bound(py);
+            let rt_list = pyo3::types::PyList::empty(py);
             for rt in &s2c.rt_list {
-                let d = pyo3::types::PyDict::new_bound(py);
+                let d = pyo3::types::PyDict::new(py);
                 d.set_item("time", &rt.time)?;
                 d.set_item("minute", rt.minute)?;
                 d.set_item("is_blank", rt.is_blank)?;
@@ -1541,21 +1541,21 @@ impl PyFutuClient {
         py: Python<'_>,
         market: i32,
         code: String,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_broker(client, market, code).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get broker failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
-            let ask_list = pyo3::types::PyList::empty_bound(py);
+            let ask_list = pyo3::types::PyList::empty(py);
             for b in &s2c.broker_ask_list {
-                let d = pyo3::types::PyDict::new_bound(py);
+                let d = pyo3::types::PyDict::new(py);
                 d.set_item("id", b.id)?;
                 d.set_item("name", &b.name)?;
                 d.set_item("pos", b.pos)?;
@@ -1563,9 +1563,9 @@ impl PyFutuClient {
             }
             dict.set_item("broker_ask_list", ask_list)?;
 
-            let bid_list = pyo3::types::PyList::empty_bound(py);
+            let bid_list = pyo3::types::PyList::empty(py);
             for b in &s2c.broker_bid_list {
-                let d = pyo3::types::PyDict::new_bound(py);
+                let d = pyo3::types::PyDict::new(py);
                 d.set_item("id", b.id)?;
                 d.set_item("name", &b.name)?;
                 d.set_item("pos", b.pos)?;
@@ -1583,11 +1583,11 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         securities: Vec<(i32, String)>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_rehab(client, securities).await
             }).map_err(|e| e.to_string())
@@ -1596,13 +1596,13 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for sec_rehab in s2c.security_rehab_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("market", sec_rehab.security.market)?;
                 dict.set_item("code", &sec_rehab.security.code)?;
 
-                let rehab_list = pyo3::types::PyList::empty_bound(py);
+                let rehab_list = pyo3::types::PyList::empty(py);
                 for r in &sec_rehab.rehab_list {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     d.set_item("time", &r.time)?;
                     d.set_item("company_act_flag", r.company_act_flag)?;
                     d.set_item("fwd_factor_a", r.fwd_factor_a)?;
@@ -1632,11 +1632,11 @@ impl PyFutuClient {
         securities: Vec<(i32, String)>,
         begin_time: String,
         end_time: String,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_suspend(client, securities, begin_time, end_time).await
             }).map_err(|e| e.to_string())
@@ -1645,13 +1645,13 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for sec_suspend in s2c.security_suspend_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("market", sec_suspend.security.market)?;
                 dict.set_item("code", &sec_suspend.security.code)?;
 
-                let suspend_list = pyo3::types::PyList::empty_bound(py);
+                let suspend_list = pyo3::types::PyList::empty(py);
                 for s in &sec_suspend.suspend_list {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     d.set_item("time", &s.time)?;
                     d.set_item("timestamp", s.timestamp)?;
                     suspend_list.append(d)?;
@@ -1672,11 +1672,11 @@ impl PyFutuClient {
         py: Python<'_>,
         market: i32,
         plate_set_type: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_plate_set(client, market, plate_set_type).await
             }).map_err(|e| e.to_string())
@@ -1685,7 +1685,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for plate in s2c.plate_info_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("plate_market", plate.plate.market)?;
                 dict.set_item("plate_code", &plate.plate.code)?;
                 dict.set_item("name", &plate.name)?;
@@ -1705,11 +1705,11 @@ impl PyFutuClient {
         market: i32,
         code: String,
         reference_type: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_reference(client, market, code, reference_type).await
             }).map_err(|e| e.to_string())
@@ -1718,7 +1718,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for info in s2c.static_info_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 let basic = &info.basic;
                 let sec = &basic.security;
                 dict.set_item("market", sec.market)?;
@@ -1753,11 +1753,11 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         securities: Vec<(i32, String)>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_owner_plate(client, securities).await
             }).map_err(|e| e.to_string())
@@ -1766,14 +1766,14 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for owner in s2c.owner_plate_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("market", owner.security.market)?;
                 dict.set_item("code", &owner.security.code)?;
                 dict.set_item("name", owner.name.as_deref())?;
 
-                let plates = pyo3::types::PyList::empty_bound(py);
+                let plates = pyo3::types::PyList::empty(py);
                 for plate in &owner.plate_info_list {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     d.set_item("plate_market", plate.plate.market)?;
                     d.set_item("plate_code", &plate.plate.code)?;
                     d.set_item("plate_name", &plate.name)?;
@@ -1803,11 +1803,11 @@ impl PyFutuClient {
         option_type: Option<i32>,
         condition: Option<i32>,
         index_option_type: Option<i32>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_option_chain(
                     client, owner_market, owner_code,
@@ -1820,16 +1820,16 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for chain in s2c.option_chain {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("strike_time", &chain.strike_time)?;
                 dict.set_item("strike_timestamp", chain.strike_timestamp)?;
 
-                let options = pyo3::types::PyList::empty_bound(py);
+                let options = pyo3::types::PyList::empty(py);
                 for item in &chain.option {
-                    let d = pyo3::types::PyDict::new_bound(py);
+                    let d = pyo3::types::PyDict::new(py);
                     for (kind, leg) in [("call", &item.call), ("put", &item.put)] {
                         let Some(info) = leg else { continue };
-                        let fields = pyo3::types::PyDict::new_bound(py);
+                        let fields = pyo3::types::PyDict::new(py);
                         fields.set_item("market", info.basic.security.market)?;
                         fields.set_item("code", &info.basic.security.code)?;
                         fields.set_item("name", &info.basic.name)?;
@@ -1865,11 +1865,11 @@ impl PyFutuClient {
         owner: Option<(i32, String)>,
         type_list: Option<Vec<i32>>,
         issuer_list: Option<Vec<i32>>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_warrant(
                     client, begin, num, sort_field, ascend,
@@ -1878,14 +1878,14 @@ impl PyFutuClient {
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get warrant failed: {}", e)))?;
 
-        let result = pyo3::types::PyDict::new_bound(py);
+        let result = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             result.set_item("last_page", s2c.last_page)?;
             result.set_item("all_count", s2c.all_count)?;
 
-            let data_list = pyo3::types::PyList::empty_bound(py);
+            let data_list = pyo3::types::PyList::empty(py);
             for w in &s2c.warrant_data_list {
-                let d = pyo3::types::PyDict::new_bound(py);
+                let d = pyo3::types::PyDict::new(py);
                 d.set_item("stock_market", w.stock.market)?;
                 d.set_item("stock_code", &w.stock.code)?;
                 d.set_item("owner_market", w.owner.market)?;
@@ -1950,24 +1950,24 @@ impl PyFutuClient {
         market: i32,
         code: String,
         period_type: Option<i32>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_capital_flow(client, market, code, period_type).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get capital flow failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             dict.set_item("last_valid_time", s2c.last_valid_time.as_deref())?;
             dict.set_item("last_valid_timestamp", s2c.last_valid_timestamp)?;
 
-            let flow_list = pyo3::types::PyList::empty_bound(py);
+            let flow_list = pyo3::types::PyList::empty(py);
             for item in &s2c.flow_item_list {
-                let d = pyo3::types::PyDict::new_bound(py);
+                let d = pyo3::types::PyDict::new(py);
                 d.set_item("in_flow", item.in_flow)?;
                 d.set_item("time", item.time.as_deref())?;
                 d.set_item("timestamp", item.timestamp)?;
@@ -1991,17 +1991,17 @@ impl PyFutuClient {
         py: Python<'_>,
         market: i32,
         code: String,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_capital_distribution(client, market, code).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get capital distribution failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             dict.set_item("capital_in_big", s2c.capital_in_big)?;
             dict.set_item("capital_in_mid", s2c.capital_in_mid)?;
@@ -2024,11 +2024,11 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         group_name: String,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_user_security(client, group_name).await
             }).map_err(|e| e.to_string())
@@ -2037,7 +2037,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for info in s2c.static_info_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 let basic = &info.basic;
                 let sec = &basic.security;
                 dict.set_item("market", sec.market)?;
@@ -2064,17 +2064,17 @@ impl PyFutuClient {
         group_name: String,
         op: i32,
         securities: Vec<(i32, String)>,
-    ) -> PyResult<PyObject> {
+    ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        py.allow_threads(|| {
+        py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::modify_user_security(client, group_name, op, securities).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Modify user security failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         Ok(dict.into_any().unbind())
     }
 
@@ -2087,11 +2087,11 @@ impl PyFutuClient {
         py: Python<'_>,
         securities: Vec<(i32, String)>,
         type_list: Option<Vec<i32>>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_code_change(
                     client, securities, type_list.unwrap_or_default(),
@@ -2102,7 +2102,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for info in s2c.code_change_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("type", info.r#type)?;
                 dict.set_item("market", info.security.market)?;
                 dict.set_item("code", &info.security.code)?;
@@ -2127,11 +2127,11 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         market: i32,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_ipo_list(client, market).await
             }).map_err(|e| e.to_string())
@@ -2140,7 +2140,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for ipo in s2c.ipo_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("market", ipo.basic.security.market)?;
                 dict.set_item("code", &ipo.basic.security.code)?;
                 dict.set_item("name", &ipo.basic.name)?;
@@ -2180,11 +2180,11 @@ impl PyFutuClient {
         &self,
         py: Python<'_>,
         securities: Vec<(i32, String)>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_future_info(client, securities).await
             }).map_err(|e| e.to_string())
@@ -2193,7 +2193,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for info in s2c.future_info_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("name", &info.name)?;
                 dict.set_item("market", info.security.market)?;
                 dict.set_item("code", &info.security.code)?;
@@ -2219,9 +2219,9 @@ impl PyFutuClient {
                     dict.set_item("origin_code", &origin.code)?;
                 }
                 // trade_time is a repeated TradeTime array
-                let times = pyo3::types::PyList::empty_bound(py);
+                let times = pyo3::types::PyList::empty(py);
                 for tt in &info.trade_time {
-                    let td = pyo3::types::PyDict::new_bound(py);
+                    let td = pyo3::types::PyDict::new(py);
                     td.set_item("begin", tt.begin)?;
                     td.set_item("end", tt.end)?;
                     times.append(td)?;
@@ -2244,11 +2244,11 @@ impl PyFutuClient {
         begin_time: String,
         end_time: String,
         security: Option<(i32, String)>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::request_trade_date(
                     client, market, begin_time, end_time, security,
@@ -2259,7 +2259,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for td in s2c.trade_date_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("time", &td.time)?;
                 dict.set_item("timestamp", td.timestamp)?;
                 dict.set_item("trade_date_type", td.trade_date_type)?;
@@ -2279,11 +2279,11 @@ impl PyFutuClient {
         owner_market: i32,
         owner_code: String,
         index_option_type: Option<i32>,
-    ) -> PyResult<Vec<PyObject>> {
+    ) -> PyResult<Vec<Py<PyAny>>> {
         let client = self.get_client()?;
         let client = &*client;
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::quote::snapshot::get_option_expiration_date(
                     client, owner_market, owner_code, index_option_type,
@@ -2294,7 +2294,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for date in s2c.date_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
+                let dict = pyo3::types::PyDict::new(py);
                 dict.set_item("strike_time", date.strike_time.as_deref())?;
                 dict.set_item("strike_timestamp", date.strike_timestamp)?;
                 dict.set_item("option_expiry_date_distance", date.option_expiry_date_distance)?;
@@ -2307,7 +2307,7 @@ impl PyFutuClient {
 
     /// Get global state from Futu OpenD (proto 1002).
     /// Returns a dict with market states and connection info.
-    fn get_global_state(&self, py: Python<'_>) -> PyResult<PyObject> {
+    fn get_global_state(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
@@ -2315,13 +2315,13 @@ impl PyFutuClient {
             .map(|r| r.login_user_id)
             .unwrap_or(0);
 
-        let response = py.allow_threads(|| {
+        let response = py.detach(|| {
             self.runtime.block_on(async {
                 crate::client::init::get_global_state(client, user_id).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get global state failed: {}", e)))?;
 
-        let dict = pyo3::types::PyDict::new_bound(py);
+        let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             dict.set_item("market_hk", s2c.market_hk)?;
             dict.set_item("market_us", s2c.market_us)?;
@@ -2343,8 +2343,8 @@ impl PyFutuClient {
 }
 
 /// Convert a K-line proto into the dict shape shared by `get_history_kl` / `get_kl`.
-fn kline_to_dict(py: Python<'_>, kl: &crate::generated::qot_common::KLine) -> PyResult<PyObject> {
-    let dict = pyo3::types::PyDict::new_bound(py);
+fn kline_to_dict(py: Python<'_>, kl: &crate::generated::qot_common::KLine) -> PyResult<Py<PyAny>> {
+    let dict = pyo3::types::PyDict::new(py);
     dict.set_item("time", &kl.time)?;
     dict.set_item("is_blank", kl.is_blank)?;
     dict.set_item("open_price", kl.open_price)?;

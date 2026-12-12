@@ -33,7 +33,8 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 
 ## 前置条件
 
-- Python >= 3.12
+- Python 3.12 或 3.13，当前源码还支持标准 CPython 3.14。已发布的 [0.7.0 安装包](https://pypi.org/project/futu-opend-nt/0.7.0/#files) 覆盖 3.12 和 3.13。
+- NautilusTrader 1.x（最低 1.222.0）。Python 3.14 可搭配 [1.231.0](https://pypi.org/project/nautilus-trader/1.231.0/)。原生期权事件取决于 NautilusTrader 的接口版本。
 - [Futu OpenD](https://openapi.futunn.com/futu-api-doc/opend/opend-cmd.html) 网关运行中（默认 `127.0.0.1:11111`）
 - Rust 工具链（从源码安装时需要）
 

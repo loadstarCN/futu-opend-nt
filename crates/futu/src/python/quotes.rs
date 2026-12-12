@@ -32,7 +32,7 @@ macro_rules! option_fields {
 }
 
 pub(super) fn basic_to_dict<'py>(py: Python<'py>, qot: &BasicQot) -> PyResult<Bound<'py, PyDict>> {
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("market", qot.security.market)?;
     dict.set_item("code", &qot.security.code)?;
     dict.set_item("name", &qot.name)?;

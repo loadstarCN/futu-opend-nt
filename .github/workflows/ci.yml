@@ -36,12 +36,16 @@ jobs:
       - run: ruff check futu_opend_nt tests
 
   python-test:
-    name: Python Tests (${{ matrix.python-version }})
+    name: Python Tests (${{ matrix.python-version }}, ${{ matrix.nautilus }})
     runs-on: ubuntu-latest
     needs: rust-check
     strategy:
       matrix:
-        python-version: ["3.12", "3.13"]
+        python-version: ["3.12", "3.13", "3.14"]
+        nautilus: [">=1.222,<2"]
+        include:
+          - python-version: "3.13"
+            nautilus: "==1.222.0"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,6 +56,7 @@ jobs:
       - run: |
           python -m venv .venv
           source .venv/bin/activate
-          pip install maturin pytest
+          pip install maturin pytest 'nautilus_trader${{ matrix.nautilus }}'
           maturin develop
           pytest tests/python -v
+          futu-opend-nt doctor --help

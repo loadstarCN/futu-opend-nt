@@ -15,7 +15,7 @@ pub const PROTO_TRD_UPDATE_ORDER_FILL: u32 = 2218;
 pub const PROTO_NOTIFY: u32 = 1003;
 
 /// Decode a push message body into a Python object based on proto_id.
-pub fn decode_push_message(py: Python<'_>, proto_id: u32, body: &[u8]) -> PyResult<PyObject> {
+pub fn decode_push_message(py: Python<'_>, proto_id: u32, body: &[u8]) -> PyResult<Py<PyAny>> {
     match proto_id {
         PROTO_QOT_UPDATE_BASIC_QOT => decode_basic_qot(py, body),
         PROTO_QOT_UPDATE_TICKER => decode_ticker(py, body),
@@ -28,14 +28,14 @@ pub fn decode_push_message(py: Python<'_>, proto_id: u32, body: &[u8]) -> PyResu
     }
 }
 
-fn decode_basic_qot(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
+fn decode_basic_qot(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::qot_update_basic_qot::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in basic qot push"))?;
 
-    let list = PyList::empty_bound(py);
+    let list = PyList::empty(py);
     for qot in &s2c.basic_qot_list {
         let dict = super::quotes::basic_to_dict(py, qot)?;
         list.append(dict)?;
@@ -43,20 +43,20 @@ fn decode_basic_qot(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     Ok(list.into_any().unbind())
 }
 
-fn decode_ticker(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
+fn decode_ticker(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::qot_update_ticker::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in ticker push"))?;
 
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("market", s2c.security.market)?;
     dict.set_item("code", &s2c.security.code)?;
 
-    let tickers = PyList::empty_bound(py);
+    let tickers = PyList::empty(py);
     for t in &s2c.ticker_list {
-        let td = PyDict::new_bound(py);
+        let td = PyDict::new(py);
         td.set_item("price", t.price)?;
         td.set_item("volume", t.volume)?;
         td.set_item("dir", t.dir)?;
@@ -69,20 +69,20 @@ fn decode_ticker(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     Ok(dict.into_any().unbind())
 }
 
-fn decode_order_book(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
+fn decode_order_book(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::qot_update_order_book::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in order book push"))?;
 
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("market", s2c.security.market)?;
     dict.set_item("code", &s2c.security.code)?;
 
-    let asks = PyList::empty_bound(py);
+    let asks = PyList::empty(py);
     for ob in &s2c.order_book_ask_list {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("price", ob.price)?;
         d.set_item("volume", ob.volume)?;
         d.set_item("order_count", ob.order_count)?;
@@ -90,9 +90,9 @@ fn decode_order_book(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     }
     dict.set_item("asks", asks)?;
 
-    let bids = PyList::empty_bound(py);
+    let bids = PyList::empty(py);
     for ob in &s2c.order_book_bid_list {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("price", ob.price)?;
         d.set_item("volume", ob.volume)?;
         d.set_item("order_count", ob.order_count)?;
@@ -104,22 +104,22 @@ fn decode_order_book(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     Ok(dict.into_any().unbind())
 }
 
-fn decode_kl(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
+fn decode_kl(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::qot_update_kl::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in KL push"))?;
 
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("market", s2c.security.market)?;
     dict.set_item("code", &s2c.security.code)?;
     dict.set_item("kl_type", s2c.kl_type)?;
     dict.set_item("rehab_type", s2c.rehab_type)?;
 
-    let kl_list = PyList::empty_bound(py);
+    let kl_list = PyList::empty(py);
     for kl in &s2c.kl_list {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("open_price", kl.open_price)?;
         d.set_item("high_price", kl.high_price)?;
         d.set_item("low_price", kl.low_price)?;
@@ -136,14 +136,14 @@ fn decode_kl(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     Ok(dict.into_any().unbind())
 }
 
-fn decode_trd_order(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
+fn decode_trd_order(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::trd_update_order::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in order push"))?;
 
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("trd_env", s2c.header.trd_env)?;
     dict.set_item("acc_id", s2c.header.acc_id)?;
 
@@ -157,7 +157,7 @@ pub(super) fn order_to_dict<'py>(
     py: Python<'py>,
     o: &crate::generated::trd_common::Order,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let order_dict = PyDict::new_bound(py);
+    let order_dict = PyDict::new(py);
     order_dict.set_item("trd_side", o.trd_side)?;
     order_dict.set_item("order_type", o.order_type)?;
     order_dict.set_item("order_status", o.order_status)?;
@@ -185,9 +185,9 @@ pub(super) fn order_to_dict<'py>(
     order_dict.set_item("update_time", &o.update_time)?;
     order_dict.set_item("trd_market", o.trd_market)?;
     order_dict.set_item("strategy_type", o.strategy_type)?;
-    let legs = PyList::empty_bound(py);
+    let legs = PyList::empty(py);
     for leg in &o.combo_legs {
-        let entry = PyDict::new_bound(py);
+        let entry = PyDict::new(py);
         entry.set_item("market", leg.security.market)?;
         entry.set_item("code", &leg.security.code)?;
         entry.set_item("trd_side", leg.side)?;
@@ -199,19 +199,19 @@ pub(super) fn order_to_dict<'py>(
     Ok(order_dict)
 }
 
-fn decode_trd_fill(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
+fn decode_trd_fill(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::trd_update_order_fill::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in fill push"))?;
 
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("trd_env", s2c.header.trd_env)?;
     dict.set_item("acc_id", s2c.header.acc_id)?;
 
     let f = &s2c.order_fill;
-    let fill_dict = PyDict::new_bound(py);
+    let fill_dict = PyDict::new(py);
     fill_dict.set_item("trd_side", f.trd_side)?;
     fill_dict.set_item("fill_id", f.fill_id)?;
     fill_dict.set_item("fill_id_ex", &f.fill_id_ex)?;
@@ -234,7 +234,7 @@ fn decode_trd_fill(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
 /// Decode an OpenD `Notify` (1003) push: gateway events, connection status,
 /// quota changes.  Every sub-message is optional, so the returned dict only
 /// contains the section matching `type`.
-fn decode_notify(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
+fn decode_notify(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     use crate::generated::notify as n;
     let resp = n::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
@@ -242,7 +242,7 @@ fn decode_notify(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in notify push"))?;
 
-    let dict = PyDict::new_bound(py);
+    let dict = PyDict::new(py);
     dict.set_item("type", s2c.r#type)?;
     let type_name = match s2c.r#type {
         n::NOTIFY_TYPE_GTW_EVENT => "gtw_event",
@@ -257,25 +257,25 @@ fn decode_notify(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     dict.set_item("type_name", type_name)?;
 
     if let Some(ev) = s2c.event {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("event_type", ev.event_type)?;
         d.set_item("desc", ev.desc.as_deref())?;
         dict.set_item("event", d)?;
     }
     if let Some(ps) = s2c.program_status.and_then(|p| p.program_status) {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("type", ps.r#type)?;
         d.set_item("desc", ps.str_ext_desc.as_deref())?;
         dict.set_item("program_status", d)?;
     }
     if let Some(cs) = s2c.connect_status {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("qot_logined", cs.qot_logined)?;
         d.set_item("trd_logined", cs.trd_logined)?;
         dict.set_item("connect_status", d)?;
     }
     if let Some(qr) = s2c.qot_right {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("hk_qot_right", qr.hk_qot_right)?;
         d.set_item("us_qot_right", qr.us_qot_right)?;
         d.set_item("cn_qot_right", qr.cn_qot_right)?;
@@ -291,13 +291,13 @@ fn decode_notify(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
         dict.set_item("api_level", al.api_level.as_deref())?;
     }
     if let Some(q) = s2c.api_quota {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("sub_quota", q.sub_quota)?;
         d.set_item("history_kl_quota", q.history_kl_quota)?;
         dict.set_item("api_quota", d)?;
     }
     if let Some(u) = s2c.used_quota {
-        let d = PyDict::new_bound(py);
+        let d = PyDict::new(py);
         d.set_item("used_sub_quota", u.used_sub_quota)?;
         d.set_item("used_kline_quota", u.used_kline_quota)?;
         dict.set_item("used_quota", d)?;
