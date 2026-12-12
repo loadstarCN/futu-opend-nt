@@ -1,4 +1,4 @@
-// Hand-written prost structs for Qot_GetOptionExpirationDate (proto_id 3210).
+// Hand-written prost structs for Qot_GetOptionExpirationDate (proto_id 3224).
 // Tags match official Futu proto: Qot_GetOptionExpirationDate.proto
 
 #[derive(Clone, PartialEq, ::prost::Message)]

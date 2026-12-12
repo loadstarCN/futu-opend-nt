@@ -93,6 +93,8 @@ class FutuInstrumentProvider(InstrumentProvider):
                 begin=str(chain.get("begin", "")),
                 end=str(chain.get("end", "")),
                 option_type=chain.get("option_type"),
+                condition=chain.get("condition"),
+                index_option_type=chain.get("index_option_type"),
             )
 
     async def load_ids_async(
@@ -182,23 +184,44 @@ class FutuInstrumentProvider(InstrumentProvider):
         self._log.info(f"Plate {plate_code}: loaded {len(instruments)} instruments")
         return instruments
 
+    async def get_option_expirations_async(
+        self,
+        underlying: InstrumentId,
+        *,
+        index_option_type: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return OpenD expiration dates and cycles without loading any contracts.
+
+        Errors propagate so a failed query is distinct from an empty list.
+        """
+        market, code = instrument_id_to_futu_security(underlying)
+        if not market or is_spread_id(underlying):
+            raise ValueError(f"Expected an OpenD underlying security, got {underlying}")
+        return await asyncio.to_thread(self._client.get_option_expiration_date, market, code, index_option_type)
+
     async def load_option_chain_async(
         self,
         underlying: InstrumentId,
         begin: str,
         end: str,
         option_type: int | None = None,
-    ) -> list[Instrument]:
-        """Load the option chain of ``underlying`` expiring between ``begin`` and ``end`` (YYYY-MM-DD)."""
+        *,
+        condition: int | None = None,
+        index_option_type: int | None = None,
+    ) -> list[OptionContract]:
+        """Load an OpenD chain over explicit dates with optional broker-side filters."""
         market, code = instrument_id_to_futu_security(underlying)
+        if not market or is_spread_id(underlying):
+            raise ValueError(f"Expected an OpenD underlying security, got {underlying}")
         try:
             chain = await asyncio.to_thread(
                 self._client.get_option_chain, market, code, begin, end, option_type,
+                condition=condition, index_option_type=index_option_type,
             )
         except Exception as e:
             self._log.error(f"Failed to load option chain for {underlying}: {e}")
             return []
-        contracts = parse_option_chain(chain or [], market, code)
+        contracts = parse_option_chain(chain or [], market, code, venue=underlying.venue)
         for contract in contracts:
             self.add(contract)
         self._log.info(f"Option chain {underlying}: loaded {len(contracts)} contracts")

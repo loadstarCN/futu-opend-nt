@@ -1,0 +1,182 @@
+"""Read-only OpenD diagnostics. No market subscriptions or account mutations."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+from typing import Any
+
+from futu_opend_nt import __version__
+
+_MESSAGES = {
+    "runtime": "Cannot import the adapter extension or NautilusTrader. Check the installed wheel and Python version.",
+    "connect": "Cannot connect to OpenD. Check that it is running, the host, port and RSA configuration.",
+    "timeout": "OpenD timed out. Check the gateway or increase --timeout.",
+    "encryption": "RSA requested but the connection is unencrypted. No account or quota queries were made.",
+    "state": "Cannot read the OpenD version or login state.",
+    "quote_login": "OpenD quote service is not logged in.",
+    "trade_login": "OpenD trading service is not logged in.",
+    "quota": "Cannot read subscription quotas.",
+    "accounts": "Cannot read the account list.",
+    "disconnect": "OpenD disconnect failed.",
+}
+
+
+def _paper_summary(accounts: list[dict]) -> dict[str, int]:
+    from futu_opend_nt.constants import (
+        FUTU_SIM_ACC_TYPE_OPTION,
+        FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION,
+        FUTU_TRD_ENV_SIMULATE,
+        FUTU_TRD_MARKET_US,
+    )
+
+    # Match the execution client's filters, without choosing an account.
+    paper = [
+        account
+        for account in accounts
+        if account.get("acc_id")
+        and account.get("trd_env") == FUTU_TRD_ENV_SIMULATE
+        and account.get("acc_status") in (None, 0)
+    ]
+    us = [a for a in paper if FUTU_TRD_MARKET_US in (a.get("trd_market_auth_list") or [])]
+    option_types = (FUTU_SIM_ACC_TYPE_OPTION, FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION)
+    return {
+        "active": len(paper),
+        "us": len(us),
+        "us_option_type": sum(a.get("sim_acc_type") in option_types for a in us),
+        "us_unknown_type": sum(a.get("sim_acc_type") in (None, 0) for a in us),
+    }
+
+
+def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> None:
+    errors = report["errors"]
+    try:
+        client.connect(
+            args.host,
+            args.port,
+            "futu_opend_nt_doctor",
+            100,
+            rsa_key_path=args.rsa_key_path,
+            request_timeout_secs=args.timeout,
+        )
+        report["connected"] = True
+        report["encrypted"] = client.is_encrypted()
+    except Exception as exc:
+        errors.append("timeout" if "timed out" in str(exc).lower() else "connect")
+        return
+    if args.rsa_key_path and not report["encrypted"]:
+        errors.append("encryption")
+        return
+
+    # Only allow-listed values enter the report. Raw OpenD errors and responses
+    # can include account numbers, connection identifiers and user file paths.
+    try:
+        state = client.get_global_state()
+        report["opend"] = {
+            "version": state["server_ver"],
+            "build": state["server_build_no"],
+            "quote_login": state["qot_logined"],
+            "trade_login": state["trd_logined"],
+        }
+        for key in ("quote_login", "trade_login"):
+            if not report["opend"][key]:
+                errors.append(key)
+    except Exception:
+        errors.append("state")
+    try:
+        quota = client.get_sub_info(False)
+        report["subscriptions"] = {
+            "used": quota["total_used_quota"],
+            "remaining": quota["remain_quota"],
+            "option_used": quota.get("option_used_quota"),
+            "option_remaining": quota.get("option_remain_quota"),
+        }
+    except Exception:
+        errors.append("quota")
+    try:
+        report["paper_accounts"] = _paper_summary(client.get_acc_list(None, True))
+    except Exception:
+        errors.append("accounts")
+
+
+def _doctor(args: argparse.Namespace) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "adapter": __version__,
+        "python": platform.python_version(),
+        "connected": False,
+        "errors": [],
+    }
+    try:
+        import nautilus_trader
+
+        from futu_opend_nt._rust import PyFutuClient
+        from futu_opend_nt.parsing.market_data import HAS_OPTION_GREEKS
+
+        report["nautilus_trader"] = nautilus_trader.__version__
+        report["native_option_greeks"] = HAS_OPTION_GREEKS
+        client = PyFutuClient()
+    except (ImportError, OSError, RuntimeError):
+        report["errors"].append("runtime")
+        return report
+    try:
+        _inspect_gateway(client, args, report)
+    finally:
+        try:
+            client.disconnect()
+        except Exception:
+            report["errors"].append("disconnect")
+    return report
+
+
+def _print_report(report: dict[str, Any]) -> None:
+    print(f"futu-opend-nt {report['adapter']}  Python {report['python']}")
+    if "nautilus_trader" in report:
+        print(f"NautilusTrader {report['nautilus_trader']}  Native OptionGreeks {report['native_option_greeks']}")
+    if report["connected"]:
+        print(f"OpenD connected  Encrypted {report.get('encrypted', 'unknown')}")
+    if state := report.get("opend"):
+        print(
+            f"Server {state['version']} build {state['build']}  Quote login {state['quote_login']}  Trade login {state['trade_login']}"
+        )
+    if quota := report.get("subscriptions"):
+        print(f"Subscriptions  {quota['used']} used  {quota['remaining']} remaining")
+        used = quota["option_used"]
+        remaining = quota["option_remaining"]
+        print(
+            f"Options  {used if used is not None else 'unknown'} used  {remaining if remaining is not None else 'unknown'} remaining"
+        )
+    if paper := report.get("paper_accounts"):
+        print(
+            f"Paper accounts  {paper['active']} active  {paper['us']} US  {paper['us_option_type']} US option-capable types  "
+            f"{paper['us_unknown_type']} US unknown types"
+        )
+        print("Account types alone do not confirm combo order permission. No orders submitted.")
+    for error in report["errors"]:
+        print(f"[{error}] {_MESSAGES[error]}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="futu-opend-nt")
+    commands = parser.add_subparsers(required=True)
+    doctor = commands.add_parser("doctor", help="Check the local adapter and OpenD without trading or subscribing")
+    doctor.add_argument("--host", default="127.0.0.1")
+    doctor.add_argument("--port", type=int, default=11111)
+    doctor.add_argument("--timeout", type=int, default=5, help="Seconds per connection, handshake and request")
+    doctor.add_argument("--rsa-key-path", help="PEM key for encrypted OpenD connections")
+    doctor.add_argument("--json", action="store_true", help="Print a redacted JSON report")
+    args = parser.parse_args(argv)
+    if not 0 < args.port <= 65535:
+        doctor.error("port must be in 1..65535")
+    if not 0 < args.timeout <= 2**64 - 1:
+        doctor.error("timeout must be a positive number of seconds")
+    report = _doctor(args)
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        _print_report(report)
+    return int(bool(report["errors"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

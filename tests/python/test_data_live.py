@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
+from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.data.engine import DataEngine
-from nautilus_trader.model.data import Bar, BarSpecification, BarType, OrderBookDeltas, QuoteTick, TradeTick
+from nautilus_trader.data.messages import SubscribeOrderBook, UnsubscribeOrderBook
+from nautilus_trader.model.data import (
+    Bar,
+    BarSpecification,
+    BarType,
+    OrderBookDeltas,
+    OrderBookDepth10,
+    QuoteTick,
+    TradeTick,
+)
 from nautilus_trader.model.enums import AggregationSource, BarAggregation, BookAction, BookType, PriceType, RecordFlag
 from nautilus_trader.model.identifiers import InstrumentId, TraderId
 
@@ -104,7 +114,7 @@ class TestSubscriptions:
         iid = InstrumentId.from_str("(1)AAPL270115C195000___((1))AAPL270115C200000.NASDAQ")
         bar_type = BarType(iid, BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST), AggregationSource.EXTERNAL)
         request = MagicMock(instrument_id=iid, bar_type=bar_type)
-        for stream in ("quote_ticks", "trade_ticks", "order_book_deltas", "bars"):
+        for stream in ("quote_ticks", "trade_ticks", "order_book_deltas", "order_book_depth", "instrument_status", "option_greeks", "bars"):
             h.run(getattr(h.client, f"_subscribe_{stream}")(request))
             h.run(getattr(h.client, f"_unsubscribe_{stream}")(request))
         assert not h.client._active_streams
@@ -437,3 +447,115 @@ def test_empty_snapshot_is_not_synthesized_by_default(h):
     h.run(h.client._request_quote_ticks(MagicMock(instrument_id=IID)))
     ticks = h.client._handle_quote_ticks.call_args.args[1]
     assert [(float(t.bid_price), float(t.ask_price)) for t in ticks] == [(299, 301)]
+
+
+def test_depth_engine_route_preserves_one_sided_book_and_order_counts(h):
+    c = h.client
+    del c._handle_data
+    engine = DataEngine(msgbus=h.msgbus, cache=h.cache, clock=h.clock)
+    engine.register_client(c)
+    engine.register_venue_routing(c, IID.venue)
+    h.msgbus.subscribe(topic="data.*", handler=h.data.append)
+
+    async def issue(cls, **params):
+        engine.execute(cls(instrument_id=IID, book_data_type=OrderBookDepth10, client_id=c.id, venue=IID.venue,
+                           command_id=UUID4(), ts_init=1, **params))
+        while pending := [t for t in c._tasks if not t.done()]:
+            await asyncio.gather(*pending)
+
+    try:
+        h.run(issue(SubscribeOrderBook, book_type=BookType.L2_MBP, depth=2, managed=False))
+        msg = book_push(levels=4)
+        msg["asks"] = []
+        msg["bids"][1]["order_count"] = 4
+        c._handle_push_order_book(msg)
+        snapshot, = h.data
+        assert isinstance(snapshot, OrderBookDepth10)
+        assert snapshot.instrument_id == IID
+        assert snapshot.bid_counts == [3, 4] + [0] * 8
+        assert snapshot.ask_counts == [0] * 10
+        assert all(order.size == 0 for order in snapshot.asks)
+        assert str(snapshot.bids[0].price) == "345.200"
+        assert snapshot.flags == RecordFlag.F_SNAPSHOT | RecordFlag.F_LAST
+        assert snapshot.ts_event == 1718400000000000000
+        h.msgbus.unsubscribe(topic="data.*", handler=h.data.append)
+        h.run(issue(UnsubscribeOrderBook))
+        assert not c._desired_streams()
+        assert not c._book_sequence
+        assert h.rust.subscribe.call_args_list == [
+            call([(1, "00700")], [FUTU_SUB_TYPE_ORDER_BOOK], active) for active in (True, False)
+        ]
+    finally:
+        engine.dispose()
+
+
+def test_depth_quote_and_deltas_share_stream_across_reconnect(h):
+    c = h.client
+    h.rust.connection_generation.return_value = 1
+    h.run(c._subscribe_quote_ticks(IID))
+    h.run(c._subscribe_order_book_deltas(MagicMock(instrument_id=IID, depth=2, book_type=BookType.L2_MBP)))
+    h.run(c._subscribe_order_book_depth(MagicMock(instrument_id=IID, depth=5, book_type=BookType.L2_MBP)))
+    h.rust.subscribe.assert_called_once_with([(1, "00700")], [FUTU_SUB_TYPE_ORDER_BOOK], True)
+    c._handle_push_order_book(book_push(levels=8))
+    quote, deltas, snapshot = h.data
+    assert isinstance(quote, QuoteTick)
+    assert isinstance(deltas, OrderBookDeltas) and len(deltas.deltas) == 5
+    assert isinstance(snapshot, OrderBookDepth10)
+    assert snapshot.bid_counts == [3] * 5 + [0] * 5
+    assert snapshot.sequence == deltas.deltas[-1].sequence == 1
+    h.run(c._unsubscribe_order_book_deltas(IID))
+    h.run(c._unsubscribe_quote_ticks(IID))
+    assert h.rust.subscribe.call_count == 1
+    h.rust.connection_generation.return_value = 2
+    h.run(c._restore_subscriptions())
+    assert h.rust.subscribe.call_count == 2
+    h.data.clear()
+    c._handle_push_order_book(book_push(levels=6))
+    assert len(h.data) == 1 and h.data[0].sequence == 2
+    h.run(c._unsubscribe_order_book_depth(IID))
+    assert h.rust.subscribe.call_count == 3
+    assert not c._active_streams
+
+
+def test_depth_rejected_subscription_does_not_block_retry(h):
+    c = h.client
+    h.rust.subscribe.side_effect = RuntimeError("no depth permission")
+    h.run(c._subscribe_order_book_depth(IID))
+    assert not c._desired_streams()
+    h.rust.subscribe.side_effect = None
+    h.run(c._subscribe_order_book_depth(IID))
+    c._handle_push_order_book(book_push(levels=12))
+    assert h.data[0].ask_counts == [2] * 10
+
+
+def test_historical_depth_does_not_return_current_book(h):
+    request = MagicMock(instrument_id=IID)
+    h.client._handle_order_book_depths = MagicMock()
+    h.run(h.client._request_order_book_depth(request))
+    h.client._handle_order_book_depths.assert_called_once_with(
+        IID, [], request.id, request.start, request.end, request.params,
+    )
+    h.rust.get_order_book.assert_not_called()
+
+
+def test_bad_bid_does_not_block_the_other_side_or_create_a_quote(h):
+    h.run(h.client._subscribe_quote_ticks(IID))
+    h.run(h.client._subscribe_order_book_depth(IID))
+    msg = book_push(levels=2)
+    msg["bids"][0]["price"] = None
+    msg["bids"][1]["price"] = float("nan")
+    h.client._handle_push_order_book(msg)
+    snapshot, = h.data
+    assert isinstance(snapshot, OrderBookDepth10)
+    assert snapshot.bid_counts == [0] * 10
+    assert snapshot.ask_counts[:2] == [2, 2]
+
+
+@pytest.mark.parametrize("h", [{"allow_synthetic_quotes": True}], indirect=True)
+def test_invalid_basic_quote_does_not_discard_rest_of_batch(h):
+    h.rust.subscribe.side_effect = [RuntimeError("no order book"), None]
+    h.run(h.client._subscribe_quote_ticks(IID))
+    quote = dict(market=1, code="00700", price_spread=0.2, volume=10)
+    h.client._handle_push_basic_qot([None, dict(quote, cur_price="N/A"), dict(quote, cur_price=345.2)])
+    tick, = h.data
+    assert str(tick.bid_price) == "345.200"

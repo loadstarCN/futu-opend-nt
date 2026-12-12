@@ -24,6 +24,9 @@ dependencies = [
     "tzdata; sys_platform == 'win32'",
 ]
 
+[project.scripts]
+futu-opend-nt = "futu_opend_nt.cli:main"
+
 [project.optional-dependencies]
 dev = [
     "maturin>=1.0,<2.0",

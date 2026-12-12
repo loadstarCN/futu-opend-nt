@@ -12,8 +12,9 @@ from nautilus_trader.core.datetime import unix_nanos_to_dt
 from nautilus_trader.data.messages import RequestBars
 from nautilus_trader.live.data_client import LiveMarketDataClient
 from nautilus_trader.model.data import Bar, BarType, DataType, OrderBookDeltas
-from nautilus_trader.model.enums import BarAggregation, BookType
+from nautilus_trader.model.enums import BarAggregation, BookType, MarketStatusAction
 from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
+from nautilus_trader.model.instruments import OptionContract
 
 from futu_opend_nt.common import (
     instrument_id_to_futu_security,
@@ -38,12 +39,16 @@ from futu_opend_nt.constants import (
 from futu_opend_nt.parsing.combo import is_spread_id
 from futu_opend_nt.parsing.instruments import parse_futu_instrument
 from futu_opend_nt.parsing.market_data import (
+    HAS_OPTION_GREEKS,
     bar_spec_duration_ns,
     bar_spec_to_futu_kl_type,
     parse_futu_bar,
     parse_futu_bars,
+    parse_futu_instrument_status,
+    parse_futu_option_greeks,
     parse_futu_quote_tick,
     parse_futu_trade_tick,
+    parse_order_book_depth,
     parse_order_book_to_quote_tick,
     parse_push_order_book,
 )
@@ -71,7 +76,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
     Quote ticks are derived from the level-1 of the order book stream
     (``SubType_OrderBook``), trade ticks from the ticker stream and bars from
     the K-line streams.  A single order book subscription is shared between
-    quote-tick and order-book consumers.
+    quote-tick, L2 delta and depth snapshot consumers. Basic quotes are
+    shared between instrument status, option Greeks and explicit fallback.
 
     Parameters
     ----------
@@ -133,8 +139,12 @@ class FutuLiveDataClient(LiveMarketDataClient):
         # Instruments whose quote ticks come from BasicQot because the order
         # book stream is not available (no depth quota, e.g. HK BMP accounts)
         self._quote_fallback_basic: set[InstrumentId] = set()
+        self._greeks_ids: set[InstrumentId] = set()
+        self._status_ids: set[InstrumentId] = set()
+        self._last_status: dict[InstrumentId, MarketStatusAction] = {}
         self._subscribed_trade_ticks: set[InstrumentId] = set()
         self._subscribed_order_books: dict[InstrumentId, int] = {}  # instrument -> depth
+        self._depth_snapshots: dict[InstrumentId, int] = {}
         self._subscribed_bars: dict[tuple[InstrumentId, int], BarType] = {}  # (instrument, kl_type)
         self._partial_bars: dict[BarType, Bar] = {}
         self._last_emitted_bar_ts: dict[BarType, int] = {}
@@ -276,7 +286,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
 
         for iid in self._subscribed_quote_ticks:
             add(iid, FUTU_SUB_TYPE_BASIC if iid in self._quote_fallback_basic else FUTU_SUB_TYPE_ORDER_BOOK)
-        for iid in self._subscribed_order_books:
+        for iid in self._greeks_ids | self._status_ids:
+            add(iid, FUTU_SUB_TYPE_BASIC)
+        for iid in self._subscribed_order_books.keys() | self._depth_snapshots.keys():
             add(iid, FUTU_SUB_TYPE_ORDER_BOOK)
         for iid in self._subscribed_trade_ticks:
             add(iid, FUTU_SUB_TYPE_TICKER)
@@ -311,14 +323,30 @@ class FutuLiveDataClient(LiveMarketDataClient):
         return self._cache.instrument(instrument_id)
 
     def _handle_push_basic_qot(self, data_list: list) -> None:
-        """Basic quote push (3005): quote-tick fallback for instruments without an order book stream."""
-        if not self._quote_fallback_basic:
+        """Route each BasicQot only to its requested consumers."""
+        if not (self._quote_fallback_basic or self._greeks_ids or self._status_ids):
             return
         ts_init = self._clock.timestamp_ns()
         for data in data_list:
+            if not isinstance(data, dict) or not data.get("code") or not data.get("market"):
+                continue
             for instrument_id in security_ids(data["market"], data["code"]):
+                if instrument_id in self._status_ids:
+                    status = parse_futu_instrument_status(data, instrument_id, ts_init, self._last_status.get(instrument_id))
+                    if status is not None:
+                        self._last_status[instrument_id] = status.action
+                        self._handle_data(status)
+                if instrument_id in self._greeks_ids:
+                    greeks = parse_futu_option_greeks(data, instrument_id, ts_init)
+                    if greeks is not None:
+                        self._handle_data(greeks)
                 if instrument_id in self._quote_fallback_basic and instrument_id in self._subscribed_quote_ticks:
-                    self._handle_data(parse_futu_quote_tick(data, instrument_id, ts_init, self._instrument_for(instrument_id)))
+                    try:
+                        tick = parse_futu_quote_tick(data, instrument_id, ts_init, self._instrument_for(instrument_id))
+                    except (ValueError, TypeError, OverflowError) as exc:
+                        self._log.warning(f"Skipped invalid BasicQot for {instrument_id}: {exc}")
+                        continue
+                    self._handle_data(tick)
 
     def _handle_push_ticker(self, data: dict) -> None:
         """Handle ticker push (proto 3011)."""
@@ -341,7 +369,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._publish_order_book(data, iid)
 
     def _publish_order_book(self, data: dict, instrument_id: InstrumentId) -> None:
-        if instrument_id not in self._subscribed_quote_ticks and instrument_id not in self._subscribed_order_books:
+        if not self._book_needed(instrument_id):
             return
         instrument = self._instrument_for(instrument_id)
         ts_init = self._clock.timestamp_ns()
@@ -352,13 +380,20 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 self._handle_data(tick)
 
         depth = self._subscribed_order_books.get(instrument_id)
+        snapshot_depth = self._depth_snapshots.get(instrument_id)
+        if depth is None and snapshot_depth is None:
+            return
+        sequence = self._book_sequence.get(instrument_id, 0) + 1
+        self._book_sequence[instrument_id] = sequence
         if depth is not None:
-            sequence = self._book_sequence.get(instrument_id, 0) + 1
-            self._book_sequence[instrument_id] = sequence
             deltas = parse_push_order_book(
                 data, instrument_id, ts_init, instrument, depth=depth, sequence=sequence,
             )
             self._handle_data(deltas)
+        if snapshot_depth is not None:
+            self._handle_data(parse_order_book_depth(
+                data, instrument_id, ts_init, instrument, depth=snapshot_depth, sequence=sequence,
+            ))
 
     def _handle_push_kl(self, data: dict) -> None:
         """Handle K-line push (proto 3007).
@@ -448,8 +483,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 self._stream_generation = generation
             if restoring and not self._wants_stream(market, code, sub_type):
                 return True  # unsubscribed while waiting
-            if not is_sub and self._wants_stream(market, code, sub_type):
-                return True  # still in use via another alias
+            if not is_sub and (key not in self._active_streams or self._wants_stream(market, code, sub_type)):
+                return True  # already released or still shared by another consumer
             if is_sub and key in self._active_streams:
                 return True
             try:
@@ -470,7 +505,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 if self._book_needed(iid):
                     return True
             elif sub_type == FUTU_SUB_TYPE_BASIC:
-                if iid in self._quote_fallback_basic:
+                if iid in self._quote_fallback_basic or iid in self._greeks_ids or iid in self._status_ids:
                     return True
             elif sub_type == FUTU_SUB_TYPE_TICKER:
                 if iid in self._subscribed_trade_ticks:
@@ -486,7 +521,46 @@ class FutuLiveDataClient(LiveMarketDataClient):
         wants_book_quotes = (
             instrument_id in self._subscribed_quote_ticks and instrument_id not in self._quote_fallback_basic
         )
-        return wants_book_quotes or instrument_id in self._subscribed_order_books
+        return wants_book_quotes or instrument_id in self._subscribed_order_books or instrument_id in self._depth_snapshots
+
+    async def _subscribe_basic(self, instrument_id: InstrumentId, consumers: set[InstrumentId]) -> bool:
+        # OpenD can push the initial snapshot before acknowledging the subscription.
+        consumers.add(instrument_id)
+        if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_BASIC, True):
+            return True
+        consumers.discard(instrument_id)
+        return False
+
+    async def _unsubscribe_basic(self, instrument_id: InstrumentId, consumers: set[InstrumentId]) -> None:
+        if instrument_id in consumers:
+            consumers.remove(instrument_id)
+            await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_BASIC, False)
+
+    async def _subscribe_option_greeks(self, command) -> None:
+        iid = getattr(command, "instrument_id", command)
+        instrument = self._instrument_for(iid)
+        if not HAS_OPTION_GREEKS:
+            self._log.warning("This NautilusTrader version has no native OptionGreeks event")
+            return
+        if instrument is not None and not isinstance(instrument, OptionContract):
+            self._log.warning(f"Option Greeks require an individual option contract: {iid}")
+        elif await self._subscribe_basic(iid, self._greeks_ids):
+            return
+        self._remove_subscription_option_greeks(iid)
+
+    async def _unsubscribe_option_greeks(self, command) -> None:
+        await self._unsubscribe_basic(getattr(command, "instrument_id", command), self._greeks_ids)
+
+    async def _subscribe_instrument_status(self, command) -> None:
+        iid = getattr(command, "instrument_id", command)
+        if not await self._subscribe_basic(iid, self._status_ids):
+            self._last_status.pop(iid, None)
+            self._remove_subscription_instrument_status(iid)
+
+    async def _unsubscribe_instrument_status(self, command) -> None:
+        iid = getattr(command, "instrument_id", command)
+        self._last_status.pop(iid, None)
+        await self._unsubscribe_basic(iid, self._status_ids)
 
     async def _subscribe_quote_ticks(self, command) -> None:
         """Subscribe to quote tick updates (level-1 of the order book stream).
@@ -496,23 +570,25 @@ class FutuLiveDataClient(LiveMarketDataClient):
         last price and spread, with a warning.
         """
         instrument_id = getattr(command, "instrument_id", command)
-        if self._book_needed(instrument_id) or await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_ORDER_BOOK, True):
-            self._quote_fallback_basic.discard(instrument_id)
-            self._subscribed_quote_ticks.add(instrument_id)
+        if instrument_id in self._subscribed_quote_ticks:
+            return
+        self._subscribed_quote_ticks.add(instrument_id)
+        if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_ORDER_BOOK, True):
             self._log.info(f"Subscribed to quote ticks for {instrument_id}")
             return
-        if is_spread_id(instrument_id):
+        if instrument_id not in self._subscribed_quote_ticks:
             return
-        if not self._config.allow_synthetic_quotes:
-            self._log.warning(f"No order book for {instrument_id}; synthetic quotes disabled")
-            return
-        if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_BASIC, True):
-            self._quote_fallback_basic.add(instrument_id)
-            self._subscribed_quote_ticks.add(instrument_id)
-            self._log.warning(
-                f"Order book stream unavailable for {instrument_id}; quote ticks are synthesised "
-                "from BasicQot (last price and spread), sizes are day volume",
-            )
+        if not is_spread_id(instrument_id):
+            if not self._config.allow_synthetic_quotes:
+                self._log.warning(f"No order book for {instrument_id}; synthetic quotes disabled")
+            elif await self._subscribe_basic(instrument_id, self._quote_fallback_basic):
+                self._log.warning(
+                    f"Order book stream unavailable for {instrument_id}; quote ticks are synthesised "
+                    "from BasicQot (last price and spread), sizes are day volume",
+                )
+                return
+        self._subscribed_quote_ticks.discard(instrument_id)
+        self._remove_subscription_quote_ticks(instrument_id)
 
     async def _subscribe_trade_ticks(self, command) -> None:
         """Subscribe to trade tick updates."""
@@ -521,25 +597,31 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._subscribed_trade_ticks.add(instrument_id)
             self._log.info(f"Subscribed to trade ticks for {instrument_id}")
 
-    async def _subscribe_order_book(self, command) -> None:
+    async def _subscribe_order_book(self, command, consumers: dict[InstrumentId, int]) -> bool:
         instrument_id = getattr(command, "instrument_id", command)
         book_type = getattr(command, "book_type", BookType.L2_MBP)
         if book_type == BookType.L3_MBO:
             self._log.error(f"Futu provides L2 (price level) books only; cannot subscribe L3_MBO for {instrument_id}")
-            return
+            return False
         depth = int(getattr(command, "depth", 0) or 0) or self._config.order_book_depth
-        already = self._book_needed(instrument_id)
-        if already or await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_ORDER_BOOK, True):
-            self._subscribed_order_books[instrument_id] = depth
-            self._log.info(f"Subscribed to order book for {instrument_id} (depth={depth})")
+        consumers[instrument_id] = depth
+        if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_ORDER_BOOK, True):
+            return True
+        consumers.pop(instrument_id, None)
+        return False
 
     async def _subscribe_order_book_deltas(self, command) -> None:
         """Subscribe to order book updates."""
-        await self._subscribe_order_book(command)
+        if not await self._subscribe_order_book(command, self._subscribed_order_books):
+            self._remove_subscription_order_book_deltas(getattr(command, "instrument_id", command))
 
-    async def _subscribe_order_book_snapshots(self, command) -> None:
-        """Subscribe to order book snapshots (served from the same delta stream)."""
-        await self._subscribe_order_book(command)
+    async def _subscribe_order_book_depth(self, command) -> None:
+        if not await self._subscribe_order_book(command, self._depth_snapshots):
+            iid = getattr(command, "instrument_id", command)
+            if hasattr(self, "_remove_subscription_order_book_depth"):
+                self._remove_subscription_order_book_depth(iid)
+            else:
+                self._remove_subscription_order_book_snapshots(iid)
 
     async def _subscribe_bars(self, command) -> None:
         """Subscribe to bar updates."""
@@ -571,20 +653,29 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._subscribed_trade_ticks.discard(instrument_id)
         await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_TICKER, False)
 
-    async def _unsubscribe_order_book(self, command) -> None:
+    async def _unsubscribe_order_book(self, command, consumers: dict[InstrumentId, int]) -> None:
         instrument_id = getattr(command, "instrument_id", command)
-        self._subscribed_order_books.pop(instrument_id, None)
-        self._book_sequence.pop(instrument_id, None)
+        consumers.pop(instrument_id, None)
+        if instrument_id not in self._subscribed_order_books and instrument_id not in self._depth_snapshots:
+            self._book_sequence.pop(instrument_id, None)
         if not self._book_needed(instrument_id):
             await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_ORDER_BOOK, False)
 
     async def _unsubscribe_order_book_deltas(self, command) -> None:
         """Unsubscribe from order book updates."""
-        await self._unsubscribe_order_book(command)
+        await self._unsubscribe_order_book(command, self._subscribed_order_books)
 
-    async def _unsubscribe_order_book_snapshots(self, command) -> None:
-        """Unsubscribe from order book snapshots."""
-        await self._unsubscribe_order_book(command)
+    async def _unsubscribe_order_book_depth(self, command) -> None:
+        await self._unsubscribe_order_book(command, self._depth_snapshots)
+
+    # Nautilus 1.222 sends depth commands to these public methods but tracks
+    # them through its snapshot subscription registry and async hooks.
+    if not hasattr(LiveMarketDataClient, "_subscribe_order_book_depth"):
+        subscribe_order_book_depth = LiveMarketDataClient.subscribe_order_book_snapshots
+        unsubscribe_order_book_depth = LiveMarketDataClient.unsubscribe_order_book_snapshots
+
+    _subscribe_order_book_snapshots = _subscribe_order_book_depth
+    _unsubscribe_order_book_snapshots = _unsubscribe_order_book_depth
 
     async def _unsubscribe_bars(self, command) -> None:
         """Unsubscribe from bar updates."""
@@ -601,6 +692,11 @@ class FutuLiveDataClient(LiveMarketDataClient):
     # ------------------------------------------------------------------
     # Requests
     # ------------------------------------------------------------------
+
+    async def _request_forward_prices(self, request) -> None:
+        # Complete the native option-chain bootstrap. OpenD does not provide
+        # forward prices here, and an option's last price is not a forward.
+        self._handle_forward_prices([], request.id, request.params)
 
     async def _request_instrument(self, request) -> None:
         """Request a single instrument definition."""
@@ -709,6 +805,11 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._handle_bars(bar_type, bars, request.id, request.start, request.end, request.params)
         except Exception as e:
             self._log.error(f"Failed to request bars for {bar_type}: {e}")
+
+    async def _request_order_book_depth(self, request) -> None:
+        """Complete historical depth requests without substituting today's book."""
+        self._log.warning("OpenD does not supply historical order book depth")
+        self._handle_order_book_depths(request.instrument_id, [], request.id, request.start, request.end, request.params)
 
     async def _request_order_book_snapshot(self, request) -> None:
         """Request a one-off order book snapshot (Qot_GetOrderBook)."""

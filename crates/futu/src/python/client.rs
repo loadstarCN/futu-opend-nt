@@ -307,19 +307,12 @@ impl PyFutuClient {
                     dict.set_item("exch_type", exch_type)?;
                 }
 
-                // Option extended data (sec_type=7)
-                if let Some(ref opt) = info.option_ex_data {
-                    dict.set_item("option_type", opt.r#type)?;
-                    dict.set_item("option_owner_market", opt.owner.market)?;
-                    dict.set_item("option_owner_code", &opt.owner.code)?;
-                    dict.set_item("strike_price", opt.strike_price)?;
-                    dict.set_item("strike_time", &opt.strike_time)?;
-                    if let Some(ts) = opt.strike_timestamp {
-                        dict.set_item("strike_timestamp", ts)?;
-                    }
+                // Option extended data
+                if let Some(opt) = &info.option_ex_data {
+                    super::quotes::add_static_option(&dict, opt)?;
                 }
 
-                // Future extended data (sec_type=8)
+                // Future extended data
                 if let Some(ref fut) = info.future_ex_data {
                     dict.set_item("last_trade_time", &fut.last_trade_time)?;
                     if let Some(ts) = fut.last_trade_timestamp {
@@ -415,7 +408,8 @@ impl PyFutuClient {
         Ok(result)
     }
 
-    /// Get basic quote data.
+    /// Get subscribed basic quotes. Option fields use the same names and
+    /// native units as 3005 pushes, including IV in percentage points.
     fn get_basic_qot(
         &self,
         py: Python<'_>,
@@ -432,22 +426,8 @@ impl PyFutuClient {
 
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
-            for qot in s2c.basic_qot_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
-                let sec = &qot.security;
-                dict.set_item("market", sec.market)?;
-                dict.set_item("code", &sec.code)?;
-                dict.set_item("name", &qot.name)?;
-                dict.set_item("cur_price", qot.cur_price)?;
-                dict.set_item("price_spread", qot.price_spread)?;
-                dict.set_item("open_price", qot.open_price)?;
-                dict.set_item("high_price", qot.high_price)?;
-                dict.set_item("low_price", qot.low_price)?;
-                dict.set_item("last_close_price", qot.last_close_price)?;
-                dict.set_item("volume", qot.volume)?;
-                dict.set_item("turnover", qot.turnover)?;
-                dict.set_item("turnover_rate", qot.turnover_rate)?;
-                dict.set_item("update_timestamp", qot.update_timestamp)?;
+            for qot in &s2c.basic_qot_list {
+                let dict = super::quotes::basic_to_dict(py, qot)?;
                 result.push(dict.into_any().unbind());
             }
         }
@@ -907,6 +887,8 @@ impl PyFutuClient {
                 dict.set_item("code", &sec.code)?;
                 dict.set_item("type", basic.r#type)?;
                 dict.set_item("is_suspend", basic.is_suspend)?;
+                dict.set_item("is_suspended", basic.is_suspend)?;
+                dict.set_item("sec_status", basic.sec_status)?;
                 dict.set_item("lot_size", basic.lot_size)?;
                 dict.set_item("cur_price", basic.cur_price)?;
                 dict.set_item("open_price", basic.open_price)?;
@@ -922,6 +904,9 @@ impl PyFutuClient {
                 dict.set_item("ask_vol", basic.ask_vol)?;
                 dict.set_item("bid_vol", basic.bid_vol)?;
                 dict.set_item("price_spread", basic.price_spread)?;
+                if let Some(opt) = &snapshot.option_ex_data {
+                    super::quotes::add_snapshot_option(&dict, opt)?;
+                }
                 result.push(dict.into_any().unbind());
             }
         }
@@ -1226,15 +1211,8 @@ impl PyFutuClient {
                     dict.set_item("exch_type", exch_type)?;
                 }
 
-                if let Some(ref opt) = info.option_ex_data {
-                    dict.set_item("option_type", opt.r#type)?;
-                    dict.set_item("option_owner_market", opt.owner.market)?;
-                    dict.set_item("option_owner_code", &opt.owner.code)?;
-                    dict.set_item("strike_price", opt.strike_price)?;
-                    dict.set_item("strike_time", &opt.strike_time)?;
-                    if let Some(ts) = opt.strike_timestamp {
-                        dict.set_item("strike_timestamp", ts)?;
-                    }
+                if let Some(opt) = &info.option_ex_data {
+                    super::quotes::add_static_option(&dict, opt)?;
                 }
 
                 if let Some(ref fut) = info.future_ex_data {
@@ -1481,6 +1459,8 @@ impl PyFutuClient {
         if let Some(s2c) = response.s2c {
             dict.set_item("total_used_quota", s2c.total_used_quota)?;
             dict.set_item("remain_quota", s2c.remain_quota)?;
+            dict.set_item("option_used_quota", s2c.option_used_quota)?;
+            dict.set_item("option_remain_quota", s2c.option_remain_quota)?;
 
             let conn_list = pyo3::types::PyList::empty_bound(py);
             for conn in &s2c.conn_sub_info_list {
@@ -1750,15 +1730,8 @@ impl PyFutuClient {
                 if let Some(exch_type) = basic.exch_type {
                     dict.set_item("exch_type", exch_type)?;
                 }
-                if let Some(ref opt) = info.option_ex_data {
-                    dict.set_item("option_type", opt.r#type)?;
-                    dict.set_item("option_owner_market", opt.owner.market)?;
-                    dict.set_item("option_owner_code", &opt.owner.code)?;
-                    dict.set_item("strike_price", opt.strike_price)?;
-                    dict.set_item("strike_time", &opt.strike_time)?;
-                    if let Some(ts) = opt.strike_timestamp {
-                        dict.set_item("strike_timestamp", ts)?;
-                    }
+                if let Some(opt) = &info.option_ex_data {
+                    super::quotes::add_static_option(&dict, opt)?;
                 }
                 if let Some(ref fut) = info.future_ex_data {
                     dict.set_item("last_trade_time", &fut.last_trade_time)?;
@@ -1854,33 +1827,18 @@ impl PyFutuClient {
                 let options = pyo3::types::PyList::empty_bound(py);
                 for item in &chain.option {
                     let d = pyo3::types::PyDict::new_bound(py);
-                    if let Some(ref call) = item.call {
-                        let cd = pyo3::types::PyDict::new_bound(py);
-                        cd.set_item("market", call.basic.security.market)?;
-                        cd.set_item("code", &call.basic.security.code)?;
-                        cd.set_item("name", &call.basic.name)?;
-                        cd.set_item("lot_size", call.basic.lot_size)?;
-                        cd.set_item("sec_type", call.basic.sec_type)?;
-                        if let Some(ref opt) = call.option_ex_data {
-                            cd.set_item("strike_price", opt.strike_price)?;
-                            cd.set_item("strike_time", &opt.strike_time)?;
-                            cd.set_item("option_type", opt.r#type)?;
+                    for (kind, leg) in [("call", &item.call), ("put", &item.put)] {
+                        let Some(info) = leg else { continue };
+                        let fields = pyo3::types::PyDict::new_bound(py);
+                        fields.set_item("market", info.basic.security.market)?;
+                        fields.set_item("code", &info.basic.security.code)?;
+                        fields.set_item("name", &info.basic.name)?;
+                        fields.set_item("lot_size", info.basic.lot_size)?;
+                        fields.set_item("sec_type", info.basic.sec_type)?;
+                        if let Some(opt) = &info.option_ex_data {
+                            super::quotes::add_static_option(&fields, opt)?;
                         }
-                        d.set_item("call", cd)?;
-                    }
-                    if let Some(ref put) = item.put {
-                        let pd = pyo3::types::PyDict::new_bound(py);
-                        pd.set_item("market", put.basic.security.market)?;
-                        pd.set_item("code", &put.basic.security.code)?;
-                        pd.set_item("name", &put.basic.name)?;
-                        pd.set_item("lot_size", put.basic.lot_size)?;
-                        pd.set_item("sec_type", put.basic.sec_type)?;
-                        if let Some(ref opt) = put.option_ex_data {
-                            pd.set_item("strike_price", opt.strike_price)?;
-                            pd.set_item("strike_time", &opt.strike_time)?;
-                            pd.set_item("option_type", opt.r#type)?;
-                        }
-                        d.set_item("put", pd)?;
+                        d.set_item(kind, fields)?;
                     }
                     options.append(d)?;
                 }

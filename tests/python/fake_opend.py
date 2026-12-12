@@ -84,7 +84,7 @@ def error_response(msg: str = "rejected") -> bytes:
     return f_varint(1, -1) + f_str(2, msg)
 
 
-def basic_qot_push(code: str = "00700", cur_price: float = 345.0, market: int = 1) -> bytes:
+def basic_qot_push(code: str = "00700", cur_price: float = 345.0, market: int = 1, *, extra: bytes = b"") -> bytes:
     security = f_varint(1, market) + f_str(2, code)
     qot = (
         f_bytes(1, security)
@@ -102,6 +102,7 @@ def basic_qot_push(code: str = "00700", cur_price: float = 345.0, market: int = 
         + f_double(13, 0.5)  # turnoverRate
         + f_double(14, 1.0)  # amplitude
         + f_double(18, 1704067200.0)  # updateTimestamp
+        + extra
     )
     return f_varint(1, 0) + f_bytes(4, f_bytes(1, qot))
 

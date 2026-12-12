@@ -1,0 +1,147 @@
+"""Read-only startup checks against an in-process TCP gateway."""
+
+from __future__ import annotations
+
+import json
+from unittest.mock import MagicMock, call
+
+import nautilus_trader
+import pytest
+
+from futu_opend_nt import __version__
+from futu_opend_nt.cli import main
+from futu_opend_nt.parsing.market_data import HAS_OPTION_GREEKS
+from tests.python.fake_opend import FakeOpenD, error_response, f_bytes, f_str, f_varint
+
+rust = pytest.importorskip("futu_opend_nt._rust")
+
+
+def _reply(payload):
+    return f_varint(1, 0) + f_bytes(4, payload)
+
+
+def _state(quote=True, trade=True):
+    return _reply(
+        b"".join(f_varint(tag, 1) for tag in range(1, 6))
+        + f_varint(6, int(quote))
+        + f_varint(7, int(trade))
+        + f_varint(8, 1090)
+        + f_varint(9, 6908)
+        + f_varint(10, 1800000000)
+        + f_str(13, "private-internal-server")
+    )
+
+
+def _account(idx, kind, *, market=2, env=0, status=0):
+    account = (
+        f_varint(1, env)
+        + f_varint(2, 56789000 + idx)
+        + f_varint(3, market)
+        + f_str(5, "private-card")
+        + f_str(8, "private-owner")
+        + f_varint(9, status)
+    )
+    if kind is not None:
+        account += f_varint(7, kind)
+    return f_bytes(1, account)
+
+
+@pytest.fixture
+def gateway():
+    server = FakeOpenD().start()
+    server.handlers[1002] = lambda _: _state()
+    server.handlers[3003] = lambda _: _reply(f_varint(2, 3) + f_varint(3, 17) + f_varint(4, 3) + f_varint(5, 0))
+    server.handlers[2001] = lambda _: _reply(
+        _account(1, 2)
+        + _account(2, 4)
+        + _account(3, 1)
+        + _account(4, None)
+        + _account(5, 2, market=1)
+        + _account(6, 2, env=1)
+        + _account(7, 2, status=1)
+    )
+    try:
+        yield server
+    finally:
+        server.stop()
+
+
+def _run(gateway, capsys, expected=0, *, as_json=True):
+    args = ["doctor", "--port", str(gateway.port), "--timeout", "2"]
+    assert main(args + ["--json"] if as_json else args) == expected
+    output = capsys.readouterr()
+    assert not output.err
+    assert "private" not in output.out
+    assert "5678900" not in output.out
+    assert [p for p, _ in gateway.received if p != 1004] == [1001, 1002, 3003, 2001]
+    return json.loads(output.out) if as_json else output.out
+
+
+def test_read_only_gateway_checks_and_counts(gateway, capsys):
+    report = _run(gateway, capsys)
+    assert report["adapter"] == __version__
+    assert report["nautilus_trader"] == nautilus_trader.__version__
+    assert report["native_option_greeks"] == HAS_OPTION_GREEKS
+    assert report["connected"] and not report["encrypted"]
+    assert report["errors"] == []
+    assert report["opend"] == {"version": 1090, "build": 6908, "quote_login": True, "trade_login": True}
+    assert report["subscriptions"] == {"used": 3, "remaining": 17, "option_used": 3, "option_remaining": 0}
+    assert report["paper_accounts"] == {"active": 5, "us": 4, "us_option_type": 2, "us_unknown_type": 1}
+
+
+@pytest.mark.parametrize("as_json", [True, False])
+def test_legacy_server_preserves_unknown_option_quota(gateway, capsys, as_json):
+    gateway.handlers[3003] = lambda _: _reply(f_varint(2, 0) + f_varint(3, 10))
+    output = _run(gateway, capsys, as_json=as_json)
+    if as_json:
+        assert output["subscriptions"]["option_remaining"] is None
+        assert output["subscriptions"]["option_used"] is None
+    else:
+        assert "unknown remaining" in output
+        assert "No orders submitted" in output
+
+
+@pytest.mark.parametrize(("proto", "error"), [(1002, "state"), (3003, "quota"), (2001, "accounts")])
+def test_diagnostic_queries_fail_independently_without_leaking_raw_errors(gateway, capsys, proto, error):
+    gateway.handlers[proto] = lambda _: error_response("private details in OpenD message")
+    output = _run(gateway, capsys, expected=1)
+    assert output["errors"] == [error]
+    assert ("opend" in output) == (proto != 1002)
+    assert ("subscriptions" in output) == (proto != 3003)
+    assert ("paper_accounts" in output) == (proto != 2001)
+
+
+def test_login_failure_is_distinct_from_connectivity(gateway, capsys):
+    gateway.handlers[1002] = lambda _: _state(False, False)
+    result = _run(gateway, capsys, expected=1)
+    assert result["connected"]
+    assert result["errors"] == ["quote_login", "trade_login"]
+
+
+@pytest.mark.parametrize("failure", ["connect", "timeout", "encryption"])
+def test_disconnect_and_redaction_on_early_failure(monkeypatch, capsys, failure):
+    client = MagicMock()
+    client.is_encrypted.return_value = False
+    if failure != "encryption":
+        client.connect.side_effect = RuntimeError("private " + ("timed out" if failure == "timeout" else "invalid key"))
+    monkeypatch.setattr(rust, "PyFutuClient", lambda: client)
+    assert main(["doctor", "--rsa-key-path", "private-key.pem", "--json"]) == 1
+    out = capsys.readouterr()
+    assert "private" not in out.out + out.err
+    assert json.loads(out.out)["errors"] == [failure]
+    client.connect.assert_called_once_with(
+        "127.0.0.1", 11111, "futu_opend_nt_doctor", 100, rsa_key_path="private-key.pem", request_timeout_secs=5
+    )
+    assert client.method_calls[1:] == (
+        [call.is_encrypted(), call.disconnect()] if failure == "encryption" else [call.disconnect()]
+    )
+
+
+@pytest.mark.parametrize("args", [["--port", "0"], ["--port", "65536"], ["--timeout", "-1"]])
+def test_invalid_options_do_not_connect(args, monkeypatch):
+    factory = MagicMock()
+    monkeypatch.setattr(rust, "PyFutuClient", factory)
+    with pytest.raises(SystemExit) as exit_info:
+        main(["doctor", *args])
+    assert exit_info.value.code == 2
+    factory.assert_not_called()

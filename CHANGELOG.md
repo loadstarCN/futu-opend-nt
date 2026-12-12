@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Migration reminder** The former `nautilus-futu` distribution has been removed from PyPI. Install `futu-opend-nt`, use `futu_opend_nt` imports and refresh dependency locks. See the [migration guide](https://github.com/loadstarCN/futu-opend-nt#迁移说明).
+- Preserve OpenD option statistics on basic quotes, pushes and snapshots. Route native Greeks and instrument status events, share BasicQot subscriptions, and support cached option chains on compatible NautilusTrader builds.
+- Preserve the requested US venue and option metadata. Expose expiry dates and pass optional chain filters through to OpenD.
+- Add the read-only `futu-opend-nt doctor` command with redacted login, subscription quota and paper account checks. Bound connection and handshake waits.
+- Release shared streams once during concurrent unsubscribe. Align bid/ask precision for quotes received before the instrument is cached.
+- Publish native ten-level book snapshots with per-level order counts on NautilusTrader 1.222 and 1.231. Quote, depth and L2 delta subscriptions share the same OpenD order book.
+
 ## 0.7.0 (2026-12-12)
 
 - Add native 2–4 leg US option spreads for simulated accounts using OpenD protocol 2227 (#1). Load the constituent contracts and submit one DAY limit order per spread.

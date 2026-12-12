@@ -4,7 +4,11 @@
 >
 > 本项目独立维护，与 Nautech Systems Pty Ltd 及 NautilusTrader 项目均无隶属或关联关系，也未获得双方的背书或支持。
 
-**更名提示** 自 0.6.0 起，原 `nautilus-futu` 更名为 `futu-opend-nt`。已有用户请参阅[迁移说明](#迁移说明)。
+> **项目已更名 · Project renamed**
+>
+> 原 `nautilus-futu` 仓库和 PyPI 包现统一使用 [`futu-opend-nt`](https://pypi.org/project/futu-opend-nt/)。旧包已从 PyPI 移除，已安装的副本不会自动迁移。请更新依赖、锁文件和导入路径，详见[迁移说明](#迁移说明)。
+>
+> The same project continues as **futu-opend-nt**. The old PyPI package has been removed. Install with `python -m pip install -U futu-opend-nt`, replace `nautilus_futu` imports with `futu_opend_nt`, and refresh your lockfile. Keep `nautilus_trader` imports unchanged.
 
 Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) — 通过富途 OpenD 网关接入港股、美股、沪深港通等市场的量化交易适配器。
 
@@ -51,11 +55,33 @@ pip install .
 
 ### 迁移说明
 
-1. 将依赖文件中的 `nautilus-futu` 改为 `futu-opend-nt`，从 PyPI 首发版本 `0.6.1` 开始更新版本约束和锁文件。
-2. 将代码和配置中的 `nautilus_futu` 替换为 `futu_opend_nt`，例如 `from futu_opend_nt.config import FutuDataClientConfig`。保留 `nautilus_trader` 的导入路径。
-3. 在新环境中安装并验证策略。若复用原环境，确认迁移成功且没有其他项目依赖旧包后，再运行 `python -m pip uninstall nautilus-futu`。
+为便于区分独立适配器和 NautilusTrader 官方项目，我们从 `0.6.0` 起更名。新名称在 PyPI 上的首个版本为 `0.6.1`。代码、提交历史和 Issue 仍在[同一仓库](https://github.com/loadstarCN/futu-opend-nt)维护。[GitHub 会保留原有 Star 并重定向旧链接](https://docs.github.com/en/repositories/creating-and-managing-repositories/renaming-a-repository)，只收藏过仓库的用户无需操作。
 
-已有 Git 克隆可运行 `git remote set-url origin https://github.com/loadstarCN/futu-opend-nt.git` 更新远端地址。
+| 使用位置 | 旧名称 | 新名称 |
+|---|---|---|
+| GitHub | `loadstarCN/nautilus-futu` | `loadstarCN/futu-opend-nt` |
+| PyPI、依赖文件 | `nautilus-futu` | `futu-opend-nt` |
+| Python 导入、配置中的模块路径 | `nautilus_futu` | `futu_opend_nt` |
+
+**已安装旧包的用户** 请先修改 `requirements.txt` 或 `pyproject.toml`，重新生成锁文件，并更新 CI 和容器构建中的安装命令。保留 `nautilus_trader` 导入和 `FUTU` 客户端标识。可在新虚拟环境中验证安装，无需启动 OpenD。
+
+```bash
+python -m pip install -U futu-opend-nt
+python -c "import futu_opend_nt; from futu_opend_nt.config import FutuDataClientConfig; print(futu_opend_nt.__version__)"
+```
+
+如果复用原环境，验证迁移成功并确认其他项目不再依赖旧包后，可运行 `python -m pip uninstall nautilus-futu`。后续更新请始终使用新包名。
+
+**已有 Git 克隆的用户** 无需重新克隆。先用 `git remote -v` 确认指向本仓库的远端名。若为 `origin`，按现有协议选择一条命令。若 `origin` 指向自己的 fork，请只更新指向本仓库的远端（通常是 `upstream`）。
+
+```bash
+# HTTPS
+git remote set-url origin https://github.com/loadstarCN/futu-opend-nt.git
+# SSH
+git remote set-url origin git@github.com:loadstarCN/futu-opend-nt.git
+```
+
+如需接收[新版本通知](https://docs.github.com/en/subscriptions-and-notifications/get-started/configuring-notifications)，可在 [GitHub 仓库](https://github.com/loadstarCN/futu-opend-nt)选择 **Watch → Custom → Releases**。迁移遇到问题时，欢迎到 [Issues](https://github.com/loadstarCN/futu-opend-nt/issues) 反馈，请先隐去账号和密钥等敏感信息。
 
 ## 快速上手
 
@@ -172,12 +198,62 @@ msg = client.poll_push(channel, 1000)                     # 断线时抛 Connect
 client.disconnect()
 ```
 
+## 行情与连接诊断（尚未发布）
+
+本节使用当前源码，PyPI 的 `0.7.0` 尚未包含这些更新。
+
+### 只读检查
+
+```bash
+futu-opend-nt doctor
+futu-opend-nt doctor --host 127.0.0.1 --port 11111 --timeout 5 --json
+```
+
+命令检查 Python、适配器、NautilusTrader 和 OpenD 版本，显示加密状态、行情与交易登录状态、[订阅额度](https://openapi.futunn.com/futu-api-doc/quote/query-subscription.html)和活跃模拟账户数量。不会解锁、下单或订阅行情。仅按账户类型统计美股期权账户，组合单权限仍需单独核实。旧网关缺少的期权额度显示为 `unknown`（JSON 为 `null`），与剩余额度为 0 区分。
+
+使用加密连接时传入 `--rsa-key-path`。如果未协商成功，诊断会在查询账户之前退出。`--timeout` 分别限制 TCP 连接、握手和每次请求的应答等待时间，单位为秒。检查通过返回 0，查询或登录失败返回 1，参数错误返回 2。
+
+### 十档盘口
+
+在策略中调用 `self.subscribe_order_book_depth(instrument_id, depth=10)`，通过 `on_order_book_depth` 接收 `OrderBookDepth10`。盘口按实际权限返回，缺失档位使用空委托填充。每档的委托笔数来自 OpenD。同一证券的一档报价、十档快照和 L2 增量共用一次盘口订阅。OpenD 不提供历史十档回放，历史深度请求返回空列表。
+
+### 期权合约发现与订阅
+
+已连接的 `FutuInstrumentProvider` 可以单独查询到期日，也可以按调用方指定的日期加载[期权链](https://openapi.futunn.com/futu-api-doc/quote/get-option-chain.html)。加载合约不会订阅行情。
+
+```python
+from nautilus_trader.model.identifiers import InstrumentId
+
+underlying = InstrumentId.from_str("AAPL.NASDAQ")
+dates = await provider.get_option_expirations_async(underlying)
+contracts = await provider.load_option_chain_async(underlying, begin, end)  # YYYY-MM-DD
+```
+
+`option_type`、`condition` 和 `index_option_type` 可通过 `load_option_chain_async` 或 `filters["option_chains"]` 的各项传入，枚举值直接交给 OpenD。合约保留请求的交易所，`contract.info` 包含网关提供的交割周期、结算方式等字段。在节点启动时用 `InstrumentProviderConfig` 加载所需合约，确保它们已进入 NautilusTrader 缓存。
+
+在支持原生期权事件的 NautilusTrader 上（已验证 `1.231.0`），可在策略中选择订阅单个合约的 `self.subscribe_option_greeks(contract.id)`，或按缓存中的合约构造固定行权价的期权链。
+
+```python
+from nautilus_trader.core import nautilus_pyo3 as p
+
+series = p.OptionSeriesId(
+    str(contract.id.venue), contract.underlying,
+    str(contract.get_settlement_currency()), contract.expiration_ns,
+)
+strikes = p.StrikeRange.fixed([p.Price.from_str(str(contract.strike_price))])
+self.subscribe_option_chain(series, strike_range=strikes)
+```
+
+- 单合约事件交给 `on_option_greeks`，期权链切片由 NautilusTrader 组装并交给 `on_option_chain`。省略 `strike_range` 会订阅该系列全部已缓存合约，请先检查额度。适配器不推算远期价格或平值行权价。
+- `get_basic_qot`、基础行情推送和 `get_security_snapshot` 均保留[富途原始字段单位](https://openapi.futunn.com/futu-api-doc/quote/get-stock-quote.html)。`option_implied_volatility=23.5` 表示 23.5%，转换为 `OptionGreeks.mark_iv=0.235`。五个 Greeks 原值透传，缺项或非有限数时跳过该事件。买卖隐波和标的价格留空。最新成交时间只对应最新价，Greeks 使用接收时间。NautilusTrader `1.222.0` 可读取原始字段，无原生期权链事件。
+- `self.subscribe_instrument_status(contract.id)` 与 Greeks 共用基础行情。停牌、解除停牌和过期按 OpenD 的明确状态推送，解除停牌不推断市场已开盘。一档报价仍使用独立的盘口订阅，默认不合成报价。
+
 ## 配置说明
 
 | 配置项 | 说明 |
 |--------|------|
 | `rsa_key_path` | 与 OpenD 共用的 RSA 私钥（PEM），设置后握手 RSA 加密、后续 AES 加密 |
-| `request_timeout` | 单个请求等待 OpenD 应答的秒数，默认 15 |
+| `request_timeout` | TCP 连接、握手及单个请求各自等待的秒数，默认 15 |
 | `reconnect` / `reconnect_interval` | 断线自动重连及间隔 |
 | `handle_revised_bars` | 为 True 时把未完成 K 线的每次更新以 `is_revision=True` 推送 |
 | `order_book_depth` | 盘口档位上限（港股/美股 10，A 股 5） |

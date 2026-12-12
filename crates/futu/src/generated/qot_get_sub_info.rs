@@ -15,6 +15,10 @@ pub struct S2c {
     pub total_used_quota: i32,
     #[prost(int32, required, tag = "3")]
     pub remain_quota: i32,
+    #[prost(int32, optional, tag = "4")]
+    pub option_used_quota: ::core::option::Option<i32>,
+    #[prost(int32, optional, tag = "5")]
+    pub option_remain_quota: ::core::option::Option<i32>,
 }
 
 #[derive(Clone, PartialEq, ::prost::Message)]

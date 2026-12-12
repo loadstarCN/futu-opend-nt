@@ -8,13 +8,14 @@ from math import isfinite
 from typing import Any
 
 from nautilus_trader.model.enums import AssetClass, OptionKind
-from nautilus_trader.model.identifiers import InstrumentId, Symbol
+from nautilus_trader.model.identifiers import InstrumentId, Symbol, Venue
 from nautilus_trader.model.instruments import Equity, FuturesContract, OptionContract
 from nautilus_trader.model.objects import Currency, Price, Quantity
 
 from futu_opend_nt.common import futu_security_to_instrument_id, security_ids
 from futu_opend_nt.constants import (
     FUTU_OPTION_TYPE_CALL,
+    FUTU_OPTION_TYPE_PUT,
     FUTU_QOT_MARKET_HK,
     FUTU_QOT_MARKET_HK_FUTURE,
     FUTU_QOT_MARKET_TO_CURRENCY,
@@ -42,6 +43,14 @@ _MARKET_PRECISION: dict[int, int] = {
     31: 3,  # SG
 }
 _DEFAULT_PRECISION = 3
+_OPTION_METADATA = (
+    "option_owner_market",
+    "index_option_type",
+    "expiration_cycle",
+    "option_standard_type",
+    "option_settlement_mode",
+    "is_suspended",
+)
 
 # HKEX Second Schedule, parts A (phase 2, 2026-08-03), D and E.
 # Each price is the INCLUSIVE upper bound, in the security's quotation currency.
@@ -215,7 +224,7 @@ def _parse_futu_option(
     return OptionContract(
         instrument_id=instrument_id,
         raw_symbol=Symbol(code),
-        asset_class=AssetClass.EQUITY,
+        asset_class=AssetClass.INDEX if static_info.get("index_option_type") in (1, 2) else AssetClass.EQUITY,
         currency=currency,
         price_precision=precision,
         price_increment=Price.from_str(increment),
@@ -228,6 +237,7 @@ def _parse_futu_option(
         expiration_ns=expiration_ns,
         ts_event=ts_init,
         ts_init=ts_init,
+        info={key: static_info[key] for key in _OPTION_METADATA if static_info.get(key) is not None},
     )
 
 
@@ -272,11 +282,14 @@ def parse_option_chain(
     owner_market: int,
     owner_code: str,
     ts_init: int = 0,
+    *,
+    venue: Venue | None = None,
 ) -> list[OptionContract]:
     """Convert ``PyFutuClient.get_option_chain`` output into ``OptionContract`` objects.
 
     Each chain item has ``strike_time``/``strike_timestamp`` and an
-    ``option_list`` of ``{"call": {...}, "put": {...}}`` dicts.
+    ``option_list`` of ``{"call": {...}, "put": {...}}`` dicts. Use the
+    requested venue to disambiguate US series which share an OpenD market.
     """
     contracts: list[OptionContract] = []
     for expiry in chain:
@@ -285,17 +298,22 @@ def parse_option_chain(
         for item in expiry.get("option_list", []):
             for leg in ("call", "put"):
                 info = item.get(leg)
-                if not info:
+                if not info or not info.get("code") or info.get("strike_price") is None:
                     continue
                 static = dict(info)
-                static.setdefault("strike_time", strike_time)
-                if strike_timestamp:
-                    static.setdefault("strike_timestamp", strike_timestamp)
+                static.setdefault("market", owner_market)
+                static["strike_time"] = static.get("strike_time") or strike_time
+                static["strike_timestamp"] = static.get("strike_timestamp") or strike_timestamp
                 static.setdefault("option_owner_code", owner_code)
                 static.setdefault("option_owner_market", owner_market)
-                static.setdefault("option_type", FUTU_OPTION_TYPE_CALL if leg == "call" else 2)
+                if (static["option_owner_market"], static["option_owner_code"]) != (owner_market, owner_code):
+                    continue
+                kind = FUTU_OPTION_TYPE_CALL if leg == "call" else FUTU_OPTION_TYPE_PUT
+                if static.setdefault("option_type", kind) != kind:
+                    continue
                 static["sec_type"] = FUTU_SEC_TYPE_DRVT
-                parsed = parse_futu_instrument(static, ts_init)
+                requested_id = InstrumentId(Symbol(static["code"]), venue) if venue is not None else None
+                parsed = parse_futu_instrument(static, ts_init, requested_id=requested_id)
                 if isinstance(parsed, OptionContract):
                     contracts.append(parsed)
     return contracts

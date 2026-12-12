@@ -5,13 +5,17 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from nautilus_trader.core.data import Data
+from nautilus_trader.model import data as nt_data
 from nautilus_trader.model.data import (
     Bar,
     BarSpecification,
     BarType,
     BookOrder,
+    InstrumentStatus,
     OrderBookDelta,
     OrderBookDeltas,
+    OrderBookDepth10,
     QuoteTick,
     TradeTick,
 )
@@ -19,6 +23,7 @@ from nautilus_trader.model.enums import (
     AggressorSide,
     BarAggregation,
     BookAction,
+    MarketStatusAction,
     OrderSide,
     PriceType,
     RecordFlag,
@@ -45,6 +50,19 @@ from futu_opend_nt.constants import (
 # NautilusTrader's maximum fixed-point precision (standard precision build).
 MAX_PRECISION = 9
 
+# The native event and subscription API are optional on older Nautilus builds.
+_OPTION_GREEKS = getattr(nt_data, "OptionGreeks", None)
+HAS_OPTION_GREEKS = _OPTION_GREEKS is not None
+
+# Qot_Common.SecurityStatus. Only explicit terminal conditions retire a series
+# member, never a temporary suspension or the end of a trading session.
+_TERMINAL_STATUSES = {
+    10: "Called",
+    11: "Past last trading date",
+    12: "Expired",
+    13: "Delisted",
+}
+
 _MINUTE_STEP_TO_KL_TYPE: dict[int, int] = {
     1: FUTU_KL_TYPE_1MIN,
     5: FUTU_KL_TYPE_5MIN,
@@ -52,6 +70,72 @@ _MINUTE_STEP_TO_KL_TYPE: dict[int, int] = {
     30: FUTU_KL_TYPE_30MIN,
     60: FUTU_KL_TYPE_60MIN,
 }
+
+
+def _finite_number(value: Any) -> bool:
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def _nonnegative_number(value: Any) -> float | None:
+    if _finite_number(value) and value >= 0:
+        return float(value)
+    return None
+
+
+def parse_futu_option_greeks(data: dict, instrument_id: InstrumentId, ts_init: int) -> Data | None:
+    """Convert a BasicQot or snapshot to native Greeks when all five are present.
+
+    OpenD timestamps the last price, not its option statistics. Use receipt
+    time and keep the broker's Greeks unchanged. IV is in percentage points.
+    """
+    if _OPTION_GREEKS is None:
+        return None
+    values = [data.get(key) for key in ("option_delta", "option_gamma", "option_vega", "option_theta", "option_rho")]
+    if not all(map(_finite_number, values)):
+        return None
+    iv = _nonnegative_number(data.get("option_implied_volatility"))
+    return _OPTION_GREEKS(
+        instrument_id,
+        *values,
+        mark_iv=iv / 100 if iv is not None else None,
+        bid_iv=None,
+        ask_iv=None,
+        underlying_price=None,
+        open_interest=_nonnegative_number(data.get("option_open_interest")),
+        ts_event=ts_init,
+        ts_init=ts_init,
+    )
+
+
+def parse_futu_instrument_status(
+    data: dict,
+    instrument_id: InstrumentId,
+    ts_init: int,
+    previous: MarketStatusAction | None = None,
+) -> InstrumentStatus | None:
+    """Publish explicit changes to tradability without guessing session hours."""
+    status = data.get("sec_status")
+    if status in _TERMINAL_STATUSES:
+        action = MarketStatusAction.NOT_AVAILABLE_FOR_TRADING
+        reason = _TERMINAL_STATUSES[status]
+    elif status == 9 or data.get("is_suspended") is True:
+        action = MarketStatusAction.SUSPEND
+        reason = "Suspended"
+    elif status == 1 and previous == MarketStatusAction.SUSPEND:
+        action = MarketStatusAction.NONE
+        reason = "Suspension lifted"
+    else:
+        return None
+    if action == previous:
+        return None
+    return InstrumentStatus(
+        instrument_id=instrument_id,
+        action=action,
+        ts_event=ts_init,
+        ts_init=ts_init,
+        reason=reason,
+        is_trading=None if action == MarketStatusAction.NONE else False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -96,7 +180,7 @@ def make_qty(value: float | None, instrument: Instrument | None = None) -> Quant
 
 def seconds_to_ns(seconds: float | None, default: int) -> int:
     """Convert a Futu epoch-seconds timestamp to nanoseconds, or ``default``."""
-    if seconds is None or seconds <= 0:
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
         return default
     return int(round(seconds * 1_000_000_000))
 
@@ -175,6 +259,41 @@ def bar_spec_duration_ns(spec: BarSpecification) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _quote_tick(
+    instrument_id: InstrumentId,
+    instrument: Instrument | None,
+    bid: float,
+    ask: float,
+    bid_vol: float,
+    ask_vol: float,
+    ts_event: int,
+    ts_init: int,
+) -> QuoteTick:
+    # Nautilus requires identical precision on both sides. A price such as
+    # 2.50 arrives as 2.5, so inferring each side independently loses scale.
+    if instrument is None:
+        price_precision = max(infer_precision(bid), infer_precision(ask))
+        size_precision = max(infer_precision(bid_vol), infer_precision(ask_vol))
+        bid_price = Price(bid, price_precision)
+        ask_price = Price(ask, price_precision)
+        bid_size = Quantity(abs(bid_vol), size_precision)
+        ask_size = Quantity(abs(ask_vol), size_precision)
+    else:
+        bid_price = make_price(bid, instrument)
+        ask_price = make_price(ask, instrument)
+        bid_size = make_qty(bid_vol, instrument)
+        ask_size = make_qty(ask_vol, instrument)
+    return QuoteTick(
+        instrument_id=instrument_id,
+        bid_price=bid_price,
+        ask_price=ask_price,
+        bid_size=bid_size,
+        ask_size=ask_size,
+        ts_event=ts_event,
+        ts_init=ts_init,
+    )
+
+
 def parse_futu_quote_tick(
     data: dict[str, Any],
     instrument_id: InstrumentId,
@@ -192,31 +311,28 @@ def parse_futu_quote_tick(
     bid = data.get("bid_price")
     ask = data.get("ask_price")
     if bid and ask:
-        bid_price = make_price(bid, instrument)
-        ask_price = make_price(ask, instrument)
-        bid_size = make_qty(data.get("bid_vol") or 0, instrument)
-        ask_size = make_qty(data.get("ask_vol") or 0, instrument)
+        bid_vol = data.get("bid_vol") or 0
+        ask_vol = data.get("ask_vol") or 0
     else:
-        cur_price = float(data.get("cur_price") or 0)
+        bid = float(data.get("cur_price") or 0)
         spread = float(data.get("price_spread") or 0)
         precision = (
             instrument.price_precision
             if instrument is not None
-            else max(infer_precision(cur_price), infer_precision(spread))
+            else max(infer_precision(bid), infer_precision(spread))
         )
-        bid_price = make_price(round(cur_price, precision), instrument)
-        ask_price = make_price(round(cur_price + spread, precision), instrument)
-        bid_size = make_qty(data.get("volume") or 0, instrument)
-        ask_size = bid_size
+        ask = round(bid + spread, precision)
+        bid_vol = ask_vol = data.get("volume") or 0
+    return _quote_tick(instrument_id, instrument, bid, ask, bid_vol, ask_vol, ts_event, ts_init)
 
-    return QuoteTick(
-        instrument_id=instrument_id,
-        bid_price=bid_price,
-        ask_price=ask_price,
-        bid_size=bid_size,
-        ask_size=ask_size,
-        ts_event=ts_event,
-        ts_init=ts_init,
+
+def _book_timestamp(data: dict, ts_init: int) -> int:
+    return seconds_to_ns(
+        max(
+            float(data.get("svr_recv_time_bid_timestamp") or 0),
+            float(data.get("svr_recv_time_ask_timestamp") or 0),
+        ),
+        ts_init,
     )
 
 
@@ -236,21 +352,12 @@ def parse_order_book_to_quote_tick(
         return None
     best_bid = bids[0]
     best_ask = asks[0]
-    ts_event = seconds_to_ns(
-        max(
-            float(data.get("svr_recv_time_bid_timestamp") or 0),
-            float(data.get("svr_recv_time_ask_timestamp") or 0),
-        ),
-        ts_init,
-    )
-    return QuoteTick(
-        instrument_id=instrument_id,
-        bid_price=make_price(best_bid["price"], instrument),
-        ask_price=make_price(best_ask["price"], instrument),
-        bid_size=make_qty(best_bid.get("volume") or 0, instrument),
-        ask_size=make_qty(best_ask.get("volume") or 0, instrument),
-        ts_event=ts_event,
-        ts_init=ts_init,
+    if not _finite_number(best_bid.get("price")) or not _finite_number(best_ask.get("price")):
+        return None
+    ts_event = _book_timestamp(data, ts_init)
+    return _quote_tick(
+        instrument_id, instrument, best_bid["price"], best_ask["price"],
+        best_bid.get("volume") or 0, best_ask.get("volume") or 0, ts_event, ts_init,
     )
 
 
@@ -351,6 +458,54 @@ def parse_futu_bars(
 # ---------------------------------------------------------------------------
 
 
+def _book_order(level: dict, side: OrderSide, instrument: Instrument | None) -> BookOrder | None:
+    volume = level.get("volume") or 0
+    if not _finite_number(volume) or volume <= 0 or not _finite_number(level.get("price")):
+        return None
+    return BookOrder(
+        side=side,
+        price=make_price(level["price"], instrument),
+        size=make_qty(volume, instrument),
+        order_id=0,
+    )
+
+
+def parse_order_book_depth(
+    data: dict[str, Any],
+    instrument_id: InstrumentId,
+    ts_init: int,
+    instrument: Instrument | None = None,
+    depth: int = 10,
+    sequence: int = 0,
+) -> OrderBookDepth10:
+    """Retain actual per-level counts and pad missing levels with Nautilus null orders."""
+    def levels(key: str, side: OrderSide) -> tuple[list[BookOrder], list[int]]:
+        orders = []
+        counts = []
+        for level in (data.get(key) or [])[: min(10, depth) if depth > 0 else 10]:
+            order = _book_order(level, side, instrument)
+            if order is not None:
+                orders.append(order)
+                counts.append(max(0, level.get("order_count") or 0))
+        orders.extend([nt_data.NULL_ORDER] * (10 - len(orders)))
+        counts.extend([0] * (10 - len(counts)))
+        return orders, counts
+
+    bids, bid_counts = levels("bids", OrderSide.BUY)
+    asks, ask_counts = levels("asks", OrderSide.SELL)
+    return OrderBookDepth10(
+        instrument_id=instrument_id,
+        bids=bids,
+        asks=asks,
+        bid_counts=bid_counts,
+        ask_counts=ask_counts,
+        flags=RecordFlag.F_SNAPSHOT | RecordFlag.F_LAST,
+        sequence=sequence,
+        ts_event=_book_timestamp(data, ts_init),
+        ts_init=ts_init,
+    )
+
+
 def parse_push_order_book(
     data: dict[str, Any],
     instrument_id: InstrumentId,
@@ -366,13 +521,7 @@ def parse_push_order_book(
     ``F_LAST`` so the book applies the batch atomically; ``depth`` (>0)
     truncates each side.
     """
-    ts_event = seconds_to_ns(
-        max(
-            float(data.get("svr_recv_time_bid_timestamp") or 0),
-            float(data.get("svr_recv_time_ask_timestamp") or 0),
-        ),
-        ts_init,
-    )
+    ts_event = _book_timestamp(data, ts_init)
     bids = data.get("bids") or []
     asks = data.get("asks") or []
     if depth and depth > 0:
@@ -400,15 +549,9 @@ def parse_push_order_book(
 
     for side, levels in ((OrderSide.BUY, bids), (OrderSide.SELL, asks)):
         for level in levels:
-            volume = level.get("volume") or 0
-            if volume <= 0:
+            order = _book_order(level, side, instrument)
+            if order is None:
                 continue
-            order = BookOrder(
-                side=side,
-                price=make_price(level["price"], instrument),
-                size=make_qty(volume, instrument),
-                order_id=0,
-            )
             deltas.append(
                 OrderBookDelta(
                     instrument_id=instrument_id,

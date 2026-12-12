@@ -37,22 +37,7 @@ fn decode_basic_qot(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
 
     let list = PyList::empty_bound(py);
     for qot in &s2c.basic_qot_list {
-        let dict = PyDict::new_bound(py);
-        dict.set_item("market", qot.security.market)?;
-        dict.set_item("code", &qot.security.code)?;
-        dict.set_item("name", &qot.name)?;
-        dict.set_item("is_suspended", qot.is_suspended)?;
-        dict.set_item("cur_price", qot.cur_price)?;
-        dict.set_item("price_spread", qot.price_spread)?;
-        dict.set_item("volume", qot.volume)?;
-        dict.set_item("high_price", qot.high_price)?;
-        dict.set_item("open_price", qot.open_price)?;
-        dict.set_item("low_price", qot.low_price)?;
-        dict.set_item("last_close_price", qot.last_close_price)?;
-        dict.set_item("turnover", qot.turnover)?;
-        dict.set_item("turnover_rate", qot.turnover_rate)?;
-        dict.set_item("amplitude", qot.amplitude)?;
-        dict.set_item("update_timestamp", qot.update_timestamp)?;
+        let dict = super::quotes::basic_to_dict(py, qot)?;
         list.append(dict)?;
     }
     Ok(list.into_any().unbind())
