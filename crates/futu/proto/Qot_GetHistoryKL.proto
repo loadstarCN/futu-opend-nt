@@ -1,4 +1,5 @@
 syntax = "proto2";
+// Local name retained for compatibility. The client uses Qot_RequestHistoryKL (3103).
 package Qot_GetHistoryKL;
 option java_package = "com.futu.openapi.pb";
 option go_package = "github.com/futuopen/ftapi4go/pb/qotgethistorykl";
@@ -15,14 +16,16 @@ message C2S
 	required string endTime = 5; //结束时间字符串
 	optional int32 maxAckKLNum = 6; //最多返回多少根K线，如果未指定表示不限制
 	optional int64 needKLFieldsFlag = 7; //指定返回K线结构体特定某几项数据，KLFields枚举值或组合，如果未指定返回全部字段
+	// 分页请求的key。如果请求时服务器因为数据量太大只返回了部分数据，那么s2c会返回nextReqKey，
+	// 此时用该key再次请求后面的数据
+	optional bytes nextReqKey = 8;
 }
 
 message S2C
 {
 	required Qot_Common.Security security = 1;
 	repeated Qot_Common.KLine klList = 2; //K线数据
-	optional string nextKLTime = 3; //如请求不指定maxAckKLNum值，则不会返回该字段，该字段表示超过指定限制的下一K线时间字符串
-	optional double nextKLTimestamp = 4; //时间戳，如请求不指定maxAckKLNum值，则不会返回该字段，该字段表示超过指定限制的下一K线时间戳
+	optional bytes nextReqKey = 3; //分页请求的key，用于翻页的凭证
 }
 
 message Request

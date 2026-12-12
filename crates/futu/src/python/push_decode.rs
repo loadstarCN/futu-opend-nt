@@ -162,7 +162,16 @@ fn decode_trd_order(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     dict.set_item("trd_env", s2c.header.trd_env)?;
     dict.set_item("acc_id", s2c.header.acc_id)?;
 
-    let o = &s2c.order;
+    dict.set_item("trd_market", s2c.header.trd_market)?;
+    dict.set_item("order", order_to_dict(py, &s2c.order)?)?;
+    Ok(dict.into_any().unbind())
+}
+
+/// Use exactly the same fields for live pushes, open orders and history.
+pub(super) fn order_to_dict<'py>(
+    py: Python<'py>,
+    o: &crate::generated::trd_common::Order,
+) -> PyResult<Bound<'py, PyDict>> {
     let order_dict = PyDict::new_bound(py);
     order_dict.set_item("trd_side", o.trd_side)?;
     order_dict.set_item("order_type", o.order_type)?;
@@ -187,8 +196,22 @@ fn decode_trd_order(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {
     order_dict.set_item("trail_value", o.trail_value)?;
     order_dict.set_item("trail_spread", o.trail_spread)?;
     order_dict.set_item("currency", o.currency)?;
-    dict.set_item("order", order_dict)?;
-    Ok(dict.into_any().unbind())
+    order_dict.set_item("create_time", &o.create_time)?;
+    order_dict.set_item("update_time", &o.update_time)?;
+    order_dict.set_item("trd_market", o.trd_market)?;
+    order_dict.set_item("strategy_type", o.strategy_type)?;
+    let legs = PyList::empty_bound(py);
+    for leg in &o.combo_legs {
+        let entry = PyDict::new_bound(py);
+        entry.set_item("market", leg.security.market)?;
+        entry.set_item("code", &leg.security.code)?;
+        entry.set_item("trd_side", leg.side)?;
+        entry.set_item("qty_ratio", leg.qty_ratio)?;
+        entry.set_item("position_id", leg.position_id)?;
+        legs.append(entry)?;
+    }
+    order_dict.set_item("combo_legs", legs)?;
+    Ok(order_dict)
 }
 
 fn decode_trd_fill(py: Python<'_>, body: &[u8]) -> PyResult<PyObject> {

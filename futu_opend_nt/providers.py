@@ -8,10 +8,11 @@ from typing import Any
 from nautilus_trader.common.providers import InstrumentProvider
 from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.model.identifiers import InstrumentId, Venue
-from nautilus_trader.model.instruments import Instrument
+from nautilus_trader.model.instruments import Instrument, OptionContract
 
 from futu_opend_nt.common import instrument_id_to_futu_security
 from futu_opend_nt.constants import VENUE_TO_FUTU_MARKET
+from futu_opend_nt.parsing.combo import is_spread_id, make_option_spread, spread_legs
 from futu_opend_nt.parsing.instruments import parse_futu_instrument, parse_option_chain
 
 # OpenD accepts at most this many securities per Qot_GetStaticInfo request.
@@ -101,10 +102,29 @@ class FutuInstrumentProvider(InstrumentProvider):
     ) -> None:
         """Load instruments by their IDs (batched into single OpenD requests)."""
         requested: dict[tuple[int, str], set[InstrumentId]] = {}
+        spreads: dict[InstrumentId, list[InstrumentId]] = {}
         for iid in instrument_ids:
-            requested.setdefault(instrument_id_to_futu_security(iid), set()).add(iid)
+            ids = [iid]
+            if is_spread_id(iid):
+                try:
+                    ids = [leg for leg, _ in spread_legs(iid)]
+                except ValueError as exc:
+                    self._log.warning(f"Cannot load {iid}: {exc}")
+                    continue
+                spreads[iid] = ids
+            for leg in ids:
+                requested.setdefault(instrument_id_to_futu_security(leg), set()).add(leg)
         loaded = await self.load_securities_async(list(requested), requested=requested)
         found = {inst.id for inst in loaded}
+        options = {inst.id: inst for inst in loaded if isinstance(inst, OptionContract)}
+        for iid, ids in spreads.items():
+            try:
+                spread = make_option_spread(iid, [options[leg] for leg in ids if leg in options])
+            except ValueError as exc:
+                self._log.warning(f"Cannot load {iid}: {exc}")
+                continue
+            self.add(spread)
+            found.add(iid)
         for instrument_id in instrument_ids:
             if instrument_id not in found:
                 self._log.warning(f"Instrument not found on Futu: {instrument_id}")

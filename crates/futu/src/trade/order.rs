@@ -5,6 +5,19 @@ use super::account::TradeError;
 const PROTO_TRD_PLACE_ORDER: u32 = 2202;
 const PROTO_TRD_MODIFY_ORDER: u32 = 2205;
 
+/// Combo orders only return the opaque server ID. Preserve numeric IDs for
+/// callers using the original single-security API.
+pub enum OrderId {
+    Numeric(u64),
+    Extended(String),
+}
+
+impl From<u64> for OrderId {
+    fn from(value: u64) -> Self {
+        Self::Numeric(value)
+    }
+}
+
 /// Place a new order.
 #[allow(clippy::too_many_arguments)]
 pub async fn place_order(
@@ -85,7 +98,7 @@ pub async fn modify_order(
     trd_env: i32,
     acc_id: u64,
     trd_market: i32,
-    order_id: u64,
+    order_id: impl Into<OrderId>,
     modify_order_op: i32,
     qty: Option<f64>,
     price: Option<f64>,
@@ -95,6 +108,27 @@ pub async fn modify_order(
     trail_value: Option<f64>,
     trail_spread: Option<f64>,
 ) -> Result<crate::generated::trd_modify_order::Response, TradeError> {
+    let (order_id, order_id_ex) = match order_id.into() {
+        OrderId::Numeric(id) => (id, None),
+        OrderId::Extended(id) => {
+            use crate::generated::trd_common::{ModifyOrderOp, TrdEnv, TrdMarket};
+            if trd_env != TrdEnv::Simulate as i32 || trd_market != TrdMarket::Us as i32 {
+                return Err(TradeError::InvalidOrder("extended order IDs require US simulation"));
+            }
+            if acc_id == 0 || id.is_empty() || id == "0" || id.chars().any(char::is_whitespace) {
+                return Err(TradeError::InvalidOrder("missing account or extended order ID"));
+            }
+            if !matches!(ModifyOrderOp::try_from(modify_order_op), Ok(ModifyOrderOp::Normal | ModifyOrderOp::Cancel))
+                || qty.is_some_and(|q| !q.is_finite() || q <= 0.0 || q.fract() != 0.0)
+                || price.is_some_and(|p| !p.is_finite())
+                || aux_price.is_some() || trail_type.is_some() || trail_value.is_some() || trail_spread.is_some()
+            {
+                return Err(TradeError::InvalidOrder("invalid combo modification"));
+            }
+            // Field 3 is still required by proto2, even when using field 16.
+            (0, Some(id))
+        }
+    };
     let header = crate::generated::trd_common::TrdHeader {
         trd_env,
         acc_id,
@@ -110,6 +144,7 @@ pub async fn modify_order(
         },
         header,
         order_id,
+        order_id_ex,
         modify_order_op,
         qty,
         price,

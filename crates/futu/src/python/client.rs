@@ -3,13 +3,25 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use pyo3::prelude::*;
-use pyo3::exceptions::{PyConnectionError, PyRuntimeError};
+use pyo3::exceptions::{PyConnectionError, PyRuntimeError, PyValueError};
 use parking_lot::Mutex as SyncMutex;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::config::FutuConfig;
 use crate::client::FutuClient;
+use crate::trade::order::OrderId;
+
+fn submit_error(error: crate::trade::TradeError) -> PyErr {
+    use crate::trade::TradeError;
+    let message = format!("Place order failed: {}", error);
+    match error {
+        TradeError::InvalidOrder(_) => PyValueError::new_err(message),
+        TradeError::Server { .. } => PyRuntimeError::new_err(message),
+        // The request may have arrived even when no usable reply did.
+        TradeError::Connection(_) | TradeError::Decode(_) => PyConnectionError::new_err(message),
+    }
+}
 
 type PushMessage = (u32, Vec<u8>);
 type PushSender = mpsc::UnboundedSender<PushMessage>;
@@ -613,14 +625,7 @@ impl PyFutuClient {
                     aux_price, trail_type, trail_value, trail_spread,
                 ).await
             })
-        }).map_err(|e| {
-            let message = format!("Place order failed: {}", e);
-            match e {
-                crate::trade::TradeError::Server { .. } => PyRuntimeError::new_err(message),
-                // The request may have arrived even when no usable reply did.
-                _ => PyConnectionError::new_err(message),
-            }
-        })?;
+        }).map_err(submit_error)?;
 
         let dict = pyo3::types::PyDict::new_bound(py);
         if let Some(s2c) = response.s2c {
@@ -630,7 +635,35 @@ impl PyFutuClient {
         Ok(dict.into_any().unbind())
     }
 
-    /// Modify an order.
+    /// Place one US simulated DAY limit combo. Legs are (QotMarket, code, side, ratio).
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (trd_env, acc_id, trd_market, legs, qty, price, remark=None))]
+    fn place_combo_order(
+        &self,
+        py: Python<'_>,
+        trd_env: i32,
+        acc_id: u64,
+        trd_market: i32,
+        legs: Vec<crate::trade::combo::ComboLegInput>,
+        qty: f64,
+        price: f64,
+        remark: Option<String>,
+    ) -> PyResult<PyObject> {
+        let client = self.get_client()?;
+        let header = crate::generated::trd_common::TrdHeader { trd_env, acc_id, trd_market };
+        let response = py.allow_threads(|| {
+            self.runtime.block_on(crate::trade::combo::place_combo_order(
+                &client, header, legs, qty, price, remark,
+            ))
+        }).map_err(submit_error)?;
+        let dict = pyo3::types::PyDict::new_bound(py);
+        if let Some(s2c) = response.s2c {
+            dict.set_item("order_id_ex", s2c.order_id_ex)?;
+        }
+        Ok(dict.into_any().unbind())
+    }
+
+    /// Modify an order. A string is a US simulation orderIDEx even if entirely numeric.
     #[allow(clippy::too_many_arguments)]
     /// modify_op: 1=Normal (change qty/price), 2=Cancel, 3=Disable, 4=Enable, 5=Delete.
     /// aux_price / trail_*: new trigger / trailing parameters for conditional orders.
@@ -642,7 +675,7 @@ impl PyFutuClient {
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
-        order_id: u64,
+        order_id: &Bound<'_, PyAny>,
         modify_op: i32,
         qty: Option<f64>,
         price: Option<f64>,
@@ -651,6 +684,11 @@ impl PyFutuClient {
         trail_value: Option<f64>,
         trail_spread: Option<f64>,
     ) -> PyResult<()> {
+        let order_id = if order_id.is_instance_of::<pyo3::types::PyString>() {
+            OrderId::Extended(order_id.extract()?)
+        } else {
+            OrderId::Numeric(order_id.extract()?)
+        };
         let client = self.get_client()?;
         let client = &*client;
 
@@ -661,8 +699,11 @@ impl PyFutuClient {
                     order_id, modify_op, qty, price, None,
                     aux_price, trail_type, trail_value, trail_spread,
                 ).await
-            }).map_err(|e| e.to_string())
-        }).map_err(|e| PyRuntimeError::new_err(format!("Modify order failed: {}", e)))?;
+            })
+        }).map_err(|e| match e {
+            crate::trade::TradeError::InvalidOrder(reason) => PyValueError::new_err(reason),
+            _ => PyRuntimeError::new_err(format!("Modify order failed: {}", e)),
+        })?;
 
         Ok(())
     }
@@ -687,33 +728,8 @@ impl PyFutuClient {
 
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
-            for order in s2c.order_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
-                dict.set_item("trd_side", order.trd_side)?;
-                dict.set_item("order_type", order.order_type)?;
-                dict.set_item("order_status", order.order_status)?;
-                dict.set_item("order_id", order.order_id)?;
-                dict.set_item("order_id_ex", &order.order_id_ex)?;
-                dict.set_item("code", &order.code)?;
-                dict.set_item("name", &order.name)?;
-                dict.set_item("qty", order.qty)?;
-                dict.set_item("price", order.price)?;
-                dict.set_item("create_time", &order.create_time)?;
-                dict.set_item("update_time", &order.update_time)?;
-                dict.set_item("fill_qty", order.fill_qty)?;
-                dict.set_item("fill_avg_price", order.fill_avg_price)?;
-                dict.set_item("sec_market", order.sec_market)?;
-                dict.set_item("create_timestamp", order.create_timestamp)?;
-                dict.set_item("update_timestamp", order.update_timestamp)?;
-                dict.set_item("time_in_force", order.time_in_force)?;
-                dict.set_item("remark", &order.remark)?;
-                dict.set_item("last_err_msg", &order.last_err_msg)?;
-                dict.set_item("fill_outside_rth", order.fill_outside_rth)?;
-                dict.set_item("aux_price", order.aux_price)?;
-                dict.set_item("trail_type", order.trail_type)?;
-                dict.set_item("trail_value", order.trail_value)?;
-                dict.set_item("trail_spread", order.trail_spread)?;
-                dict.set_item("currency", order.currency)?;
+            for order in &s2c.order_list {
+                let dict = super::push_decode::order_to_dict(py, order)?;
                 result.push(dict.into_any().unbind());
             }
         }
@@ -1261,32 +1277,8 @@ impl PyFutuClient {
 
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
-            for order in s2c.order_list {
-                let dict = pyo3::types::PyDict::new_bound(py);
-                dict.set_item("trd_side", order.trd_side)?;
-                dict.set_item("order_type", order.order_type)?;
-                dict.set_item("order_status", order.order_status)?;
-                dict.set_item("order_id", order.order_id)?;
-                dict.set_item("order_id_ex", &order.order_id_ex)?;
-                dict.set_item("code", &order.code)?;
-                dict.set_item("name", &order.name)?;
-                dict.set_item("qty", order.qty)?;
-                dict.set_item("price", order.price)?;
-                dict.set_item("create_time", &order.create_time)?;
-                dict.set_item("update_time", &order.update_time)?;
-                dict.set_item("fill_qty", order.fill_qty)?;
-                dict.set_item("fill_avg_price", order.fill_avg_price)?;
-                dict.set_item("sec_market", order.sec_market)?;
-                dict.set_item("create_timestamp", order.create_timestamp)?;
-                dict.set_item("update_timestamp", order.update_timestamp)?;
-                dict.set_item("time_in_force", order.time_in_force)?;
-                dict.set_item("remark", &order.remark)?;
-                dict.set_item("fill_outside_rth", order.fill_outside_rth)?;
-                dict.set_item("aux_price", order.aux_price)?;
-                dict.set_item("trail_type", order.trail_type)?;
-                dict.set_item("trail_value", order.trail_value)?;
-                dict.set_item("trail_spread", order.trail_spread)?;
-                dict.set_item("currency", order.currency)?;
+            for order in &s2c.order_list {
+                let dict = super::push_decode::order_to_dict(py, order)?;
                 result.push(dict.into_any().unbind());
             }
         }

@@ -35,6 +35,7 @@ from futu_opend_nt.constants import (
     FUTU_SUB_TYPE_TICKER,
     FUTU_VENUE,
 )
+from futu_opend_nt.parsing.combo import is_spread_id
 from futu_opend_nt.parsing.instruments import parse_futu_instrument
 from futu_opend_nt.parsing.market_data import (
     bar_spec_duration_ns,
@@ -425,9 +426,19 @@ class FutuLiveDataClient(LiveMarketDataClient):
     # Subscriptions
     # ------------------------------------------------------------------
 
+    def _supports_market_data(self, instrument_id: InstrumentId) -> bool:
+        if not is_spread_id(instrument_id):
+            return True
+        self._log.warning(f"No direct market data for {instrument_id}. Request the individual option legs.")
+        return False
+
     async def _futu_subscribe(
         self, instrument_id: InstrumentId, sub_type: int, is_sub: bool, *, restoring: bool = False,
     ) -> bool:
+        if is_sub and not self._supports_market_data(instrument_id):
+            return False
+        if not is_sub and is_spread_id(instrument_id):
+            return False
         market, code = instrument_id_to_futu_security(instrument_id)
         key = (market, code, sub_type)
         async with self._stream_lock:
@@ -489,6 +500,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._quote_fallback_basic.discard(instrument_id)
             self._subscribed_quote_ticks.add(instrument_id)
             self._log.info(f"Subscribed to quote ticks for {instrument_id}")
+            return
+        if is_spread_id(instrument_id):
             return
         if not self._config.allow_synthetic_quotes:
             self._log.warning(f"No order book for {instrument_id}; synthetic quotes disabled")
@@ -592,8 +605,16 @@ class FutuLiveDataClient(LiveMarketDataClient):
     async def _request_instrument(self, request) -> None:
         """Request a single instrument definition."""
         instrument_id = request.instrument_id
-        market, code = instrument_id_to_futu_security(instrument_id)
         try:
+            if is_spread_id(instrument_id):
+                await self._instrument_provider.load_async(instrument_id)
+                spread = self._instrument_provider.find(instrument_id)
+                if spread is not None:
+                    for leg_id, _ in spread.legs():
+                        self._handle_data(self._instrument_provider.find(leg_id))
+                    self._handle_instrument(spread, request.id, request.start, request.end, request.params)
+                return
+            market, code = instrument_id_to_futu_security(instrument_id)
             static_info_list = await asyncio.to_thread(self._client.get_static_info, [(market, code)])
             if not static_info_list:
                 self._log.warning(f"No static info returned for {instrument_id}")
@@ -619,6 +640,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
     async def _request_quote_ticks(self, request) -> None:
         """Request the current quote (security snapshot with real bid/ask)."""
         instrument_id = request.instrument_id
+        if not self._supports_market_data(instrument_id):
+            self._handle_quote_ticks(instrument_id, [], request.id, request.start, request.end, request.params)
+            return
         market, code = instrument_id_to_futu_security(instrument_id)
         try:
             result = await asyncio.to_thread(self._client.get_security_snapshot, [(market, code)])
@@ -635,6 +659,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
     async def _request_trade_ticks(self, request) -> None:
         """Request recent trade ticks (requires an active ticker subscription on OpenD)."""
         instrument_id = request.instrument_id
+        if not self._supports_market_data(instrument_id):
+            self._handle_trade_ticks(instrument_id, [], request.id, request.start, request.end, request.params)
+            return
         limit = request.limit
         market, code = instrument_id_to_futu_security(instrument_id)
         max_ret = limit if limit and limit > 0 else 100
@@ -652,6 +679,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
         """Request historical bars (paginated on the Rust side)."""
         bar_type = request.bar_type
         instrument_id = bar_type.instrument_id
+        if not self._supports_market_data(instrument_id):
+            self._handle_bars(bar_type, [], request.id, request.start, request.end, request.params)
+            return
         market, code = instrument_id_to_futu_security(instrument_id)
         kl_type = bar_spec_to_futu_kl_type(bar_type.spec)
         if kl_type is None:
@@ -683,6 +713,10 @@ class FutuLiveDataClient(LiveMarketDataClient):
     async def _request_order_book_snapshot(self, request) -> None:
         """Request a one-off order book snapshot (Qot_GetOrderBook)."""
         instrument_id = request.instrument_id
+        data_type = DataType(OrderBookDeltas, metadata={"instrument_id": instrument_id})
+        if not self._supports_market_data(instrument_id):
+            self._handle_data_response(data_type, [], request.id, request.start, request.end, request.params)
+            return
         market, code = instrument_id_to_futu_security(instrument_id)
         depth = int(getattr(request, "limit", 0) or 0) or self._config.order_book_depth
         try:
@@ -690,7 +724,6 @@ class FutuLiveDataClient(LiveMarketDataClient):
             ts_init = self._clock.timestamp_ns()
             instrument = self._instrument_for(instrument_id)
             deltas = parse_push_order_book(data, instrument_id, ts_init, instrument, depth=depth)
-            data_type = DataType(OrderBookDeltas, metadata={"instrument_id": instrument_id})
             self._handle_data_response(data_type, deltas, request.id, request.start, request.end, request.params)
         except Exception as e:
             self._log.error(f"Failed to request order book snapshot for {instrument_id}: {e}")

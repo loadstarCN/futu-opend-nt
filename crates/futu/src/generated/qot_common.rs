@@ -9,6 +9,20 @@ pub struct Security {
     #[prost(string, required, tag = "2")]
     pub code: ::prost::alloc::string::String,
 }
+/// Combo orders use QotMarket here, not TrdMarket (OpenD 10.9).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ComboLeg {
+    #[prost(message, required, tag = "1")]
+    pub security: Security,
+    #[prost(int32, optional, tag = "2")]
+    pub side: ::core::option::Option<i32>,
+    #[prost(double, optional, tag = "3")]
+    pub qty_ratio: ::core::option::Option<f64>,
+    #[prost(uint64, optional, tag = "4")]
+    pub position_id: ::core::option::Option<u64>,
+    #[prost(int32, optional, tag = "5")]
+    pub pred_side: ::core::option::Option<i32>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct KLine {
     /// 时间戳字符串

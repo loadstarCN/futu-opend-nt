@@ -100,6 +100,21 @@ def kl_push(ts, close, kl_type=FUTU_KL_TYPE_1MIN, volume=10):
 
 
 class TestSubscriptions:
+    def test_spread_id_never_reaches_a_single_security_endpoint(self, h):
+        iid = InstrumentId.from_str("(1)AAPL270115C195000___((1))AAPL270115C200000.NASDAQ")
+        bar_type = BarType(iid, BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST), AggregationSource.EXTERNAL)
+        request = MagicMock(instrument_id=iid, bar_type=bar_type)
+        for stream in ("quote_ticks", "trade_ticks", "order_book_deltas", "bars"):
+            h.run(getattr(h.client, f"_subscribe_{stream}")(request))
+            h.run(getattr(h.client, f"_unsubscribe_{stream}")(request))
+        assert not h.client._active_streams
+        for kind in ("quote_ticks", "trade_ticks", "bars", "order_book_snapshot"):
+            handler = MagicMock()
+            setattr(h.client, "_handle_" + ("data_response" if kind == "order_book_snapshot" else kind), handler)
+            h.run(getattr(h.client, f"_request_{kind}")(request))
+            assert handler.call_args.args[1] == []
+        assert not h.rust.method_calls
+
     def test_quote_ticks_subscribe_order_book_stream(self, h):
         h.run(h.client._subscribe_quote_ticks(IID))
         h.rust.subscribe.assert_called_once_with([(1, "00700")], [FUTU_SUB_TYPE_ORDER_BOOK], True)

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 (2026-12-12)
+
+- Add native 2–4 leg US option spreads for simulated accounts using OpenD protocol 2227 (#1). Load the constituent contracts and submit one DAY limit order per spread.
+- Use extended order IDs for combo queries, pushes, changes and cancellations. Preserve signed net prices and deduplicate cumulative simulated fills. Request market data on the individual contracts.
+- Use the cached venue ID for changes and cancellations before the first order push. Ignore late modification replies after the order has been filled.
+- Combo execution has been tested against a local protocol server. The sell-side net price convention still needs confirmation on an OpenD simulation account.
+- Keep an early order push authoritative when a later acknowledgment conflicts. Reject conflicting venue ID mappings.
+- Align the checked-in order book and historical bar pagination schemas with the existing Rust bindings so they can be regenerated.
+
 ## 0.6.1 (2026-12-12)
 
 - Derive simulated executions from cumulative order updates. Buffer early real fills and deduplicate only after successful emission.

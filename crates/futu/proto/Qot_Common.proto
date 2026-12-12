@@ -571,6 +571,16 @@ message Security
 	required string code = 2; //股票代码
 }
 
+// Combo orders use QotMarket here, not TrdMarket (OpenD 10.9).
+message ComboLeg
+{
+    required Security security = 1;
+    optional int32 side = 2;
+    optional double qtyRatio = 3;
+    optional uint64 positionID = 4;
+    optional int32 predSide = 5;
+}
+
 message KLine
 {
 	required string time = 1; //时间戳字符串
@@ -766,7 +776,7 @@ message OrderBook
 {
 	required double price = 1; //委托价格
 	required int64 volume = 2; //委托数量
-	required int32 orederCount = 3; //委托订单个数
+	required int32 orderCount = 3; //委托订单个数
 	repeated OrderBookDetail detailList = 4; //订单信息，SF行情特有
 }
 

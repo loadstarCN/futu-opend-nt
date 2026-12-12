@@ -85,6 +85,7 @@ from futu_opend_nt.constants import (
     FUTU_TRD_SIDE_SELL_SHORT,
     VENUE_TO_FUTU_MARKET,
 )
+from futu_opend_nt.parsing.combo import combo_candidates, is_combo_row, normalize_combo
 from futu_opend_nt.parsing.market_data import make_price, make_qty, seconds_to_ns
 
 logger = logging.getLogger(__name__)
@@ -365,6 +366,18 @@ def _trigger_fields(order: dict[str, Any], instrument: Instrument | None) -> dic
     return fields
 
 
+def venue_id_value(key: int | str | None) -> str | None:
+    """Reject placeholders and IDs that cannot round-trip through modify/cancel."""
+    if not key or str(key) == "0" or any(c.isspace() for c in str(key)):
+        return None
+    return str(key)
+
+
+def order_row_id(row: dict) -> str | None:
+    """OpenD's combo response has only orderIDEx."""
+    return venue_id_value(row.get("order_id_ex") if is_combo_row(row) else row.get("order_id"))
+
+
 def parse_futu_order_to_report(
     order: dict[str, Any],
     account_id: AccountId,
@@ -390,10 +403,18 @@ def parse_futu_order_to_report(
     -------
     OrderStatusReport
     """
-    code = order["code"]
-    sec_market = order.get("sec_market")
-    market = sec_market_to_qot_market(sec_market)
-    instrument_id = instrument_id or (instrument.id if instrument is not None else futu_security_to_instrument_id(market, code))
+    venue_id = order_row_id(order)
+    if venue_id is None:
+        raise ValueError("Missing venue order ID")
+    instrument_id = instrument_id or (instrument.id if instrument is not None else None)
+    combo = is_combo_row(order)
+    if combo:
+        side = combo_candidates(order).get(instrument_id) if instrument_id is not None else None
+        if side is None:
+            raise ValueError("Combination report requires a matching spread ID")
+        order = normalize_combo(order, side)
+    elif instrument_id is None:
+        instrument_id = futu_security_to_instrument_id(sec_market_to_qot_market(order.get("sec_market")), order["code"])
 
     order_side = futu_trd_side_to_nautilus(order["trd_side"])
     order_type = futu_order_type_to_nautilus(order["order_type"])
@@ -402,8 +423,10 @@ def parse_futu_order_to_report(
 
     qty = make_qty(order["qty"], instrument)
     filled_qty = make_qty(order.get("fill_qty") or 0.0, instrument)
-    price = make_price(order["price"], instrument) if order.get("price") else None
-    avg_px = Decimal(str(order.get("fill_avg_price") or 0)) if order.get("fill_avg_price") else None
+    limit = order.get("price")
+    avg = order.get("fill_avg_price")
+    price = make_price(limit, instrument) if limit or (combo and limit is not None) else None
+    avg_px = Decimal(str(avg)) if avg or (combo and filled_qty > 0 and avg is not None) else None
 
     ts_accepted = seconds_to_ns(order.get("create_timestamp"), 0)
     ts_last = seconds_to_ns(order.get("update_timestamp"), ts_accepted)
@@ -418,7 +441,7 @@ def parse_futu_order_to_report(
         account_id=account_id,
         instrument_id=instrument_id,
         client_order_id=client_order_id_from_remark(order.get("remark")),
-        venue_order_id=VenueOrderId(str(order["order_id"])),
+        venue_order_id=VenueOrderId(venue_id),
         order_side=order_side,
         order_type=order_type,
         time_in_force=time_in_force,

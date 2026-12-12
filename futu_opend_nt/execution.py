@@ -25,6 +25,8 @@ from nautilus_trader.model.enums import (
     OmsType,
     OrderSide,
     OrderStatus,
+    OrderType,
+    TimeInForce,
 )
 from nautilus_trader.model.identifiers import (
     AccountId,
@@ -33,6 +35,7 @@ from nautilus_trader.model.identifiers import (
     TradeId,
     VenueOrderId,
 )
+from nautilus_trader.model.instruments import OptionSpread
 from nautilus_trader.model.objects import AccountBalance, Currency, MarginBalance, Money
 from nautilus_trader.model.orders import Order
 
@@ -55,15 +58,28 @@ from futu_opend_nt.constants import (
     FUTU_PROTO_NOTIFY,
     FUTU_PROTO_TRD_FILL,
     FUTU_PROTO_TRD_ORDER,
+    FUTU_SIM_ACC_TYPE_OPTION,
+    FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION,
     FUTU_TRD_ENV_REAL,
     FUTU_TRD_ENV_SIMULATE,
     FUTU_TRD_MARKET_CN,
     FUTU_TRD_MARKET_HKCC,
     FUTU_TRD_MARKET_TO_CURRENCY,
     FUTU_TRD_MARKET_TO_FUTU_CURRENCY,
+    FUTU_TRD_MARKET_US,
     FUTU_VENUE,
     VENUE_TO_FUTU_TRD_MARKET,
     VENUE_TO_FUTU_TRD_SEC_MARKET,
+)
+from futu_opend_nt.parsing.combo import (
+    combo_candidates,
+    combo_legs,
+    combo_ratios,
+    is_combo_row,
+    is_spread_id,
+    net_price,
+    normalize_combo,
+    validate_contracts,
 )
 from futu_opend_nt.parsing.instruments import parse_futu_instrument
 from futu_opend_nt.parsing.market_data import make_price, make_qty, seconds_to_ns
@@ -72,11 +88,13 @@ from futu_opend_nt.parsing.orders import (
     client_order_id_from_remark,
     futu_order_status_to_nautilus,
     futu_trd_side_to_nautilus,
+    order_row_id,
     parse_futu_fill_to_report,
     parse_futu_order_to_report,
     parse_futu_position_to_report,
     qot_market_to_currency,
     sec_market_to_qot_market,
+    venue_id_value,
 )
 
 _EXEC_PUSH_PROTOS = [FUTU_PROTO_TRD_ORDER, FUTU_PROTO_TRD_FILL]
@@ -240,6 +258,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._trd_env = config.trd_env
         self._trd_market = config.trd_market
         self._trd_market_auth_list: list[int] = []
+        self._sim_acc_type: int | None = None
 
         self._push_task: asyncio.Task | None = None
         self._account_refresh_task: asyncio.Task | None = None
@@ -366,6 +385,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             raise RuntimeError(f"Account type mismatch for {self.account_id_str}, check account_type")
         self._acc_id = acc["acc_id"]
         self._trd_market_auth_list = list(acc["trd_market_auth_list"])
+        self._sim_acc_type = acc.get("sim_acc_type")
         self._log.info(f"Authorized markets: {self._trd_market_auth_list}")
 
     async def _unlock_if_configured(self) -> None:
@@ -400,6 +420,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._recovering = False
         self._restored_generation = -1
         self._trd_market_auth_list = []
+        self._sim_acc_type = None
         if not self._acquired:
             return
         self._acquired = False
@@ -579,12 +600,35 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     @staticmethod
     def _matches_order(order: Order, row: dict) -> bool:
         """Never bind a remark from another symbol, market or side to a local order."""
+        if is_combo_row(row):
+            return combo_candidates(row).get(order.instrument_id) == order.side
+        if is_spread_id(order.instrument_id):
+            return False
         market = row.get("sec_market")
+        side = row.get("trd_side")
+        if side is None:
+            return False
+        try:
+            matched_side = futu_trd_side_to_nautilus(side)
+        except ValueError:
+            return False
         return (
             row.get("code") == order.instrument_id.symbol.value
             and (market is None or market == VENUE_TO_FUTU_TRD_SEC_MARKET.get(order.instrument_id.venue))
-            and futu_trd_side_to_nautilus(row.get("trd_side")) == order.side
+            and matched_side == order.side
         )
+
+    def _index_venue_id(self, order: Order, venue_id: VenueOrderId) -> bool:
+        """An early push and a later acknowledgment must agree in both directions."""
+        cid = order.client_order_id
+        existing = self._cache.venue_order_id(cid)
+        indexed = self._cache.client_order_id(venue_id)
+        if existing not in (None, venue_id) or indexed not in (None, cid):
+            self._log.error(f"Conflicting order mapping for {cid} -> {venue_id}, already bound to {existing} / {indexed}")
+            return False
+        if indexed is None:
+            self._cache.add_venue_order_id(cid, venue_id)
+        return True
 
     def _resolve_order(self, order_id: Any, row: dict) -> Order | None:
         venue_id = VenueOrderId(str(order_id))
@@ -595,13 +639,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         order = self._cache.order(client_id)
         if order is None or not self._matches_order(order, row):
             return None
-        if indexed is None:
-            existing = self._cache.venue_order_id(client_id)
-            if existing is not None and existing != venue_id:
-                self._log.error(f"Conflicting venue IDs for {client_id}: {existing} and {venue_id}")
-                return None
-            self._cache.add_venue_order_id(client_id, venue_id)
-        return order
+        return order if self._index_venue_id(order, venue_id) else None
 
     def _handle_push_order(self, data: dict) -> None:
         """Handle order update push (proto 2208)."""
@@ -617,9 +655,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if order_status_int is None:
                 self._log.warning("Push order missing 'order_status'")
                 return
-            order_id = order_data.get("order_id")
+            is_combo = is_combo_row(order_data)
+            if is_combo and (self._trd_env != FUTU_TRD_ENV_SIMULATE or data.get("trd_market") not in (None, FUTU_TRD_MARKET_US)):
+                return
+            order_id = order_row_id(order_data)
             if order_id is None:
-                self._log.warning("Push order missing 'order_id'")
+                self._log.warning("Push order missing venue order ID")
                 return
 
             order = self._resolve_order(order_id, order_data)
@@ -627,7 +668,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 self._log.debug(f"Order push for unknown/external order_id={order_id} ignored")
                 return
 
-            venue_order_id = VenueOrderId(str(order_id))
+            if is_combo:
+                order_data = normalize_combo(order_data, order.side)
+            venue_order_id = VenueOrderId(order_id)
             nt_status = futu_order_status_to_nautilus(order_status_int)
             instrument_id = order.instrument_id
             instrument = self._instrument_for(instrument_id)
@@ -689,7 +732,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             return
 
         new_qty = make_qty(order_data.get("qty"), instrument)
-        new_price = make_price(order_data["price"], instrument) if order_data.get("price") else None
+        price = order_data.get("price")
+        new_price = make_price(price, instrument) if price or (is_combo_row(order_data) and price is not None) else None
         new_trigger = make_price(order_data["aux_price"], instrument) if order_data.get("aux_price") else None
         current_price = order.price if order.has_price else None
         current_trigger = order.trigger_price if order.has_trigger_price else None
@@ -715,7 +759,14 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if order.is_closed:
             return
         qty = Decimal(str(update["fill_qty"]))
-        avg = Decimal(str(update.get("fill_avg_price") or 0))
+        if update.get("fill_avg_price") is None:
+            self._log.warning(f"Missing cumulative fill price for {venue_id}")
+            return
+        avg = Decimal(str(update["fill_avg_price"]))
+        is_combo = is_combo_row(update)
+        if not qty.is_finite() or not avg.is_finite() or (is_combo and qty != qty.to_integral_value()):
+            self._log.warning(f"Invalid cumulative execution for {venue_id}")
+            return
         key = venue_id.value
         prev_qty, prev_value = self._sim_totals.get(key, (Decimal(0), Decimal(0)))
         # Reconciliation may have populated the cache while disconnected.
@@ -725,13 +776,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             prev_value = cached_qty * Decimal(str(order.avg_px))
         if qty <= prev_qty:
             return
-        if qty > order.quantity.as_decimal() or avg <= 0:
+        if qty > order.quantity.as_decimal() or (not is_combo and avg <= 0):
             self._log.warning(f"Unusable cumulative execution for {key}: qty={qty}, avg={avg}")
             return
         delta = qty - prev_qty
         value = qty * avg
         price = (value - prev_value) / delta
-        if price <= 0:
+        if not is_combo and price <= 0:
             self._log.warning(f"Invalid incremental execution price for {key}")
             return
         self._emit_fill(order, venue_id, f"SIM-{key}-{qty.normalize():f}", float(delta), float(price), ts)
@@ -749,7 +800,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         )
         last_qty = make_qty(qty, instrument)
         last_px = make_price(price, instrument)
-        if last_qty <= 0 or last_px <= 0:
+        if last_qty <= 0 or (last_px <= 0 and not isinstance(instrument, OptionSpread)):
             raise ValueError(f"Invalid quantity or price in fill {fill_id}")
         self._accept_once(order, venue_id, ts)
         self.generate_order_filled(
@@ -844,8 +895,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     async def _place_order(self, order: Order) -> None:
         instrument_id = order.instrument_id
-        _, code = instrument_id_to_futu_security(instrument_id)
-        sec_market = VENUE_TO_FUTU_TRD_SEC_MARKET.get(instrument_id.venue)
+        spread = self._instrument_for(instrument_id)
+        is_combo = is_spread_id(instrument_id) or isinstance(spread, OptionSpread)
 
         self.generate_order_submitted(
             strategy_id=order.strategy_id,
@@ -863,6 +914,25 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             params = build_futu_order_params(order, self._config.fill_outside_rth)
             if client_order_id_from_remark(params["remark"]) != order.client_order_id:
                 raise ValueError("Client order ID must fit the 64-byte remark and contain no whitespace")
+            if is_combo:
+                if self._trd_env != FUTU_TRD_ENV_SIMULATE or trd_market != FUTU_TRD_MARKET_US:
+                    raise ValueError("Option spreads require a US simulated account")
+                if self._sim_acc_type not in (None, 0, FUTU_SIM_ACC_TYPE_OPTION, FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION):
+                    raise ValueError("Select an option or stock-and-option simulation account")
+                if not isinstance(spread, OptionSpread):
+                    raise ValueError("Load the OptionSpread before submitting a combo")
+                contracts = [self._instrument_for(leg) for leg, _ in spread.legs()]
+                validate_contracts(instrument_id, contracts)
+                if spread.underlying != contracts[0].underlying or spread.multiplier != contracts[0].multiplier:
+                    raise ValueError("Spread underlying or multiplier does not match its legs")
+                if order.order_type != OrderType.LIMIT or order.time_in_force != TimeInForce.DAY:
+                    raise ValueError("Option spreads require LIMIT and DAY")
+                if order.is_reduce_only or order.is_quote_quantity or params["fill_outside_rth"]:
+                    raise ValueError("Option spreads do not support reduce-only, quote quantity or extended hours")
+                if not params["qty"].is_integer() or params["qty"] <= 0:
+                    raise ValueError("Option spread quantity must be a positive integer")
+                legs = combo_legs(instrument_id, order.side)
+                price = net_price(params["price"], order.side)
         except ValueError as e:
             self._log.error(f"Cannot submit {order.client_order_id}: {e}")
             self.generate_order_rejected(
@@ -875,26 +945,36 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             return
 
         try:
-            result = await asyncio.to_thread(
-                self._client.place_order,
-                self._trd_env,
-                self._acc_id,
-                trd_market,
-                params["trd_side"],
-                params["order_type"],
-                code,
-                params["qty"],
-                params["price"],
-                sec_market,
-                params["remark"],
-                params["time_in_force"],
-                params["fill_outside_rth"],
-                params["aux_price"],
-                params["trail_type"],
-                params["trail_value"],
-                params["trail_spread"],
-            )
+            if is_combo:
+                result = await asyncio.to_thread(
+                    self._client.place_combo_order,
+                    self._trd_env, self._acc_id, trd_market, legs, params["qty"], price, params["remark"],
+                )
+            else:
+                _, code = instrument_id_to_futu_security(instrument_id)
+                result = await asyncio.to_thread(
+                    self._client.place_order,
+                    self._trd_env,
+                    self._acc_id,
+                    trd_market,
+                    params["trd_side"],
+                    params["order_type"],
+                    code,
+                    params["qty"],
+                    params["price"],
+                    VENUE_TO_FUTU_TRD_SEC_MARKET.get(instrument_id.venue),
+                    params["remark"],
+                    params["time_in_force"],
+                    params["fill_outside_rth"],
+                    params["aux_price"],
+                    params["trail_type"],
+                    params["trail_value"],
+                    params["trail_spread"],
+                )
         except Exception as e:
+            if self._cache.venue_order_id(order.client_order_id) is not None:
+                self._log.warning(f"Received a push for {order.client_order_id} before submission failed: {e}")
+                return
             # Older wheels wrap transport failures in RuntimeError.
             if isinstance(e, (ConnectionError, TimeoutError)) or any(
                 hint in str(e).lower() for hint in ("timed out", "timeout", "connection error:", "decode error:")
@@ -911,20 +991,18 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             )
             return
 
-        order_id = (result or {}).get("order_id")
-        if not order_id:
+        order_id = venue_id_value((result or {}).get("order_id_ex" if is_combo else "order_id"))
+        if order_id is None:
             await self._resolve_uncertain_submit(order, trd_market, "Missing venue order ID")
             return
 
-        venue_order_id = VenueOrderId(str(order_id))
+        venue_order_id = VenueOrderId(order_id)
         # Index venue id -> client id so pushes (which may already have arrived
         # and been matched through `remark`) resolve the order.  ACCEPTED is
         # generated from the order push, the single source of truth.
-        if self._cache.client_order_id(venue_order_id) is None:
-            try:
-                self._cache.add_venue_order_id(order.client_order_id, venue_order_id)
-            except Exception as e:
-                self._log.debug(f"add_venue_order_id after submit: {e}")
+        if not self._index_venue_id(order, venue_order_id):
+            await self._resolve_uncertain_submit(order, trd_market, "Conflicting venue order ID")
+            return
         self._replay_early_fills(order_id)
         self._log.info(f"Order submitted: {order.client_order_id} -> {venue_order_id}")
 
@@ -943,7 +1021,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 return False
             matches = [
                 row for row in rows
-                if row.get("remark") == key and row.get("order_id") and self._matches_order(order, row)
+                if row.get("remark") == key and order_row_id(row) and self._matches_order(order, row)
             ]
             if len(matches) != 1:
                 return False
@@ -977,26 +1055,30 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if not await lookup():
             self._lookup_tasks[key] = self.create_task(retry())
 
+    def _change_venue_id(self, order: Order, requested: VenueOrderId | None) -> VenueOrderId:
+        """The submit reply may be indexed before an order push updates the order."""
+        cached = self._cache.venue_order_id(order.client_order_id)
+        venue_id = order.venue_order_id or cached or requested
+        if venue_id is None:
+            raise ValueError("no venue_order_id")
+        if (
+            requested not in (None, venue_id)
+            or cached not in (None, venue_id)
+            or self._cache.client_order_id(venue_id) not in (None, order.client_order_id)
+        ):
+            raise ValueError("Conflicting venue order ID")
+        return venue_id
+
     async def _modify_order(self, command: Any) -> None:
         """Modify an existing order."""
         order: Order | None = self._cache.order(command.client_order_id)
         if order is None:
             self._log.error(f"Cannot modify order: {command.client_order_id} not found in cache")
             return
-        venue_order_id = command.venue_order_id or order.venue_order_id
-        if venue_order_id is None:
-            self._log.error(f"Cannot modify order {order.client_order_id} without venue_order_id")
-            self.generate_order_modify_rejected(
-                strategy_id=order.strategy_id,
-                instrument_id=order.instrument_id,
-                client_order_id=order.client_order_id,
-                venue_order_id=None,
-                reason="no venue_order_id",
-                ts_event=self._clock.timestamp_ns(),
-            )
+        if order.is_closed:
             return
 
-        quantity = command.quantity or order.quantity
+        quantity = command.quantity if command.quantity is not None else order.quantity
         price = command.price if command.price is not None else (order.price if order.has_price else None)
         trigger_price = command.trigger_price if command.trigger_price is not None else (
             order.trigger_price if order.has_trigger_price else None
@@ -1004,29 +1086,42 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
         # OrderPendingUpdate is applied by the strategy before the command is sent.
         try:
+            venue_order_id = self._change_venue_id(order, command.venue_order_id)
+            combo = is_spread_id(order.instrument_id)
+            wire_price = float(price) if price is not None else None
+            if combo:
+                if self._trd_env != FUTU_TRD_ENV_SIMULATE or trigger_price is not None or wire_price is None:
+                    raise ValueError("Only simulated spread limit orders can be modified")
+                if not float(quantity).is_integer() or quantity <= order.filled_qty:
+                    raise ValueError("Spread quantity must be a whole number above the filled quantity")
+                wire_price = net_price(wire_price, order.side)
             await asyncio.to_thread(
                 self._client.modify_order,
                 self._trd_env,
                 self._acc_id,
                 self._trd_market_for(order.instrument_id),
-                int(venue_order_id.value),
+                venue_order_id.value if combo else int(venue_order_id.value),
                 FUTU_MODIFY_ORDER_OP_NORMAL,
                 float(quantity),
-                float(price) if price is not None else None,
+                wire_price,
                 float(trigger_price) if trigger_price is not None else None,
             )
         except Exception as e:
             self._log.error(f"Failed to modify order {order.client_order_id}: {e}")
+            if order.is_closed:
+                return
             self.generate_order_modify_rejected(
                 strategy_id=order.strategy_id,
                 instrument_id=order.instrument_id,
                 client_order_id=order.client_order_id,
-                venue_order_id=venue_order_id,
+                venue_order_id=order.venue_order_id or self._cache.venue_order_id(order.client_order_id),
                 reason=str(e),
                 ts_event=self._clock.timestamp_ns(),
             )
             return
 
+        if order.is_closed:
+            return
         self.generate_order_updated(
             strategy_id=order.strategy_id,
             instrument_id=order.instrument_id,
@@ -1045,29 +1140,24 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if order is None:
             self._log.error(f"Cannot cancel order: {command.client_order_id} not found in cache")
             return
-        await self._cancel_cached_order(order, command.venue_order_id or order.venue_order_id)
+        await self._cancel_cached_order(order, command.venue_order_id)
 
-    async def _cancel_cached_order(self, order: Order, venue_order_id: VenueOrderId | None) -> None:
-        if venue_order_id is None:
-            self._log.error(f"Cannot cancel order {order.client_order_id} without venue_order_id")
-            self.generate_order_cancel_rejected(
-                strategy_id=order.strategy_id,
-                instrument_id=order.instrument_id,
-                client_order_id=order.client_order_id,
-                venue_order_id=None,
-                reason="no venue_order_id",
-                ts_event=self._clock.timestamp_ns(),
-            )
+    async def _cancel_cached_order(self, order: Order, requested: VenueOrderId | None) -> None:
+        if order.is_closed:
             return
 
         # OrderPendingCancel is applied by the strategy before the command is sent.
         try:
+            venue_order_id = self._change_venue_id(order, requested)
+            combo = is_spread_id(order.instrument_id)
+            if combo and self._trd_env != FUTU_TRD_ENV_SIMULATE:
+                raise ValueError("Only simulated spread orders can be canceled")
             await asyncio.to_thread(
                 self._client.modify_order,
                 self._trd_env,
                 self._acc_id,
                 self._trd_market_for(order.instrument_id),
-                int(venue_order_id.value),
+                venue_order_id.value if combo else int(venue_order_id.value),
                 FUTU_MODIFY_ORDER_OP_CANCEL,
                 None,
                 None,
@@ -1075,11 +1165,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._log.info(f"Cancel requested: {order.client_order_id} ({venue_order_id})")
         except Exception as e:
             self._log.error(f"Failed to cancel order {order.client_order_id}: {e}")
+            if order.is_closed:
+                return
             self.generate_order_cancel_rejected(
                 strategy_id=order.strategy_id,
                 instrument_id=order.instrument_id,
                 client_order_id=order.client_order_id,
-                venue_order_id=venue_order_id,
+                venue_order_id=order.venue_order_id or self._cache.venue_order_id(order.client_order_id),
                 reason=str(e),
                 ts_event=self._clock.timestamp_ns(),
             )
@@ -1114,23 +1206,55 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         return [self._trd_market_for(instrument_id)]
 
     async def _fetch_orders(self, markets: list[int]) -> list[dict]:
-        orders: list[dict] = []
-        seen: set[str] = set()
+        snapshots: dict[str, dict] = {}
         for market in markets:
             try:
                 for order_dict in await asyncio.to_thread(
                     self._client.get_order_list, self._trd_env, self._acc_id, market,
                 ):
-                    key = str(order_dict.get("order_id"))
-                    if key not in seen:
-                        seen.add(key)
-                        orders.append(order_dict)
+                    key = order_row_id(order_dict)
+                    if key is None:
+                        continue
+                    if is_combo_row(order_dict):
+                        if self._trd_env != FUTU_TRD_ENV_SIMULATE or not combo_ratios(order_dict):
+                            continue
+                        existing = snapshots.get(key)
+                        if existing is not None and is_combo_row(existing):
+                            # Cross-market queries can return the same order at different stages.
+                            if self._combo_progress(order_dict) > self._combo_progress(existing):
+                                snapshots[key] = order_dict
+                            continue
+                    snapshots.setdefault(key, order_dict)
             except Exception as e:
                 raise RuntimeError(f"Failed to query market {market} orders") from e
-        return orders
+        return list(snapshots.values())
+
+    @staticmethod
+    def _combo_progress(row: dict) -> tuple[float, float]:
+        return row.get("fill_qty") or 0, row.get("update_timestamp") or 0
 
     def _report_id(self, row: dict, requested: InstrumentId | None) -> InstrumentId | None:
         """Resolve the actual security before attaching price/quantity precision."""
+        if is_combo_row(row):
+            key = order_row_id(row)
+            if self._trd_env != FUTU_TRD_ENV_SIMULATE or not key:
+                return None
+            candidates = combo_candidates(row)
+            cid = self._cache.client_order_id(VenueOrderId(key)) or client_order_id_from_remark(row.get("remark"))
+            order = self._cache.order(cid) if cid is not None else None
+            if order is not None:
+                if (
+                    candidates.get(order.instrument_id) != order.side
+                    or requested not in (None, order.instrument_id)
+                    or self._cache.venue_order_id(cid) not in (None, VenueOrderId(key))
+                ):
+                    return None
+                return order.instrument_id
+            if requested is not None:
+                return requested if requested in candidates else None
+            # No local order: do not guess a venue or invert an unknown spread.
+            known = [iid for iid in candidates if isinstance(self._instrument_for(iid), OptionSpread)]
+            return known[0] if len(known) == 1 else None
         ids = security_ids(sec_market_to_qot_market(row.get("sec_market")), row["code"])
         if requested is not None and requested not in ids:
             return None
@@ -1165,7 +1289,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         orders = await self._fetch_orders(self._markets_for(command.instrument_id))
         ts_init = self._clock.timestamp_ns()
         for order_dict in orders:
-            matches_venue = venue_order_id is not None and str(order_dict.get("order_id")) == venue_order_id.value
+            matches_venue = venue_order_id is not None and order_row_id(order_dict) == venue_order_id.value
             matches_client = (
                 client_order_id is not None
                 and client_order_id_from_remark(order_dict.get("remark")) == client_order_id

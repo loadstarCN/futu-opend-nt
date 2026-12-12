@@ -7,6 +7,8 @@ const PROTO_TRD_UNLOCK_TRADE: u32 = 2005;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TradeError {
+    #[error("invalid order: {0}")]
+    InvalidOrder(&'static str),
     #[error("connection error: {0}")]
     Connection(#[from] ConnectionError),
     #[error("decode error: {0}")]

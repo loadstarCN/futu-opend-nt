@@ -127,12 +127,22 @@ class PyFutuClient:
         trail_spread: float | None = None,
         adjust_limit: float | None = None,
     ) -> dict[str, Any]: ...
+    def place_combo_order(
+        self,
+        trd_env: int,
+        acc_id: int,
+        trd_market: int,
+        legs: list[tuple[int, str, int, int]],
+        qty: float,
+        price: float,
+        remark: str | None = None,
+    ) -> dict[str, str | None]: ...
     def modify_order(
         self,
         trd_env: int,
         acc_id: int,
         trd_market: int,
-        order_id: int,
+        order_id: int | str,
         modify_op: int,
         qty: float | None = None,
         price: float | None = None,

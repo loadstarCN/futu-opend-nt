@@ -14,6 +14,7 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 - **Rust 协议层** — 用 Rust 实现 Futu OpenD TCP 二进制协议（含 RSA/AES 加密），高性能低延迟
 - **无 protobuf 冲突** — 不依赖 `futu-api` Python 包，Rust 侧用 prost 处理 protobuf
 - **完整交易生命周期** — 下单 / 改单 / 撤单 / 条件单，订单与成交推送映射为 Nautilus 事件，支持对账
+- **美股期权组合（仅模拟）** — 用一张 `OptionSpread` 订单提交 2 到 4 条腿
 - **行情** — 真实买卖一档报价（来自盘口）、逐笔成交、L2 盘口、K 线推送（完成 K 线 / 可选修订）、分页历史 K 线
 - **连接管理** — 行情与交易共用一条 TCP 连接，断线检测、自动重连并恢复订阅，请求超时保护
 
@@ -119,6 +120,39 @@ self.cancel_all_orders(instrument_id)
 支持的订单类型：`LIMIT`、`MARKET`、`STOP_MARKET`、`STOP_LIMIT`、`MARKET_IF_TOUCHED`、
 `LIMIT_IF_TOUCHED`、`TRAILING_STOP_MARKET`、`TRAILING_STOP_LIMIT`；有效期 `DAY` / `GTC`。
 美股盘前盘后成交通过 `FutuExecClientConfig.fill_outside_rth` 或订单 tag `FUTU_RTH:1` 开启。
+
+### 美股期权组合（仅模拟）
+
+从 0.7.0 起支持美股期权组合。协议按富途 SDK 10.9.6908 的
+[组合下单接口](https://openapi.futunn.com/futu-api-doc/en/trade/place-combo-order.html)
+实现。请选择支持期权的美国市场模拟账户。若有多个账户，请在配置中指定 `acc_id` 并匹配 `account_type`。
+
+以下配置只构建品种 ID 和客户端配置，不连接网关。示例合约代码需换成 OpenD 当前期权链中的有效代码。
+
+```python
+from nautilus_trader.config import InstrumentProviderConfig
+from nautilus_trader.model.identifiers import InstrumentId, new_generic_spread_id
+from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
+
+legs = [
+    (InstrumentId.from_str("AAPL270115C195000.NASDAQ"), 1),
+    (InstrumentId.from_str("AAPL270115C200000.NASDAQ"), -2),
+    (InstrumentId.from_str("AAPL270115C205000.NASDAQ"), 1),
+]
+spread_id = new_generic_spread_id(legs)
+data_config = FutuDataClientConfig(
+    instrument_provider=InstrumentProviderConfig(load_ids=frozenset({str(spread_id)})),
+)
+exec_config = FutuExecClientConfig(trd_env=0, trd_market=2)
+```
+
+把两个配置放入上面的 `TradingNodeConfig`。启动后可用 `self.cache.instrument(spread_id)` 取得
+[`OptionSpread`](https://nautilustrader.io/docs/latest/concepts/instruments/option_spread/)。
+适配器会先加载各腿合约，要求同一交易所、标的、美元计价及相同合约乘数。报价、盘口、逐笔和 K 线请分别订阅各腿。
+
+- 只支持一张 `LIMIT`、`TimeInForce.DAY` 的组合单。数量是正整数份数，腿比例是非零整数。例如买入 3 份上述组合对应各腿数量 `+3、-6、+3`。禁止重复合约、盘前盘后、只减仓、只挂单及按金额下单。失败或超时均不会拆腿或重发。
+- 限价按每份组合的净价填写。适配器约定买入沿用定义的腿方向和净价，卖出反转全部腿并对净价取负。回报按原组合方向还原，允许零和负净价。该约定已通过本地协议测试，仍需在实际 OpenD 模拟账户核对。
+- 组合单使用 `orderIDEx` 关联下单、查询、推送和改撤单。成交只按组合累计数量和均价计算，重复更新不重复记账。不会据此生成各腿成交价、手续费或独立持仓，持仓以网关对账结果为准。
 
 ### 直接使用 Rust 客户端
 

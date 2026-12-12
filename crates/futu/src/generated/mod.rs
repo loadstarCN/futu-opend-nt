@@ -44,6 +44,8 @@ pub mod trd_unlock_trade;
 #[allow(clippy::all)]
 pub mod trd_place_order;
 #[allow(clippy::all)]
+pub mod trd_place_combo_order;
+#[allow(clippy::all)]
 pub mod trd_modify_order;
 #[allow(clippy::all)]
 pub mod trd_get_order_list;

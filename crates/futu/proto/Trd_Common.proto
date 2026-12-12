@@ -4,6 +4,7 @@ option java_package = "com.futu.openapi.pb";
 option go_package = "github.com/futuopen/ftapi4go/pb/trdcommon";
 
 import "Common.proto";
+import "Qot_Common.proto";
 
 //交易环境
 enum TrdEnv
@@ -386,6 +387,8 @@ message Order
 	optional int32 currency = 25;        // 货币类型，取值参考 Currency
 	optional int32 trdMarket = 26;  //交易市场, 参见TrdMarket的枚举定义
 	optional int32 session = 27; //美股订单时段, 参见Common.Session的枚举定义
+    optional int32 strategyType = 31;
+    repeated Qot_Common.ComboLeg comboLegs = 32;
 }
 
 message OrderFeeItem

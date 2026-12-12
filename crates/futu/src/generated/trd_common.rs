@@ -337,6 +337,10 @@ pub struct Order {
     /// 美股订单时段, 参见Common.Session的枚举定义
     #[prost(int32, optional, tag = "27")]
     pub session: ::core::option::Option<i32>,
+    #[prost(int32, optional, tag = "31")]
+    pub strategy_type: ::core::option::Option<i32>,
+    #[prost(message, repeated, tag = "32")]
+    pub combo_legs: ::prost::alloc::vec::Vec<super::qot_common::ComboLeg>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OrderFeeItem {

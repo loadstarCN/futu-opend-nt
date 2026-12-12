@@ -1,0 +1,36 @@
+syntax = "proto2";
+package Trd_PlaceComboOrder;
+
+import "Common.proto";
+import "Qot_Common.proto";
+import "Trd_Common.proto";
+
+// OpenD 10.9.6908, protocol 2227. Each leg carries its own side.
+message C2S {
+    required Common.PacketID packetID = 1;
+    required Trd_Common.TrdHeader header = 2;
+    repeated Qot_Common.ComboLeg comboLegs = 3;
+    required double qty = 4;
+    optional double price = 5;
+    required int32 orderType = 6;
+    optional int32 timeInForce = 7;
+    optional string expireTime = 8;
+    optional string remark = 9;
+    optional string quoteID = 10;
+}
+
+message S2C {
+    required Trd_Common.TrdHeader header = 1;
+    optional string orderIDEx = 2;
+}
+
+message Request {
+    required C2S c2s = 1;
+}
+
+message Response {
+    required int32 retType = 1 [default = -400];
+    optional string retMsg = 2;
+    optional int32 errCode = 3;
+    optional S2C s2c = 4;
+}
