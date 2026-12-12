@@ -13,11 +13,13 @@ from types import SimpleNamespace
 import pytest
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
+from nautilus_trader.config import LiveDataEngineConfig
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.data.config import DataEngineConfig
 from nautilus_trader.data.engine import DataEngine
 from nautilus_trader.data.messages import SubscribeBars, SubscribeInstrument, UnsubscribeBars, UnsubscribeInstrument
 from nautilus_trader.execution.messages import QueryAccount
+from nautilus_trader.live.data_engine import LiveDataEngine
 from nautilus_trader.model.data import BarType
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.events import OrderAccepted, OrderFilled
@@ -264,6 +266,73 @@ def test_live_bars_roll_over_and_recover_without_finalizing_a_stale_partial(mode
             await _until(lambda: not h.data._active_streams)
             assert not h.data._partial_bars and not h.data.subscribed_bars()
             assert sum(proto == 3001 for proto, _ in h.server.received) == 3
+
+    asyncio.run(exercise())
+
+
+def test_queued_bar_bursts_keep_only_completed_minutes_in_the_validated_cache():
+    """Exercise the live engine's asynchronous queues with only a quote client."""
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        clock = LiveClock()
+        bus = MessageBus(trader_id=TRADER_ID, clock=clock)
+        cache = Cache()
+        cache.add_instrument(HK_INSTRUMENT)
+        engine = LiveDataEngine(
+            loop=loop, msgbus=bus, cache=cache, clock=clock,
+            config=LiveDataEngineConfig(validate_data_sequence=True),
+        )
+        bars, notices = [], []
+        bus.subscribe(topic="data.bars.*", handler=bars.append)
+        bus.subscribe(topic=FutuBarUpdate.TOPIC, handler=notices.append)
+        bar_type = BarType.from_str(f"{IID}-1-MINUTE-LAST-EXTERNAL")
+        start = (int(time()) // 60 + 1) * 60
+
+        def series(begin, stop):
+            return [_minute(start + i * 60, price) for i in range(begin, stop) for price in (300, 301 + i % 10)]
+
+        server = FakeOpenD().start()
+        try:
+            config = FutuDataClientConfig(
+                host="127.0.0.1", port=server.port, request_timeout=2, reconnect_interval=0.05, publish_bar_updates=True,
+            )
+            client = FutuLiveDataClientFactory.create(
+                loop=loop, name="FUTU", msgbus=bus, cache=cache, clock=clock, config=config,
+            )
+            engine.register_client(client)
+            engine.start()
+            try:
+                await client._connect()
+                args = dict(bar_type=bar_type, client_id=client.id, venue=IID.venue, ts_init=1)
+                engine.execute(SubscribeBars(command_id=UUID4(), **args))
+                await _until(lambda: bool(client._active_streams))
+                server.push_batch(series(0, 251))
+                await _until(lambda: len(notices) == 502 and len(bars) == 250)
+                server.drop_connections()
+                await _until(lambda: client._restored_generation == 2)
+                # Minute 249 is complete. Minute 250 was still open before the outage.
+                server.push_batch([_minute(start + 249 * 60, 316), *series(250, 501)])
+                await _until(lambda: len(notices) == 1004 and len(bars) == 500)
+                assert all(n.bar.is_revision and n.client_id == client.id for n in notices)
+                assert [(b.ts_event, float(b.close), b.is_revision) for b in bars] == [
+                    ((start + i * 60) * 10**9, 301 + i % 10, False) for i in range(500)
+                ]
+                assert cache.bars(bar_type) == bars[::-1]
+                bus.unsubscribe(topic="data.bars.*", handler=bars.append)
+                engine.execute(UnsubscribeBars(command_id=UUID4(), **args))
+                await _until(lambda: not client._active_streams)
+                assert not client._partial_bars and engine.data_qsize() == 0
+                assert [p for p, _ in server.received if p not in (1001, 1004)] == [3001, 3001, 3001]
+            finally:
+                await client._disconnect()
+                engine.stop()
+                await asyncio.gather(
+                    engine.get_cmd_queue_task(), engine.get_req_queue_task(),
+                    engine.get_res_queue_task(), engine.get_data_queue_task(),
+                )
+        finally:
+            engine.dispose()
+            server.stop()
 
     asyncio.run(exercise())
 
