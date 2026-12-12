@@ -3,8 +3,42 @@
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
-use crate::generated::qot_common::{BasicQot, OptionStaticExData};
+use crate::generated::qot_common::{BasicQot, KLine, OptionStaticExData, Ticker};
 use crate::generated::qot_get_security_snapshot::OptionSnapshotExData;
+
+/// Preserve the broker's integer and high-precision fields independently.
+pub(super) fn ticker_to_dict(py: Python<'_>, t: &Ticker) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("time", &t.time)?;
+    dict.set_item("timestamp", t.timestamp)?;
+    dict.set_item("price", t.price)?;
+    dict.set_item("volume", t.volume)?;
+    dict.set_item("hp_volume", t.hp_volume)?;
+    dict.set_item("dir", t.dir)?;
+    dict.set_item("sequence", t.sequence)?;
+    dict.set_item("turnover", t.turnover)?;
+    dict.set_item("type", t.r#type)?;
+    dict.set_item("type_sign", t.type_sign)?;
+    dict.set_item("push_data_type", t.push_data_type)?;
+    Ok(dict.into_any().unbind())
+}
+
+pub(super) fn kline_to_dict(py: Python<'_>, kl: &KLine) -> PyResult<Py<PyAny>> {
+    let dict = PyDict::new(py);
+    dict.set_item("time", &kl.time)?;
+    dict.set_item("is_blank", kl.is_blank)?;
+    dict.set_item("open_price", kl.open_price)?;
+    dict.set_item("high_price", kl.high_price)?;
+    dict.set_item("low_price", kl.low_price)?;
+    dict.set_item("close_price", kl.close_price)?;
+    dict.set_item("last_close_price", kl.last_close_price)?;
+    dict.set_item("volume", kl.volume)?;
+    dict.set_item("hp_volume", kl.hp_volume)?;
+    dict.set_item("turnover", kl.turnover)?;
+    dict.set_item("change_rate", kl.change_rate)?;
+    dict.set_item("timestamp", kl.timestamp)?;
+    Ok(dict.into_any().unbind())
+}
 
 // The two proto messages carry the same option fields under different tag
 // numbers. Keep native units here (IV and premium in percentage points).

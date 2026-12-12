@@ -260,10 +260,12 @@ mod tests {
             pe: Some(25.3),
             change_rate: Some(1.9),
             timestamp: Some(1718430600.0),
+            hp_volume: Some(1_000_000.125),
         };
         let encoded = kline.encode_to_vec();
         let decoded = crate::generated::qot_common::KLine::decode(encoded.as_slice()).unwrap();
         assert_eq!(decoded.time, "2024-06-15 09:30:00");
+        assert_eq!(decoded.hp_volume, Some(1_000_000.125));
         assert!(!decoded.is_blank);
         assert_eq!(decoded.high_price, Some(150.5));
         assert_eq!(decoded.open_price, Some(148.0));

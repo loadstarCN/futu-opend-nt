@@ -56,14 +56,7 @@ fn decode_ticker(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
 
     let tickers = PyList::empty(py);
     for t in &s2c.ticker_list {
-        let td = PyDict::new(py);
-        td.set_item("price", t.price)?;
-        td.set_item("volume", t.volume)?;
-        td.set_item("dir", t.dir)?;
-        td.set_item("sequence", t.sequence)?;
-        td.set_item("timestamp", t.timestamp)?;
-        td.set_item("turnover", t.turnover)?;
-        tickers.append(td)?;
+        tickers.append(super::quotes::ticker_to_dict(py, t)?)?;
     }
     dict.set_item("tickers", tickers)?;
     Ok(dict.into_any().unbind())
@@ -126,18 +119,7 @@ fn decode_kl(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
 
     let kl_list = PyList::empty(py);
     for kl in &s2c.kl_list {
-        let d = PyDict::new(py);
-        d.set_item("open_price", kl.open_price)?;
-        d.set_item("high_price", kl.high_price)?;
-        d.set_item("low_price", kl.low_price)?;
-        d.set_item("close_price", kl.close_price)?;
-        d.set_item("last_close_price", kl.last_close_price)?;
-        d.set_item("volume", kl.volume)?;
-        d.set_item("turnover", kl.turnover)?;
-        d.set_item("change_rate", kl.change_rate)?;
-        d.set_item("timestamp", kl.timestamp)?;
-        d.set_item("is_blank", kl.is_blank)?;
-        kl_list.append(d)?;
+        kl_list.append(super::quotes::kline_to_dict(py, kl)?)?;
     }
     dict.set_item("kl_list", kl_list)?;
     Ok(dict.into_any().unbind())
@@ -393,6 +375,7 @@ mod tests {
                 dir: 1,
                 price: 195.5,
                 volume: 100,
+                hp_volume: Some(100.125),
                 turnover: 19550.0,
                 timestamp: Some(1704067200.0),
                 ..Default::default()
@@ -410,6 +393,7 @@ mod tests {
         assert_eq!(s2c.security.code, "AAPL");
         assert_eq!(s2c.ticker_list.len(), 1);
         assert_eq!(s2c.ticker_list[0].price, 195.5);
+        assert_eq!(s2c.ticker_list[0].hp_volume, Some(100.125));
     }
 
     #[test]

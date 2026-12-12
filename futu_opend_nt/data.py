@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -13,7 +14,7 @@ from nautilus_trader.core.data import Data
 from nautilus_trader.core.datetime import dt_to_unix_nanos, unix_nanos_to_dt
 from nautilus_trader.data.messages import RequestBars
 from nautilus_trader.live.data_client import LiveMarketDataClient
-from nautilus_trader.model.data import Bar, BarType, DataType, OrderBookDeltas
+from nautilus_trader.model.data import Bar, BarType, DataType, OrderBookDeltas, TradeTick
 from nautilus_trader.model.enums import BarAggregation, BookType, MarketStatusAction
 from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
 from nautilus_trader.model.instruments import Instrument, OptionContract
@@ -66,6 +67,10 @@ _DATA_PUSH_PROTOS = [FUTU_PROTO_ORDER_BOOK, FUTU_PROTO_TICKER, FUTU_PROTO_KL, FU
 
 # Grace period after a bar's nominal close before it is flushed as complete
 _BAR_FLUSH_GRACE_NS = 2 * 1_000_000_000
+
+# OpenD can replay cached prints when the connection is restored. Keep this
+# bounded per instrument and allow out-of-order backfills with unseen IDs.
+_TICKER_WINDOW = 512
 
 # Default history lookback when a bar request has no `start`
 _DEFAULT_LOOKBACK = {
@@ -151,6 +156,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._status_ids: set[InstrumentId] = set()
         self._last_status: dict[InstrumentId, MarketStatusAction] = {}
         self._subscribed_trade_ticks: set[InstrumentId] = set()
+        self._recent_trades: dict[InstrumentId, OrderedDict[tuple[int, int], None]] = {}
         self._subscribed_order_books: dict[InstrumentId, int] = {}  # instrument -> depth
         self._depth_snapshots: dict[InstrumentId, int] = {}
         self._subscribed_bars: dict[tuple[InstrumentId, int], BarType] = {}  # (instrument, kl_type)
@@ -376,10 +382,25 @@ class FutuLiveDataClient(LiveMarketDataClient):
             return
         instrument = self._instrument_for(instrument_id)
         ts_init = self._clock.timestamp_ns()
+        recent = self._recent_trades.setdefault(instrument_id, OrderedDict())
         for ticker in data.get("tickers", []):
-            tick = parse_futu_trade_tick(ticker, instrument_id, ts_init, instrument)
-            if tick is not None:
-                self._handle_data(tick)
+            if not isinstance(ticker, dict):
+                continue
+            try:
+                tick = parse_futu_trade_tick(ticker, instrument_id, ts_init, instrument)
+            except (ValueError, TypeError, OverflowError) as exc:
+                self._log.warning(f"Skipped invalid ticker for {instrument_id}: {exc}")
+                continue
+            if tick is None:
+                continue
+            key = _trade_key(ticker, tick)
+            if key is not None and key in recent:
+                continue
+            self._handle_data(tick)
+            if key is not None:
+                recent[key] = None
+                if len(recent) > _TICKER_WINDOW:
+                    recent.popitem(last=False)
 
     def _handle_push_order_book(self, data: dict) -> None:
         """Handle order book push (proto 3013): L2 deltas and/or level-1 quote tick."""
@@ -436,8 +457,14 @@ class FutuLiveDataClient(LiveMarketDataClient):
         instrument = self._instrument_for(instrument_id)
         ts_init = self._clock.timestamp_ns()
         for kl in data.get("kl_list", []):
-            bar = parse_futu_bar(kl, bar_type, instrument, ts_init=ts_init)
-            if bar is None:
+            if not isinstance(kl, dict):
+                continue
+            try:
+                bar = parse_futu_bar(kl, bar_type, instrument, ts_init=ts_init)
+            except (ValueError, TypeError, OverflowError) as exc:
+                self._log.warning(f"Skipped invalid K-line for {instrument_id}: {exc}")
+                continue
+            if bar is None or not bar.ts_event:
                 continue
             self._on_bar_update(bar_type, bar, kl, instrument, ts_init)
 
@@ -652,6 +679,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._log.info(f"Subscribed to trade ticks for {instrument_id}")
             return
         self._subscribed_trade_ticks.discard(instrument_id)
+        self._recent_trades.pop(instrument_id, None)
         self._remove_subscription_trade_ticks(instrument_id)
 
     async def _subscribe_order_book(self, command, consumers: dict[InstrumentId, int]) -> bool:
@@ -714,6 +742,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         """Unsubscribe from trade tick updates."""
         instrument_id = getattr(command, "instrument_id", command)
         self._subscribed_trade_ticks.discard(instrument_id)
+        self._recent_trades.pop(instrument_id, None)
         await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_TICKER, False)
 
     async def _unsubscribe_order_book(self, command, consumers: dict[InstrumentId, int]) -> None:
@@ -841,8 +870,20 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 rows = await asyncio.to_thread(self._client.get_ticker, market, code, max_ret)
                 ts_init = self._clock.timestamp_ns()
                 instrument = self._instrument_for(iid)
-                parsed = (parse_futu_trade_tick(t, iid, ts_init, instrument) for t in rows)
-                ticks = _in_time_range([t for t in parsed if t is not None], request)
+                # An explicit query must never consume or depend on the live replay window.
+                seen = set()
+                parsed = []
+                for row in rows:
+                    tick = parse_futu_trade_tick(row, iid, ts_init, instrument)
+                    if tick is None:
+                        continue
+                    key = _trade_key(row, tick)
+                    if key is not None:
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                    parsed.append(tick)
+                ticks = sorted(_in_time_range(parsed, request), key=lambda tick: tick.ts_event)
             except Exception as e:
                 self._log.error(f"Failed to request trade ticks for {iid}: {e}")
                 params = _error_params(request)
@@ -918,6 +959,14 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 self._log.error(f"Failed to request order book snapshot for {iid}: {e}")
                 params = _error_params(request)
         self._respond_book(request, books, params)
+
+
+def _trade_key(row: dict, tick: TradeTick) -> tuple[int, int] | None:
+    sequence = row.get("sequence")
+    if not isinstance(sequence, int) or not sequence:
+        return None
+    # Receipt time changes on replay and cannot identify a print.
+    return sequence, tick.ts_event if row.get("timestamp") or row.get("time") else 0
 
 
 def _error_params(request, reason: str = "query_failed") -> dict:

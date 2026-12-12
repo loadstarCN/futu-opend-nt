@@ -223,6 +223,12 @@ futu-opend-nt doctor --quotes-only --instrument 00700.HKEX --json
 
 行情查询失败时，适配器会记录错误，并用原请求 ID 返回空结果。适配器发出的响应参数中，`futu_error=query_failed` 表示查询失败，`unsupported` 表示不支持该请求。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
 
+### 逐笔成交与重放（尚未发布）
+
+- 对每个订阅中的合约保留最近 512 笔有有效序号的成交标识。相同成交序号和事件时间的重复推送只发一次。相同时间的不同成交、此前未见的迟到成交仍会传递。没有有效序号时不按价格或时间猜测重复。主动查询单独去重，退订后释放该合约的记录。
+- [OpenD 推送](https://openapi.futunn.com/futu-api-doc/quote/update-ticker.html)和最近逐笔查询保留序号、类型和推送来源。逐笔与 K 线优先读取 `hp_volume`，缺少时使用 `volume`。价格和成交量按行情精度保留，订单最小价位及数量规则保持不变。
+- 优先使用网关的时间戳。仅有时间字符串时按市场当地时区解释。夏令时切换造成的歧义时间需要明确时间戳。重连不会自动补齐断线期间的全部成交。
+
 ### 美股行情时段与 K 线复权（尚未发布）
 
 在行情配置中选择[美股时段](https://openapi.futunn.com/futu-api-doc/quote/quote.html)。以下配置获取盘前、盘中、盘后的逐笔成交与不复权 K 线。

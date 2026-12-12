@@ -64,6 +64,9 @@ pub struct KLine {
     /// 时间戳
     #[prost(double, optional, tag = "13")]
     pub timestamp: ::core::option::Option<f64>,
+    /// 高精度成交量
+    #[prost(double, optional, tag = "14")]
+    pub hp_volume: ::core::option::Option<f64>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct OptionBasicQotExData {
@@ -443,6 +446,9 @@ pub struct Ticker {
     /// 时间戳
     #[prost(double, optional, tag = "11")]
     pub timestamp: ::core::option::Option<f64>,
+    /// 高精度成交量
+    #[prost(double, optional, tag = "12")]
+    pub hp_volume: ::core::option::Option<f64>,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct OrderBookDetail {

@@ -604,6 +604,7 @@ message KLine
 	optional double pe = 11; //市盈率
 	optional double changeRate = 12; //涨跌幅（该字段为百分比字段，默认不展示%，如20实际对应20%）
 	optional double timestamp = 13; //时间戳
+	optional double hpVolume = 14; //高精度成交量
 }
 
 message OptionBasicQotExData
@@ -772,6 +773,7 @@ message Ticker
 	optional int32 typeSign = 9; //逐笔类型符号
 	optional int32 pushDataType = 10; //用于区分推送情况
 	optional double timestamp = 11; //时间戳
+	optional double hpVolume = 12; //高精度成交量
 }
 
 message OrderBookDetail

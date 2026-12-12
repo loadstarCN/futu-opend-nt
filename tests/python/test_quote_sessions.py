@@ -97,7 +97,9 @@ def test_other_adjustments_never_replace_or_close_a_live_bar(h):
     assert [str(bar.close) for bar in h.data] == ["345.300"]
 
 
-@pytest.mark.parametrize("invalid", [{"us_session": "OVERNIGHT"}, {"us_session": 4}, {"rehab_type": -1}, {"rehab_type": True}])
+@pytest.mark.parametrize(
+    "invalid", [{"us_session": "OVERNIGHT"}, {"us_session": 4}, {"rehab_type": -1}, {"rehab_type": True}]
+)
 def test_configuration_refuses_unsupported_modes(invalid):
     with pytest.raises(ValueError):
         FutuDataClientConfig(**invalid)

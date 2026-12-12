@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, TypeGuard
+from zoneinfo import ZoneInfo
 
 from nautilus_trader.core.data import Data
 from nautilus_trader.model import data as nt_data
@@ -49,9 +52,11 @@ from futu_opend_nt.constants import (
     FUTU_KL_TYPE_TO_SUB_TYPE,
     FUTU_KL_TYPE_WEEK,
     FUTU_KL_TYPE_YEAR,
+    FUTU_QOT_MARKET_TO_TZ,
     FUTU_SUB_TYPE_TO_KL_TYPE,
     FUTU_TICKER_DIR_ASK,
     FUTU_TICKER_DIR_BID,
+    VENUE_TO_FUTU_MARKET,
 )
 
 # NautilusTrader's maximum fixed-point precision (standard precision build).
@@ -70,7 +75,7 @@ _TERMINAL_STATUSES = {
     13: "Delisted",
 }
 
-def _finite_number(value: Any) -> bool:
+def _finite_number(value: Any) -> TypeGuard[int | float]:
     return type(value) in (float, int) and math.isfinite(value)
 
 
@@ -181,6 +186,54 @@ def seconds_to_ns(seconds: float | None, default: int) -> int:
     if seconds is None or not math.isfinite(seconds) or seconds <= 0:
         return default
     return int(round(seconds * 1_000_000_000))
+
+
+def _event_ns(row: dict, instrument_id: InstrumentId, default: int) -> int:
+    """Prefer epoch seconds. Older gateways may only supply a market-local label."""
+    stamp = row.get("timestamp")
+    label = row.get("time")
+    if stamp is None and _finite_number(label):
+        stamp = label
+    if _finite_number(stamp) and 0 < stamp < 2**64 / 1_000_000_000:
+        if int(stamp) == stamp:
+            return int(stamp) * 1_000_000_000
+        # Multiplying a large binary float directly can shift a millisecond boundary.
+        return int(Decimal(str(stamp)) * 1_000_000_000)
+    if not label:
+        return default
+    try:
+        local = datetime.fromisoformat(label)
+        if local.tzinfo is None:
+            market = VENUE_TO_FUTU_MARKET[instrument_id.venue]
+            local = local.replace(tzinfo=ZoneInfo(FUTU_QOT_MARKET_TO_TZ[market]))
+            if local.utcoffset() != local.replace(fold=1).utcoffset():
+                # Local clock time is ambiguous or nonexistent across a DST change.
+                raise ValueError("ambiguous or nonexistent market time")
+        ns = int(local.replace(microsecond=0).timestamp()) * 1_000_000_000 + local.microsecond * 1000
+    except (ValueError, TypeError, KeyError, OSError, OverflowError) as exc:
+        raise ValueError("Invalid OpenD market time") from exc
+    if not 0 < ns < 2**64:
+        raise ValueError("OpenD market time is out of range")
+    return ns
+
+
+def _market_volume(row: dict, instrument: Instrument | None) -> Quantity | None:
+    """Preserve reported fractions regardless of the order quantity increment."""
+    value = row.get("hp_volume")
+    if value is None:
+        value = row.get("volume")
+    if not _finite_number(value) or value < 0:
+        return None
+    precision = instrument.size_precision if instrument is not None else 0
+    if type(value) is float and not value.is_integer():
+        precision = max(precision, infer_precision(value))
+    return Quantity(value, precision)
+
+
+def _market_price(value: float, instrument: Instrument | None) -> Price:
+    """A reported print or adjusted bar can be more precise than an order tick."""
+    precision = max(instrument.price_precision if instrument is not None else 0, infer_precision(value))
+    return Price(value, precision)
 
 
 # ---------------------------------------------------------------------------
@@ -364,10 +417,11 @@ def parse_futu_trade_tick(
 ) -> TradeTick | None:
     """Parse Futu ticker to NautilusTrader TradeTick.
 
-    Returns ``None`` for zero-volume prints (a ``TradeTick`` size must be positive).
+    Returns ``None`` for prints without a valid price or positive quantity.
     """
-    volume = data.get("volume") or 0
-    if volume <= 0:
+    volume = _market_volume(data, instrument)
+    price = data.get("price")
+    if volume is None or volume.raw == 0 or not _finite_number(price) or price == 0:
         return None
     direction = data.get("dir", 0)
     if direction == FUTU_TICKER_DIR_BID:
@@ -377,14 +431,14 @@ def parse_futu_trade_tick(
     else:
         aggressor_side = AggressorSide.NO_AGGRESSOR
 
-    ts_event = seconds_to_ns(data.get("timestamp"), ts_init)
+    ts_event = _event_ns(data, instrument_id, ts_init)
     sequence = data.get("sequence")
     trade_id = str(sequence) if sequence else f"{ts_event}"
 
     return TradeTick(
         instrument_id=instrument_id,
-        price=make_price(data.get("price") or 0, instrument),
-        size=make_qty(volume, instrument),
+        price=_market_price(data["price"], instrument),
+        size=volume,
         aggressor_side=aggressor_side,
         trade_id=TradeId(trade_id),
         ts_event=ts_event,
@@ -412,21 +466,20 @@ def parse_futu_bar(
     if kl.get("is_blank", False):
         return None
 
-    # Use `or 0` to handle explicit None values (key exists but value is None)
-    open_val = kl.get("open_price") or 0
-    high_val = kl.get("high_price") or 0
-    low_val = kl.get("low_price") or 0
-    close_val = kl.get("close_price") or 0
-    vol_val = kl.get("volume") or 0
-    ts_ns = seconds_to_ns(kl.get("timestamp"), 0)
+    if not all(_finite_number(kl.get(field)) for field in ("open_price", "high_price", "low_price", "close_price")):
+        raise ValueError("Missing or invalid OpenD OHLC prices")
+    volume = _market_volume(kl, instrument)
+    if volume is None:
+        raise ValueError("Missing or invalid OpenD K-line volume")
+    ts_ns = _event_ns(kl, bar_type.instrument_id, 0)
 
     return Bar(
         bar_type=bar_type,
-        open=make_price(open_val, instrument),
-        high=make_price(high_val, instrument),
-        low=make_price(low_val, instrument),
-        close=make_price(close_val, instrument),
-        volume=make_qty(vol_val, instrument),
+        open=_market_price(kl["open_price"], instrument),
+        high=_market_price(kl["high_price"], instrument),
+        low=_market_price(kl["low_price"], instrument),
+        close=_market_price(kl["close_price"], instrument),
+        volume=volume,
         ts_event=ts_ns,
         ts_init=ts_init if ts_init is not None else ts_ns,
         is_revision=is_revision,

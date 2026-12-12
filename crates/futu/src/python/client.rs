@@ -13,6 +13,7 @@ use crate::protocol::FutuMessage;
 use crate::config::FutuConfig;
 use crate::client::FutuClient;
 use crate::trade::order::OrderId;
+use super::quotes::{kline_to_dict, ticker_to_dict};
 
 fn check_rehab_type(value: i32) -> PyResult<()> {
     crate::generated::qot_common::RehabType::try_from(value)
@@ -441,16 +442,7 @@ impl PyFutuClient {
         let mut result = Vec::new();
         if let Some(s2c) = response.s2c {
             for t in &s2c.ticker_list {
-                let dict = pyo3::types::PyDict::new(py);
-                dict.set_item("price", t.price)?;
-                dict.set_item("volume", t.volume)?;
-                dict.set_item("dir", t.dir)?;
-                dict.set_item("sequence", t.sequence)?;
-                dict.set_item("turnover", t.turnover)?;
-                if let Some(ts) = t.timestamp {
-                    dict.set_item("timestamp", ts)?;
-                }
-                result.push(dict.into_any().unbind());
+                result.push(ticker_to_dict(py, t)?);
             }
         }
         Ok(result)
@@ -2300,20 +2292,4 @@ impl PyFutuClient {
         }
         Ok(dict.into_any().unbind())
     }
-}
-
-/// Convert a K-line proto into the dict shape shared by `get_history_kl` / `get_kl`.
-fn kline_to_dict(py: Python<'_>, kl: &crate::generated::qot_common::KLine) -> PyResult<Py<PyAny>> {
-    let dict = pyo3::types::PyDict::new(py);
-    dict.set_item("time", &kl.time)?;
-    dict.set_item("is_blank", kl.is_blank)?;
-    dict.set_item("open_price", kl.open_price)?;
-    dict.set_item("high_price", kl.high_price)?;
-    dict.set_item("low_price", kl.low_price)?;
-    dict.set_item("close_price", kl.close_price)?;
-    dict.set_item("last_close_price", kl.last_close_price)?;
-    dict.set_item("volume", kl.volume)?;
-    dict.set_item("turnover", kl.turnover)?;
-    dict.set_item("timestamp", kl.timestamp)?;
-    Ok(dict.into_any().unbind())
 }
