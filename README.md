@@ -283,7 +283,7 @@ async def inspect_market(data_client):
 
 单次报价和盘口请求读取当前快照，逐笔查询读取已订阅标的的最近成交（最多 1,000 条）。适配器会按请求的起止时间过滤报价、逐笔和 K 线。历史盘口深度及增量没有可用的 OpenD 接口，请求返回空列表。
 
-适配器会记录请求失败原因，并用原请求 ID 返回空结果。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
+普通历史请求通过 NautilusTrader 的 `on_historical_data` 逐条交付。请求完成时，即使回调中的数据列表为空，也可能已经收到全部行情。适配器遇到查询失败时，仍以同一请求 ID 完成响应。
 
 | 响应参数 `futu_error` | 含义 |
 |---|---|
@@ -291,6 +291,19 @@ async def inspect_market(data_client):
 | `query_failed` | 查询失败或原会话已经结束 |
 | `unsupported` | 适配器或已知的网关版本不支持请求 |
 | `volume_out_of_range` | 历史 K 线成交量超过本机 NautilusTrader 数量上限，整批拒绝转换 |
+
+上表是适配器发出的响应参数。NautilusTrader 拆分日期区间再合并响应时，可能丢弃子请求的 `futu_error`。需要在程序中区分失败和正常空结果时，在发出请求前订阅本地消息总线。
+
+```python
+from futu_opend_nt import FutuDataRequestFailure
+
+def on_failure(event: FutuDataRequestFailure) -> None:
+    print(event.correlation_id, event.request_type, event.reason)
+
+msgbus.subscribe(topic=FutuDataRequestFailure.TOPIC, handler=on_failure)
+```
+
+每个失败的适配器请求在完成前发出一次通知，正常空结果不发通知。`request_id` 标识实际请求，`correlation_id` 指向直接上级请求，没有上级时与 `request_id` 相同。一次上层请求可能对应多个区间。通知不包含原始回包、错误文本或调用方参数，关闭外部发布。直接调用异步查询方法时仍需处理方法抛出的异常。
 
 同一连接上的客户端按接口共享滚动 30 秒的请求额度。[快照](https://openapi.futunn.com/futu-api-doc/quote/get-market-snapshot.html)、[历史 K 线首页](https://openapi.futunn.com/futu-api-doc/quote/request-history-kline.html)和[期权到期日](https://openapi.futunn.com/futu-api-doc/quote/get-option-expiration-date.html)各 60 次，[板块成分](https://openapi.futunn.com/futu-api-doc/quote/get-plate-stock.html)和[期权链](https://openapi.futunn.com/futu-api-doc/quote/get-option-chain.html)各 10 次。超出后等待可用额度。历史翻页不重复计数。其他连接、独立进程和直接调用 `PyFutuClient` 的流量不计入这些本地计数器，网关仍可能拒绝请求。
 

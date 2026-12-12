@@ -461,18 +461,36 @@ def parse_futu_bar(
     if kl.get("is_blank", False):
         return None
 
+    value = _validated_bar_volume(kl)
+    ts_ns = event_time_ns(kl, bar_type.instrument_id, 0)
+    return _make_bar(kl, bar_type, instrument, value, ts_ns, ts_init, is_revision)
+
+
+def _validated_bar_volume(kl: dict) -> int | float:
+    """Reject incomplete OHLCV data, independently of local Quantity limits."""
     if not all(_finite_number(kl.get(field)) for field in ("open_price", "high_price", "low_price", "close_price")):
         raise ValueError("Missing or invalid OpenD OHLC prices")
     value = _volume_value(kl)
     if not _finite_number(value) or value < 0:
         raise ValueError("Missing or invalid OpenD K-line volume")
+    return value
+
+
+def _make_bar(
+    kl: dict,
+    bar_type: BarType,
+    instrument: Instrument | None,
+    value: int | float,
+    ts_ns: int,
+    ts_init: int | None = None,
+    is_revision: bool = False,
+) -> Bar:
     if value > QUANTITY_MAX:
         raise BarVolumeOutOfRange(
             f"OpenD K-line volume {value} at {kl.get('time') or kl.get('timestamp')} exceeds "
             f"NautilusTrader QUANTITY_MAX={int(QUANTITY_MAX)}. Use a shorter period or raw get_history_kl()."
         )
     volume = make_qty(value, instrument)
-    ts_ns = event_time_ns(kl, bar_type.instrument_id, 0)
 
     return Bar(
         bar_type=bar_type,
@@ -485,6 +503,32 @@ def parse_futu_bar(
         ts_init=ts_init if ts_init is not None else ts_ns,
         is_revision=is_revision,
     )
+
+
+def parse_futu_history(
+    rows: list[dict],
+    bar_type: BarType,
+    instrument: Instrument | None,
+    *,
+    start_ns: int | None,
+    end_ns: int | None,
+) -> list[Bar]:
+    """Validate every row, then materialize only the latest in-range revisions."""
+    selected: dict[int, tuple[dict, int | float]] = {}
+    for row in rows:
+        if row.get("is_blank", False):
+            continue
+        value = _validated_bar_volume(row)
+        stamp = event_time_ns(row, bar_type.instrument_id, 0)
+        if not stamp:
+            raise ValueError("Missing OpenD history timestamp")
+        if (start_ns is None or stamp >= start_ns) and (end_ns is None or stamp <= end_ns):
+            # The first K-line on a new page can revise the previous page's last one.
+            selected[stamp] = row, value
+    return [
+        _make_bar(row, bar_type, instrument, value, stamp)
+        for stamp, (row, value) in sorted(selected.items())
+    ]
 
 
 def parse_futu_bars(

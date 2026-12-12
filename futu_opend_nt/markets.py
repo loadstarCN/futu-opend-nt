@@ -1,17 +1,43 @@
-"""Read-only OpenD market sessions and local trading dates."""
+"""Read-only OpenD market queries and local data request failures."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 from datetime import date, datetime
+from typing import ClassVar, Literal
 
-from nautilus_trader.model.identifiers import InstrumentId
+from nautilus_trader.core.uuid import UUID4
+from nautilus_trader.model.data import BarType
+from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
 
 from futu_opend_nt.common import instrument_id_to_futu_security
 from futu_opend_nt.parsing.combo import is_spread_id
 
 type Security = tuple[int, str]
+type RequestFailureReason = Literal["query_failed", "unsupported", "volume_out_of_range"]
+
+
+@dataclass(frozen=True, slots=True)
+class FutuDataRequestFailure:
+    """One failed adapter request, published locally before its empty response.
+
+    Nautilus may split a request into several date ranges. The correlation ID
+    identifies the immediate parent, or the request itself for a direct call.
+    """
+
+    TOPIC: ClassVar[str] = "events.futu.data_request_failure"
+
+    client_id: ClientId
+    request_id: UUID4
+    correlation_id: UUID4
+    request_type: str
+    reason: RequestFailureReason
+    venue: Venue | None
+    instrument_id: InstrumentId | None
+    bar_type: BarType | None
+    ts_init: int
+
 
 # TradeDateMarket uses a different namespace from QotMarket. In particular
 # the US calendar is 2, whereas a US security carries market 11.

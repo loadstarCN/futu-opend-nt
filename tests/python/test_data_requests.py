@@ -16,6 +16,7 @@ from nautilus_trader.model.enums import AggregationSource, BarAggregation, Price
 from nautilus_trader.model.identifiers import InstrumentId
 from nautilus_trader.model.objects import QUANTITY_MAX
 
+from futu_opend_nt import FutuDataRequestFailure
 from futu_opend_nt.data import _bar_period_end_ns
 from futu_opend_nt.parsing.market_data import (
     BarVolumeOutOfRange,
@@ -73,12 +74,20 @@ def request_for(h, kind, callback=None, *, limit=1, step=1, iid=IID):
 def test_broker_failure_completes_real_message_bus_request_exactly_once(h, kind):
     engine = DataEngine(msgbus=h.msgbus, cache=h.cache, clock=h.clock)
     engine.register_client(h.client)
+    notices = []
+    h.msgbus.subscribe(topic=FutuDataRequestFailure.TOPIC, handler=notices.append)
     for method in ("get_static_info", "get_security_snapshot", "get_ticker", "get_history_kl", "get_order_book"):
         getattr(h.rust, method).side_effect = RuntimeError("offline")
     h.rust.stock_filter.side_effect = RuntimeError("offline")
     try:
-        h.run(send_request(h, kind, expected_count=0))
+        response = h.run(send_request(h, kind, expected_count=0))
         assert engine.response_count == 1
+        (notice,) = notices
+        assert notice.reason == "query_failed" and notice.client_id == h.client.id
+        assert notice.correlation_id == response.correlation_id
+        assert notice.instrument_id == (None if kind == "instruments" else IID)
+        assert notice.venue == IID.venue
+        assert notice.ts_init > 0 and "offline" not in repr(notice)
     finally:
         engine.dispose()
 
@@ -628,3 +637,82 @@ def test_historical_bar_request_publishes_once_per_timestamp_and_completes_after
         h.run(run())
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("case", ["empty", "unsupported", "volume_out_of_range", "query_failed"])
+def test_bar_result_failure_notice_is_local_and_precedes_the_parent_callback(h, case):
+    engine = DataEngine(msgbus=h.msgbus, cache=h.cache, clock=h.clock)
+    engine.register_client(h.client)
+    received = []
+    h.msgbus.subscribe(topic=FutuDataRequestFailure.TOPIC, handler=received.append)
+    h.rust.get_history_kl.return_value = []
+    if case == "volume_out_of_range":
+        h.rust.get_history_kl.return_value = [
+            dict(
+                timestamp=START.timestamp(), open_price=100, high_price=101, low_price=99,
+                close_price=101, volume=int(QUANTITY_MAX) + 1,
+            ),
+        ]
+    elif case == "query_failed":
+        h.rust.get_history_kl.side_effect = RuntimeError("sensitive gateway text")
+
+    async def run():
+        ready = asyncio.Event()
+
+        def callback(response):
+            received.append(response)
+            ready.set()
+
+        request = request_for(h, "bars", callback, step=4 if case == "unsupported" else 1)
+        request.params.clear()
+        request.params["custom"] = "sensitive caller data"
+        h.msgbus.request(endpoint="DataEngine.request", request=request)
+        await asyncio.wait_for(ready.wait(), 2)
+        assert not h.msgbus.is_pending_request(request.id)
+        assert received[-1].correlation_id == request.id and received[-1].data == []
+        if case == "empty":
+            assert len(received) == 1
+            return
+        notice, _ = received
+        assert isinstance(notice, FutuDataRequestFailure)
+        assert notice.request_id != notice.correlation_id == request.id
+        assert notice.request_type == "RequestBars" and notice.bar_type == request.bar_type
+        assert notice.reason == case and "sensitive" not in repr(notice)
+        assert "futu_error" not in request.params
+
+    try:
+        h.run(run())
+    finally:
+        engine.dispose()
+
+
+def test_listener_failure_does_not_prevent_original_response(h):
+    def unhealthy(notice):
+        raise RuntimeError("local handler failed")
+
+    h.msgbus.subscribe(topic=FutuDataRequestFailure.TOPIC, handler=unhealthy)
+    req = request_for(h, "bars", step=4)
+    result = collect(h, "bars", req)
+    assert result.params["futu_error"] == "unsupported" and not result.data
+
+
+def test_revised_or_out_of_range_volume_cannot_invalidate_the_selected_history(h):
+    valid = dict(timestamp=START.timestamp(), high_price=110, open_price=100, low_price=90, close_price=100, volume=9)
+    oversized = dict(valid, volume=int(QUANTITY_MAX) + 1)
+    h.rust.get_history_kl.return_value = [
+        dict(oversized, timestamp=START.timestamp() - 1),
+        oversized,
+        valid,
+        dict(oversized, timestamp=END.timestamp() + 1),
+        {"is_blank": True},
+    ]
+    result = collect(h, "bars", request_for(h, "bars", limit=0))
+    (bar,) = result.data
+    assert int(bar.volume) == 9 and bar.ts_event == START.value
+    assert "futu_error" not in result.params
+
+
+def test_history_missing_time_reports_failure_instead_of_appearing_empty(h):
+    h.rust.get_history_kl.return_value = [dict(high_price=110, open_price=100, low_price=90, close_price=100, volume=9)]
+    result = collect(h, "bars", request_for(h, "bars", limit=0))
+    assert result.params["futu_error"] == "query_failed" and not result.data

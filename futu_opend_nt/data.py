@@ -52,8 +52,10 @@ from futu_opend_nt.constants import (
 )
 from futu_opend_nt.limits import RequestWindow
 from futu_opend_nt.markets import (
+    FutuDataRequestFailure,
     FutuMarketState,
     FutuTradingDay,
+    RequestFailureReason,
     calendar_request,
     market_state_rows,
     requested_security,
@@ -66,7 +68,7 @@ from futu_opend_nt.parsing.market_data import (
     bar_spec_duration_ns,
     bar_spec_to_futu_kl_type,
     parse_futu_bar,
-    parse_futu_bars,
+    parse_futu_history,
     parse_futu_instrument_status,
     parse_futu_option_greeks,
     parse_futu_quote_tick,
@@ -1083,7 +1085,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 instrument = fresh[instrument_id]
         except Exception as e:
             self._log.error(f"Failed to request instrument {instrument_id}: {e}")
-            params = _error_params(request)
+            params = self._error_params(request)
         if instrument is None:
             self._handle_data_response(
                 DataType(Instrument, metadata={"instrument_id": instrument_id}), [],
@@ -1106,7 +1108,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 self._instrument_provider.add(instrument)
         except Exception as e:
             self._log.error(f"Failed to request instruments for {venue}: {e}")
-            instruments, params = [], _error_params(request)
+            instruments, params = [], self._error_params(request)
         self._handle_instruments(venue, instruments, request.id, request.start, request.end, params)
 
     async def _request_quote_ticks(self, request) -> None:
@@ -1131,9 +1133,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 ticks = _in_time_range(quotes, request)
             except Exception as e:
                 self._log.error(f"Failed to request quote ticks for {iid}: {e}")
-                params = _error_params(request)
+                params = self._error_params(request)
         else:
-            params = _error_params(request, "unsupported")
+            params = self._error_params(request, "unsupported")
         self._handle_quote_ticks(iid, ticks, request.id, request.start, request.end, params)
 
     async def _request_trade_ticks(self, request) -> None:
@@ -1165,9 +1167,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 ticks = sorted(_in_time_range(parsed, request), key=lambda tick: tick.ts_event)
             except Exception as e:
                 self._log.error(f"Failed to request trade ticks for {iid}: {e}")
-                params = _error_params(request)
+                params = self._error_params(request)
         else:
-            params = _error_params(request, "unsupported")
+            params = self._error_params(request, "unsupported")
         self._handle_trade_ticks(iid, ticks, request.id, request.start, request.end, params)
 
     async def _request_bars(self, request: RequestBars) -> None:
@@ -1179,7 +1181,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         kl_type = bar_spec_to_futu_kl_type(bar_type.spec)
         if kl_type is None or not self._supports_market_data(instrument_id):
             self._log.warning(f"Unsupported bar request: {bar_type}")
-            params = _error_params(request, "unsupported")
+            params = self._error_params(request, "unsupported")
         else:
             market, code = instrument_id_to_futu_security(instrument_id)
             try:
@@ -1197,33 +1199,34 @@ class FutuLiveDataClient(LiveMarketDataClient):
                     window=self._conn.history_limit,
                     **self._session_options(market, kl_type),
                 )
-                parsed = parse_futu_bars(result, bar_type, self._instrument_for(instrument_id))
-                # Adjacent pages can share a timestamp. Use the later revision.
-                by_time = {bar.ts_event: bar for bar in _in_time_range(parsed, request)}
-                bars = [by_time[ts] for ts in sorted(by_time)]
+                bars = parse_futu_history(
+                    result, bar_type, self._instrument_for(instrument_id),
+                    start_ns=dt_to_unix_nanos(request.start) if request.start is not None else None,
+                    end_ns=dt_to_unix_nanos(request.end) if request.end is not None else None,
+                )
                 self._log.info(f"Received {len(bars)} bars from Futu for {bar_type} [{begin_str} .. {end_str}]")
             except _UnsupportedQuoteFeature as e:
                 self._log.warning(f"Unsupported bar request for {bar_type}: {e}")
-                params = _error_params(request, "unsupported")
+                params = self._error_params(request, "unsupported")
             except BarVolumeOutOfRange as e:
                 self._log.error(f"Cannot represent {bar_type}: {e}")
-                params = _error_params(request, "volume_out_of_range")
+                params = self._error_params(request, "volume_out_of_range")
             except Exception as e:
                 self._log.error(f"Failed to request bars for {bar_type}: {e}")
-                params = _error_params(request)
+                params = self._error_params(request)
         self._handle_bars(bar_type, bars, request.id, request.start, request.end, params)
 
     async def _request_order_book_depth(self, request) -> None:
         """Complete historical depth requests without substituting today's book."""
         self._log.warning("OpenD does not supply historical order book depth")
         self._handle_order_book_depths(
-            request.instrument_id, [], request.id, request.start, request.end, _error_params(request, "unsupported"),
+            request.instrument_id, [], request.id, request.start, request.end, self._error_params(request, "unsupported"),
         )
 
     async def _request_order_book_deltas(self, request) -> None:
         """Newer Nautilus versions can also request historical L2 deltas."""
         self._log.warning("OpenD does not supply historical order book deltas")
-        self._respond_book(request, [], _error_params(request, "unsupported"))
+        self._respond_book(request, [], self._error_params(request, "unsupported"))
 
     def _respond_book(self, request, books: list[OrderBookDeltas], params: dict | None) -> None:
         data_type = DataType(OrderBookDeltas, metadata={"instrument_id": request.instrument_id})
@@ -1246,10 +1249,32 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 )]
             except Exception as e:
                 self._log.error(f"Failed to request order book snapshot for {iid}: {e}")
-                params = _error_params(request)
+                params = self._error_params(request)
         else:
-            params = _error_params(request, "unsupported")
+            params = self._error_params(request, "unsupported")
         self._respond_book(request, books, params)
+
+    def _error_params(self, request: Any, reason: RequestFailureReason = "query_failed") -> dict:
+        """Keep the error visible when the engine recombines child responses."""
+        bar_type = getattr(request, "bar_type", None)
+        iid = bar_type.instrument_id if bar_type is not None else getattr(request, "instrument_id", None)
+        failure = FutuDataRequestFailure(
+            client_id=self.id,
+            request_id=request.id,
+            correlation_id=getattr(request, "correlation_id", None) or request.id,
+            request_type=type(request).__name__,
+            reason=reason,
+            venue=getattr(request, "venue", None) or (iid.venue if iid is not None else None),
+            instrument_id=iid,
+            bar_type=bar_type,
+            ts_init=self._clock.timestamp_ns(),
+        )
+        try:
+            self._msgbus.publish(topic=failure.TOPIC, msg=failure, external_pub=False)
+        except Exception:
+            # A faulty local listener must not strand a pending request.
+            self._log.error("Failed to publish FutuDataRequestFailure to a local handler")
+        return {**(request.params or {}), "futu_error": reason}
 
 
 def _trade_key(row: dict, tick: TradeTick) -> tuple[int, int] | None:
@@ -1258,11 +1283,6 @@ def _trade_key(row: dict, tick: TradeTick) -> tuple[int, int] | None:
         return None
     # Receipt time changes on replay and cannot identify a print.
     return sequence, tick.ts_event if row.get("timestamp") or row.get("time") else 0
-
-
-def _error_params(request, reason: str = "query_failed") -> dict:
-    """Signal an unavailable result without mutating caller-owned request metadata."""
-    return {**(request.params or {}), "futu_error": reason}
 
 
 def _in_time_range[T: Data](rows: list[T], request: Any) -> list[T]:

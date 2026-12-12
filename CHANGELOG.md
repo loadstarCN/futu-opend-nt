@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Publish a local `FutuDataRequestFailure` before completing a failed market data request, including the parent correlation ID for grouped responses. Select the latest in-range K-line revision before converting volumes. Filter book and basic quote pushes by subscription owner.
 - Distinguish OpenD timeout, disconnect and unknown return codes from definite order rejections, even with localized messages. Verify socket ownership before retiring a quote subscription whose acknowledgement was lost.
 - Add a quote-only `doctor --check-reconnect` probe for fresh connections and stable instrument metadata. Display the local quantity maximum and version requirements for quote sessions and K-line periods.
 - Check the negotiated OpenD version before requesting newer K-line periods or US quote sessions. Report oversized historical volume as `futu_error=volume_out_of_range` without clipping or returning partial data.
