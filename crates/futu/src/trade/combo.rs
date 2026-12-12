@@ -88,7 +88,11 @@ pub async fn place_combo_order(
         conn_id: client.connection().conn_id().await,
         serial_no: client.connection().next_serial(),
     };
-    let body = request(packet_id, header, legs, qty, price, remark)?.encode_to_vec();
+    let request = request(packet_id, header, legs, qty, price, remark)?;
+    if !super::supports_release(client, 1007, 6708).await {
+        return Err(TradeError::InvalidOrder("option combos require OpenD 10.7.6708 or newer"));
+    }
+    let body = request.encode_to_vec();
     let reply = client.request(PROTO_TRD_PLACE_COMBO_ORDER, &body).await?;
     let response =
         Response::decode(reply.body.as_slice()).map_err(|e| TradeError::Decode(e.to_string()))?;

@@ -167,5 +167,27 @@ def test_explicit_us_session_never_silently_falls_back_on_old_opend(h):
     h.rust.subscribe.assert_not_called()
     h.run(h.client._subscribe_quote_ticks(US))
     h.rust.subscribe.assert_called_once_with([(11, "AAPL")], [2], True)
+    h.rust.get_server_build_no.assert_not_called()
     h.rust.server_version.return_value = 902
+    h.rust.get_server_build_no.return_value = 4207
     assert history(h, US_BAR).kwargs == {"session": 3}
+    h.rust.get_server_build_no.assert_called_once_with(expected_generation=1)
+
+
+@pytest.mark.parametrize("h", [{"us_session": "ALL"}], indirect=True)
+def test_session_selection_checks_the_build_before_using_quote_quota(h):
+    h.rust.server_version.return_value = 902
+    h.rust.get_server_build_no.return_value = 4206
+    h.run(h.client._subscribe_trade_ticks(US))
+    h.run(h.client._subscribe_bars(US_BAR))
+    req = SimpleNamespace(bar_type=US_BAR, params={}, limit=1, id="test", start=START, end=END)
+    h.client._handle_bars = MagicMock()
+    h.run(h.client._request_bars(req))
+    assert h.client._handle_bars.call_args.args[-1]["futu_error"] == "unsupported"
+    assert not h.client._active_streams
+    h.rust.get_history_kl.assert_not_called()
+    h.rust.subscribe.assert_not_called()
+    h.rust.get_server_build_no.reset_mock()
+    h.run(h.client._subscribe_quote_ticks(US))
+    h.rust.subscribe.assert_called_once_with([(11, "AAPL")], [2], True)
+    h.rust.get_server_build_no.assert_not_called()

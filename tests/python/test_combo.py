@@ -29,7 +29,15 @@ from futu_opend_nt.constants import (
 )
 from futu_opend_nt.parsing.combo import spread_legs
 from futu_opend_nt.providers import FutuInstrumentProvider
-from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint
+from tests.python.fake_opend import (
+    FakeOpenD,
+    f_bytes,
+    f_double,
+    f_str,
+    f_varint,
+    global_state_response,
+    init_connect_response,
+)
 from tests.python.test_data_live import Harness as DataHarness
 from tests.python.test_execution import ACC_ID, STRATEGY_ID, TRADER_ID, Harness
 
@@ -61,6 +69,7 @@ def static_info(code):
 @pytest.fixture
 def h():
     harness = Harness()
+    harness.rust.server_version.return_value = 1009
     harness.rust.place_combo_order.return_value = {"order_id_ex": EX_ID}
     yield harness
     harness.run(harness.client._disconnect())
@@ -473,6 +482,7 @@ def gateway(h):
     """Run the actual extension against a local OpenD protocol server."""
     client = pytest.importorskip("futu_opend_nt._rust").PyFutuClient()
     server = FakeOpenD().start()
+    server.handlers[1001] = lambda _: init_connect_response(version=1009)
     try:
         client.connect("127.0.0.1", server.port, "combo-test", 100, request_timeout_secs=1)
         h.client._client = client
@@ -605,6 +615,40 @@ def test_combo_over_tcp_from_nautilus_to_push_history_and_cancel(h, gateway):
     assert requests[-1].endswith(f_bytes(2, header) + f_varint(3, 0) + f_varint(4, 2) + f_str(16, EX_ID))
     client.modify_order(0, ACC_ID, 2, 54321, 2)
     assert requests[-1].endswith(f_bytes(2, header) + f_varint(3, 54321) + f_varint(4, 2))
+
+
+@pytest.mark.parametrize(("version", "build", "supported"), [
+    (904, 5418, False), (1007, 0, False), (1007, 6707, False), (1007, 6708, True), (1008, 0, True),
+])
+def test_option_combo_version_check_precedes_any_placement(h, version, build, supported):
+    h.rust.server_version.return_value = version
+    h.rust.get_server_build_no.return_value = build
+    order = order_for(h, load_spread(h), OrderSide.BUY)
+    assert h.rust.get_server_build_no.call_count == int(version == 1007)
+    assert h.rust.place_combo_order.call_count == int(supported)
+    assert (order.status == OrderStatus.SUBMITTED) == supported
+    if not supported:
+        assert order.status == OrderStatus.REJECTED
+        h.rust.get_order_list.assert_not_called()
+    h.rust.place_order.assert_not_called()
+
+
+@pytest.mark.parametrize(("version", "build", "supported"), [
+    (904, 5418, False), (1007, 6707, False), (1007, 6708, True), (1009, 6908, True),
+])
+def test_native_option_combo_requires_a_compatible_opend_version(gateway, version, build, supported):
+    client, server = gateway
+    client.disconnect()
+    server.handlers[1001] = lambda _: init_connect_response(version=version)
+    server.handlers[1002] = lambda _: global_state_response(version=version, build=build)
+    server.handlers[2227] = lambda _: f_varint(1, -1) + f_str(2, "mock broker rejection")
+    client.connect("127.0.0.1", server.port, "combo-test", 100, request_timeout_secs=1)
+    legs = [(11, LOW, 1, 1), (11, MID, 2, 2)]
+    with pytest.raises(RuntimeError if supported else ValueError, match="mock broker rejection" if supported else "10.7.6708"):
+        client.place_combo_order(0, ACC_ID, 2, legs, 1, 0)
+    assert sum(p == 1002 for p, _ in server.received) == int(version == 1007)
+    assert sum(p == 2227 for p, _ in server.received) == int(supported)
+    assert not any(p == 2202 for p, _ in server.received)
 
 
 def test_combo_transport_refuses_live_and_never_retries_lost_response(gateway):

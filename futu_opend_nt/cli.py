@@ -106,7 +106,12 @@ def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> 
 
 
 def _version_support(version: int, build: int) -> dict[str, bool | None]:
-    from futu_opend_nt.constants import FUTU_EXTENDED_KL_RELEASE, FUTU_QUOTE_SESSION_RELEASE
+    from futu_opend_nt.constants import (
+        FUTU_COMBO_ORDER_RELEASE,
+        FUTU_EXTENDED_KL_RELEASE,
+        FUTU_ORDER_SESSION_RELEASE,
+        FUTU_QUOTE_SESSION_RELEASE,
+    )
 
     def meets(minimum: tuple[int, int]) -> bool | None:
         if version <= 0 or (version == minimum[0] and build <= 0):
@@ -115,6 +120,8 @@ def _version_support(version: int, build: int) -> dict[str, bool | None]:
 
     return {
         "us_quote_sessions": meets(FUTU_QUOTE_SESSION_RELEASE),
+        "us_order_sessions": meets(FUTU_ORDER_SESSION_RELEASE),
+        "option_combo_orders": meets(FUTU_COMBO_ORDER_RELEASE),
         "bars_10m_2h_3h_4h": meets(FUTU_EXTENDED_KL_RELEASE),
     }
 
@@ -365,6 +372,8 @@ def _print_report(report: dict[str, Any]) -> None:
         labels = {True: "yes", False: "no", None: "unknown"}
         print(
             f"OpenD version support  US quote sessions {labels[support['us_quote_sessions']]}  "
+            f"US order sessions {labels[support['us_order_sessions']]}  "
+            f"Option combos {labels[support['option_combo_orders']]}  "
             f"10m/2h/3h/4h bars {labels[support['bars_10m_2h_3h_4h']]}"
         )
     if "reconnected" in report:

@@ -185,6 +185,8 @@ FUTU_KL_TYPE_240MIN = 15
 # (major * 100 + minor, build number) as reported by GetGlobalState.
 FUTU_EXTENDED_KL_RELEASE = (1005, 6508)
 FUTU_QUOTE_SESSION_RELEASE = (902, 4207)
+FUTU_ORDER_SESSION_RELEASE = (904, 5408)
+FUTU_COMBO_ORDER_RELEASE = (1007, 6708)
 
 # OpenD 10.5.6508 added these four periods together.
 FUTU_KL_TYPES_SINCE_10_5 = frozenset({

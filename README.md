@@ -211,6 +211,8 @@ self.cancel_all_orders(instrument_id)
 [组合下单接口](https://openapi.futunn.com/futu-api-doc/en/trade/place-combo-order.html)
 实现。请选择支持期权的美国市场模拟账户。若有多个账户，请在配置中指定 `acc_id` 并匹配 `account_type`。
 
+组合委托需要 [OpenD 10.7.6708](https://openapi.futunn.com/futu-api-doc/changelog/changelog.html) 或更新版本。连接到 10.7 时，适配器会在提交前查询构建号。版本过低或无法核实时，不发送组合委托，也不会拆成单腿委托。版本满足要求后，仍需核实账户权限和合约资格。
+
 以下配置只构建品种 ID 和客户端配置，不连接网关。示例合约代码需换成 OpenD 当前期权链中的有效代码。
 
 ```python
@@ -277,7 +279,7 @@ futu-opend-nt doctor --quotes-only --instrument AAPL.NASDAQ --market-state --cal
 
 输出只记录市场和各类记录数，不列出账户、订单号、标的或金额。组合单单独计数并跳过转换。两次查询之间数据可能变化。空列表可以通过连通性检查，不能证明已验证成交或持仓转换。此模式与行情检查互斥，不订阅推送、不解锁、不下单，也不读取实盘余额、委托或持仓。
 
-JSON 报告中的 `quantity_max` 是当前安装的 NautilusTrader 能表示的最大数量。`version_support` 按 OpenD 版本和构建号提示美股时段选择及新增 K 线周期是否可用，`null` 表示版本信息不足。权限和具体标的仍需单独核实。
+JSON 报告中的 `quantity_max` 是当前安装的 NautilusTrader 能表示的最大数量。`version_support` 分别检查美股行情时段（`us_quote_sessions`）、美股委托时段（`us_order_sessions`）、期权组合委托（`option_combo_orders`）和新增 K 线周期（`bars_10m_2h_3h_4h`）的版本要求。`null` 表示版本信息不足。权限和具体标的仍需单独核实。
 
 使用加密连接时传入 `--rsa-key-path`。如果未协商成功，诊断会在查询账户之前退出。`--timeout` 分别限制 TCP 连接、握手和每次请求的应答等待时间，单位为秒。检查通过返回 0，查询或登录失败返回 1，参数错误返回 2。
 
@@ -383,7 +385,9 @@ data_config = FutuDataClientConfig(us_session="ETH", rehab_type=0)
 | `DAY`、`WEEK`、`YEAR` | 1 |
 | `MONTH` | 1（月线）、3（季线） |
 
-10 分钟和 2、3、4 小时周期需要 [OpenD 10.5.6508](https://openapi.futunn.com/futu-api-doc/changelog/changelog.html) 或更新版本。适配器按连接握手提供的主、次版本检查。版本过低时拒绝对应订阅和历史请求，不会自动改用其他周期。握手未提供补丁号，具体构建和权限仍以网关响应为准。
+10 分钟和 2、3、4 小时周期需要 [OpenD 10.5.6508](https://openapi.futunn.com/futu-api-doc/changelog/changelog.html) 或更新版本。使用这些周期时，若网关为 10.5，适配器会在订阅或查询历史前核对构建号。美股行情时段选择在 9.2 上也会进行相同检查。成功的查询结果仅在当前连接内复用。
+
+确认版本过低时，适配器拒绝对应订阅，历史请求返回 `unsupported`，不会自动改用其他周期或时段。构建号查询暂时失败时，历史请求返回 `query_failed`，重连恢复流程会重试已有的订阅需求。
 
 K 线的 `ts_event` 保留 OpenD 的时间标签。分钟线可能以周期末尾标记，例如美股常规时段第一根一分钟线可能标为纽约时间 09:31。下一根 K 线到达时，客户端会发出上一根完成的 K 线。没有后续推送时，分钟线和小时线保守地从标签时间再等待一个周期，日线及更长周期按市场当地的日历边界结束，另保留 2 秒宽限。该边界不会预测交易所的休市或提前收盘时间。
 

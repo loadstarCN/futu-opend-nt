@@ -648,34 +648,44 @@ class FutuLiveDataClient(LiveMarketDataClient):
             return False
         return True
 
-    def _require_quote_version(self, release: tuple[int, int], feature: str) -> None:
-        # The handshake carries major and minor only. Let OpenD decide when
-        # the build is unknown or a legacy transport has no version accessor.
+    async def _require_quote_version(self, release: tuple[int, int], feature: str) -> None:
+        # Only the boundary minor needs a build lookup. Native clients cache
+        # a successful lookup for the lifetime of this connection.
         getter = getattr(self._client, "server_version", None)
         version = getter() if callable(getter) else None
         minimum, build = release
-        if type(version) is int and 0 < version < minimum:
-            required = f"{minimum // 100}.{minimum % 100}.{build}"
-            raise _UnsupportedQuoteFeature(
-                f"{feature} requires OpenD {required} or later, connected to {version // 100}.{version % 100}"
+        if type(version) is not int or version <= 0 or version > minimum:
+            return  # Defer to OpenD for legacy transports without a handshake version.
+        connected = f"{version // 100}.{version % 100}"
+        if version == minimum:
+            actual = await self._read_quote(
+                self._client.get_server_build_no, expected_generation=self._conn.generation,
             )
+            if type(actual) is not int or actual <= 0:
+                # A failed lookup is retryable when restoring subscriptions.
+                raise RuntimeError(f"Unable to verify OpenD build for {feature}")
+            if actual >= build:
+                return
+            connected += f".{actual}"
+        required = f"{minimum // 100}.{minimum % 100}.{build}"
+        raise _UnsupportedQuoteFeature(f"{feature} requires OpenD {required} or later, connected to {connected}")
 
-    def _session_options(self, market: int, kl_type: int | None) -> dict[str, int]:
+    async def _session_options(self, market: int, kl_type: int | None) -> dict[str, int]:
         if kl_type in FUTU_KL_TYPES_SINCE_10_5:
-            self._require_quote_version(FUTU_EXTENDED_KL_RELEASE, "10-minute and 2/3/4-hour K-lines")
+            await self._require_quote_version(FUTU_EXTENDED_KL_RELEASE, "10-minute and 2/3/4-hour K-lines")
         # A missing K-line type denotes the ticker stream, never level-1/depth.
         if market != FUTU_QOT_MARKET_US or (kl_type is not None and kl_type not in FUTU_SESSION_KL_TYPES):
             return {}
         session = FUTU_QUOTE_SESSIONS[self._config.us_session]
         if session:
-            self._require_quote_version(FUTU_QUOTE_SESSION_RELEASE, "US quote session selection")
+            await self._require_quote_version(FUTU_QUOTE_SESSION_RELEASE, "US quote session selection")
         return {"session": session} if session else {}
 
-    def _subscription_options(self, market: int, sub_type: int) -> dict[str, int]:
+    async def _subscription_options(self, market: int, sub_type: int) -> dict[str, int]:
         kl_type = FUTU_SUB_TYPE_TO_KL_TYPE.get(sub_type)
         if kl_type is None and sub_type != FUTU_SUB_TYPE_TICKER:
             return {}
-        options = self._session_options(market, kl_type)
+        options = await self._session_options(market, kl_type)
         if kl_type is not None and self._config.rehab_type != FUTU_REHAB_TYPE_FORWARD:
             # With no regPushRehabTypeList OpenD uses forward adjustment.
             options["rehab_type"] = self._config.rehab_type
@@ -713,7 +723,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             if is_sub and key in self._active_streams:
                 return True
             try:
-                options = self._subscription_options(market, sub_type) if is_sub else None
+                options = await self._subscription_options(market, sub_type) if is_sub else None
                 await self._conn.change_quote(self._quote_owner, generation, key, options)
             except Exception as e:
                 if not is_sub:
@@ -1245,7 +1255,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                     market, code, rehab_type, kl_type, begin_str, end_str, limit,
                     # Only the initial page counts. Rust follows all cursors.
                     window=self._conn.history_limit,
-                    **self._session_options(market, kl_type),
+                    **(await self._session_options(market, kl_type)),
                 )
                 bars = parse_futu_history(
                     result, bar_type, self._instrument_for(instrument_id),

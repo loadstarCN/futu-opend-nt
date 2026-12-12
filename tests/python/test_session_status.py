@@ -83,6 +83,7 @@ def test_subscriptions_degrade_on_downgrade_and_recover_when_demand_is_retired()
     h.rust.is_connected.return_value = True
     h.rust.connection_generation.return_value = 1
     h.rust.server_version.return_value = 1005
+    h.rust.get_server_build_no.return_value = 6508
     try:
         h.run(client._subscribe_bars(bar))
         h.rust.connection_generation.return_value = 2

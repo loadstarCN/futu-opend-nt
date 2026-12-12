@@ -8,6 +8,14 @@ pub use account::TradeError;
 
 use crate::generated::trd_common::TrdHeader;
 
+/// InitConnect omits the build number. Resolve it only on the boundary
+/// release, on the same socket which will carry the order.
+async fn supports_release(client: &crate::client::FutuClient, version: i32, build: i32) -> bool {
+    let Some(info) = client.init_response() else { return false };
+    info.server_ver > version || (info.server_ver == version
+        && client.get_server_build_no().await.is_ok_and(|current| current >= build))
+}
+
 /// An empty or misrouted success must never look like an empty account or
 /// a confirmed command. Keep raw account identifiers out of error messages.
 fn checked_payload<T>(

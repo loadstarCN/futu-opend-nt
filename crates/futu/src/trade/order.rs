@@ -47,11 +47,7 @@ pub async fn place_order(
     ).await
 }
 
-fn check_order_session(
-    order: &crate::generated::trd_place_order::C2s,
-    version: Option<i32>,
-    build: Option<i32>,
-) -> Result<(), TradeError> {
+fn check_order_session(order: &crate::generated::trd_place_order::C2s) -> Result<(), TradeError> {
     use crate::generated::common::Session;
     use crate::generated::trd_common::{OrderType, TimeInForce, TrdEnv, TrdMarket, TrdSecMarket};
     let Some(raw) = order.session else { return Ok(()) };
@@ -80,11 +76,6 @@ fn check_order_session(
     {
         return Err(TradeError::InvalidOrder("unsupported time in force for US order session"));
     }
-    // Session.ALL arrived in 9.4.5408. InitConnect omits the build number.
-    // Never allow an older server to silently discard this constraint.
-    if version.is_none_or(|v| v < 904 || (v == 904 && build.is_none_or(|n| n < 5408))) {
-        return Err(TradeError::InvalidOrder("explicit US order session requires OpenD 9.4.5408 or newer"));
-    }
     Ok(())
 }
 
@@ -111,12 +102,6 @@ pub async fn place_order_in_session(
     trail_spread: Option<f64>,
     session: Option<i32>,
 ) -> Result<crate::generated::trd_place_order::Response, TradeError> {
-    let version = client.init_response().map(|info| info.server_ver);
-    let build = if session.is_some() && version == Some(904) {
-        client.get_server_build_no().await.ok()
-    } else {
-        None
-    };
     let header = crate::generated::trd_common::TrdHeader {
         trd_env,
         acc_id,
@@ -148,7 +133,10 @@ pub async fn place_order_in_session(
         trail_spread,
         session,
     };
-    check_order_session(&c2s, version, build)?;
+    check_order_session(&c2s)?;
+    if session.is_some() && !super::supports_release(client, 904, 5408).await {
+        return Err(TradeError::InvalidOrder("explicit US order session requires OpenD 9.4.5408 or newer"));
+    }
 
     let request = crate::generated::trd_place_order::Request { c2s };
     let body = request.encode_to_vec();
@@ -282,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_order_session_requires_a_confirmed_build_and_compatible_account() {
+    fn explicit_order_session_requires_a_compatible_account_and_no_legacy_flag() {
         let mut order = crate::generated::trd_place_order::C2s {
             header: crate::generated::trd_common::TrdHeader {
                 trd_env: 0,
@@ -294,20 +282,15 @@ mod tests {
             session: Some(1),
             ..Default::default()
         };
-        for version in [None, Some(0), Some(904)] {
-            assert!(check_order_session(&order, version, None).is_err());
-        }
-        assert!(check_order_session(&order, Some(904), Some(5407)).is_err());
-        assert!(check_order_session(&order, Some(904), Some(5408)).is_ok());
-        assert!(check_order_session(&order, Some(906), None).is_ok());
+        assert!(check_order_session(&order).is_ok());
         order.session = Some(3);
-        assert!(check_order_session(&order, Some(906), None).is_err());
+        assert!(check_order_session(&order).is_err());
         order.header.trd_env = 1;
-        assert!(check_order_session(&order, Some(906), None).is_ok());
+        assert!(check_order_session(&order).is_ok());
         order.fill_outside_rth = Some(false);
-        assert!(check_order_session(&order, Some(906), None).is_err());
+        assert!(check_order_session(&order).is_err());
         order.session = None;
-        assert!(check_order_session(&order, None, None).is_ok());
+        assert!(check_order_session(&order).is_ok());
     }
 
     #[test]

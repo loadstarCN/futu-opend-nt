@@ -381,7 +381,18 @@ def test_optional_market_inspection_stays_read_only_and_redacted(gateway, capsys
     ],
 )
 def test_version_hints_use_known_builds_and_distinguish_unknowns(version, build, sessions, periods):
-    assert _version_support(version, build) == {"us_quote_sessions": sessions, "bars_10m_2h_3h_4h": periods}
+    hints = _version_support(version, build)
+    assert hints["us_quote_sessions"] == sessions and hints["bars_10m_2h_3h_4h"] == periods
+
+
+@pytest.mark.parametrize(("version", "build", "sessions", "combos"), [
+    (0, 0, None, None), (904, 0, None, False), (904, 5407, False, False),
+    (904, 5408, True, False), (904, 5418, True, False), (1007, 0, True, None),
+    (1007, 6707, True, False), (1007, 6708, True, True), (1009, 6908, True, True),
+])
+def test_version_hints_distinguish_order_sessions_and_combos(version, build, sessions, combos):
+    hints = _version_support(version, build)
+    assert hints["us_order_sessions"] == sessions and hints["option_combo_orders"] == combos
 
 
 @pytest.mark.parametrize("failure", [None, "snapshot", "instrument_changed", "quote_login"])
@@ -406,7 +417,9 @@ def test_quote_reconnect_compares_metadata_without_accounts_subscriptions_or_his
     result = json.loads(out.out)
     assert result["reconnected"] == (failure is None)
     assert result["quantity_max"] == int(QUANTITY_MAX)
-    assert result["version_support"] == {"us_quote_sessions": True, "bars_10m_2h_3h_4h": True}
+    assert result["version_support"] == {
+        "us_quote_sessions": True, "us_order_sessions": True, "option_combo_orders": True, "bars_10m_2h_3h_4h": True,
+    }
     if failure:
         assert failure in result["errors"]
     else:

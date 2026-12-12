@@ -56,11 +56,13 @@ from futu_opend_nt.connection import FutuConnectionManager, outcome_unknown
 from futu_opend_nt.constants import (
     FUTU_ACC_TYPE_CASH,
     FUTU_ACC_TYPE_MARGIN,
+    FUTU_COMBO_ORDER_RELEASE,
     FUTU_CURRENCY_USD,
     FUTU_FILL_STATUS_CANCELLED,
     FUTU_FILL_STATUS_CHANGED,
     FUTU_MODIFY_ORDER_OP_CANCEL,
     FUTU_MODIFY_ORDER_OP_NORMAL,
+    FUTU_ORDER_SESSION_RELEASE,
     FUTU_ORDER_SESSIONS,
     FUTU_ORDER_STATUS_ACTIVE,
     FUTU_ORDER_STATUS_FILL_CANCELLED,
@@ -1322,21 +1324,23 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     # Commands
     # ------------------------------------------------------------------
 
-    async def _check_session_version(self, generation: int, timeout: float) -> None:
-        # Resolve 9.4's build before reserving a dispatch. The native client
+    async def _check_order_version(self, generation: int, timeout: float, *, combo: bool) -> None:
+        # Resolve a boundary build before reserving a dispatch. The native client
         # caches the result on that socket and verifies it again at placement.
+        minimum, required = FUTU_COMBO_ORDER_RELEASE if combo else FUTU_ORDER_SESSION_RELEASE
+        feature = "Option combo" if combo else "Explicit US order session"
         try:
             version = self._client.server_version()
-            if type(version) is int and version > 904:
+            if type(version) is int and version > minimum:
                 return
-            if type(version) is int and version == 904:
+            if type(version) is int and version == minimum:
                 async with asyncio.timeout(timeout):
                     build = await asyncio.to_thread(self._client.get_server_build_no, **self._pin(generation))
-                if type(build) is int and build >= 5408:
+                if type(build) is int and build >= required:
                     return
         except Exception:
-            raise ValueError("Unable to verify OpenD support for the requested US order session") from None
-        raise ValueError("Explicit US order session requires OpenD 9.4.5408 or newer")
+            raise ValueError(f"Unable to verify OpenD support for {feature.lower()}") from None
+        raise ValueError(f"{feature} requires OpenD {minimum // 100}.{minimum % 100}.{required} or newer")
 
     async def _write_trade[T](
         self, order: Order, market: int, method: Callable[..., T], *args: Any, change: _OrderChange | None = None,
@@ -1358,13 +1362,14 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
         try:
             timeout = self._config.request_timeout
-            if order_session is not None:
+            combo = change is None and is_spread_id(order.instrument_id)
+            if order_session is not None or combo:
                 self._check_dispatch(session, market, order, change)
                 deadline = monotonic() + timeout
-                await self._check_session_version(session.generation, timeout)
+                await self._check_order_version(session.generation, timeout, combo=combo)
                 timeout = deadline - monotonic()
                 if timeout <= 0:
-                    raise ValueError("OpenD order expired while verifying session support")
+                    raise ValueError("OpenD order expired while verifying gateway support")
             return await window.dispatch(timeout, prepare)
         except ValueError as exc:
             if dispatched:

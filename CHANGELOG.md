@@ -6,6 +6,7 @@
 
 The candidate includes the 0.8 market data and 0.9 execution milestones below. The remaining gateway checks are tracked in the [readiness checklist](docs/1.0-readiness.md). This candidate has not been published to PyPI.
 
+- Check the OpenD build before requesting US quote sessions or newer bar periods on a boundary release. Require OpenD 10.7.6708 or newer for option combo orders. Report support for quote sessions, order sessions, combo orders and bar periods separately in `doctor`.
 - Prevent a delayed copy of a pre-amendment order from reverting a confirmed edit. Allow a newer broker revision or an explicit matching amendment to restore earlier terms.
 - Publish local `FutuSessionStatus` transitions separately for data and execution. Discard order pushes polled across a socket replacement. Verify the public example with a full `TradingNode`, including two reconnections and a missed fill, using a loopback gateway.
 - Allow an explicit `FUTU_SESSION` on a US equity limit order with a compatible gateway. Keep quote settings and the legacy hours flag separate. Retain the returned session code on order pushes and queries.

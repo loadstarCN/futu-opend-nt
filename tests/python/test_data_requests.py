@@ -30,7 +30,17 @@ from futu_opend_nt.parsing.market_data import (
     parse_order_book_to_quote_tick,
     parse_push_order_book,
 )
-from tests.python.fake_opend import FakeOpenD, basic_qot_push, f_bytes, f_double, f_str, f_varint, init_connect_response
+from tests.python.fake_opend import (
+    FakeOpenD,
+    basic_qot_push,
+    f_bytes,
+    f_double,
+    f_str,
+    f_varint,
+    global_state_response,
+    init_connect_response,
+    ok_empty_response,
+)
 from tests.python.test_data_live import HK, IID, Harness, book_push, kl_push
 
 START = pd.Timestamp("2024-06-14T01:30:00Z")
@@ -550,6 +560,33 @@ def test_server_version_follows_handshake_without_an_extra_request():
         server.stop()
 
 
+def test_quote_build_probe_is_shared_by_subscriptions_and_history_until_reconnect(h):
+    raw = pytest.importorskip("futu_opend_nt._rust").PyFutuClient()
+    h.client._client = h.client._conn.client = raw
+    server = FakeOpenD().start()
+    server.handlers[1001] = lambda _: init_connect_response(version=1005)
+    server.handlers[3001] = lambda _: ok_empty_response()
+    server.handlers[3103] = lambda _: response(b"")
+    try:
+        for build in (6507, 6508):
+            server.handlers[1002] = lambda _, n=build: global_state_response(version=1005, build=n)
+            raw.connect("127.0.0.1", server.port, "build-test", 100, request_timeout_secs=2)
+            req = request_for(h, "bars", step=10)
+            h.run(h.client._subscribe_bars(req.bar_type))
+            result = collect(h, "bars", req)
+            if build == 6507:
+                assert result.params["futu_error"] == "unsupported"
+                assert not h.client._active_streams
+            else:
+                assert "futu_error" not in result.params
+                assert len(h.client._active_streams) == 1
+            raw.disconnect()
+        assert [proto for proto, _ in server.received if proto != 1004] == [1001, 1002, 1001, 1002, 3001, 3103]
+    finally:
+        raw.disconnect()
+        server.stop()
+
+
 @pytest.mark.parametrize("period", ["10-MINUTE", "2-HOUR", "3-HOUR", "4-HOUR"])
 def test_native_periods_require_compatible_gateway_before_subscribing_or_querying(h, period):
     bt = BarType.from_str(f"{IID}-{period}-LAST-EXTERNAL")
@@ -562,6 +599,7 @@ def test_native_periods_require_compatible_gateway_before_subscribing_or_queryin
     h.rust.get_history_kl.assert_not_called()
     h.rust.subscribe.assert_not_called()
     h.rust.server_version.return_value = 1005
+    h.rust.get_server_build_no.return_value = 6508
     h.rust.get_history_kl.return_value = []
     h.run(h.client._subscribe_bars(bt))
     assert "futu_error" not in collect(h, "bars", req).params
@@ -570,14 +608,68 @@ def test_native_periods_require_compatible_gateway_before_subscribing_or_queryin
     h.rust.subscribe.assert_called_once()
 
 
-def test_downgrade_keeps_demand_but_never_retries_an_incompatible_period_until_reconnect(h):
+@pytest.mark.parametrize(
+    ("build", "reason"),
+    [(6507, "unsupported"), (0, "query_failed"), (None, "query_failed"), (TimeoutError(), "query_failed")],
+)
+def test_extended_period_checks_the_build_before_subscribing_or_using_history_quota(h, build, reason):
+    h.rust.connection_generation.return_value = 7
+    h.rust.server_version.return_value = 1005
+    h.rust.get_server_build_no.side_effect = [build, build]
+    req = request_for(h, "bars", step=10)
+    h.run(h.client._subscribe_bars(req.bar_type))
+    assert not h.client._subscribed_bars and not h.client._active_streams
+    assert collect(h, "bars", req).params["futu_error"] == reason
+    assert h.rust.get_server_build_no.call_args_list == [call(expected_generation=7)] * 2
+    h.rust.get_history_kl.assert_not_called()
+    h.rust.subscribe.assert_not_called()
+
+
+def test_reconnect_during_build_lookup_rejects_the_old_result(h):
+    h.rust.connection_generation.return_value = 1
+    h.rust.server_version.return_value = 1005
+
+    def reconnect(*, expected_generation):
+        assert expected_generation == 1
+        h.rust.connection_generation.return_value = 2
+        return 6508
+
+    h.rust.get_server_build_no.side_effect = reconnect
+    assert collect(h, "bars", request_for(h, "bars", step=10)).params["futu_error"] == "query_failed"
+    assert h.rust.connection_generation.return_value == 2
+    h.rust.get_history_kl.assert_not_called()
+
+
+def test_build_lookup_timeout_can_recover_on_the_same_generation(h):
+    bt = BarType.from_str(f"{IID}-2-HOUR-LAST-EXTERNAL")
+    h.rust.connection_generation.return_value = 1
+    h.rust.server_version.return_value = 1006
+    h.run(h.client._subscribe_bars(bt))
+    h.rust.get_server_build_no.assert_not_called()
+    h.rust.connection_generation.return_value = 2
+    h.rust.server_version.return_value = 1005
+    h.rust.get_server_build_no.side_effect = [TimeoutError(), 6508]
+    h.rust.subscribe.reset_mock()
+    h.run(h.client._restore_subscriptions())
+    assert not h.client._incompatible_streams and not h.client._active_streams
+    assert h.client._restored_generation != 2
+    h.rust.subscribe.assert_not_called()
+    h.run(h.client._restore_subscriptions())
+    assert h.client._restored_generation == 2 and h.client._active_streams == {(1, "00700", 19)}
+    h.rust.subscribe.assert_called_once()
+
+
+@pytest.mark.parametrize("version", [904, 1005])
+def test_downgrade_keeps_demand_but_never_retries_an_incompatible_period_until_reconnect(h, version):
     bt = BarType.from_str(f"{IID}-2-HOUR-LAST-EXTERNAL")
     h.rust.server_version.return_value = 1005
+    h.rust.get_server_build_no.return_value = 6508
     h.rust.connection_generation.return_value = 1
     h.run(h.client._subscribe_bars(bt))
     h.run(h.client._subscribe_trade_ticks(IID))
     h.rust.connection_generation.return_value = 2
-    h.rust.server_version.return_value = 904
+    h.rust.server_version.return_value = version
+    h.rust.get_server_build_no.return_value = 6507
     h.rust.subscribe.reset_mock()
     h.run(h.client._restore_subscriptions())
     assert h.client._restored_generation == 2
