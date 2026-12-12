@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Expose the existing trailing parameters of `PyFutuClient.modify_order` in the Python type stubs. Check public parameter names, calling conventions and defaults against the installed Rust extension.
 - Reject late quotes, trades, books and bars after a reconnect or data-client restart. Surface missing response bodies. Instrument providers now propagate gateway failures for plates and option chains and stage combined loads before updating cached definitions.
 - Support NautilusTrader instrument subscriptions with an initial static snapshot and refresh on reconnect. Scope bulk subscriptions to loaded instruments at the requested venue. Discard replies after unsubscription.
 - Fetch instrument and venue responses from the current OpenD session. Reject incomplete stock-filter pages and stale spread legs, share listing limits, and route combined mainland results to their requested exchanges.

@@ -159,6 +159,9 @@ class PyFutuClient:
         qty: float | None = None,
         price: float | None = None,
         aux_price: float | None = None,
+        trail_type: int | None = None,
+        trail_value: float | None = None,
+        trail_spread: float | None = None,
     ) -> None: ...
     def get_order_list(self, trd_env: int, acc_id: int, trd_market: int) -> list[dict[str, Any]]: ...
     def get_order_fill_list(self, trd_env: int, acc_id: int, trd_market: int) -> list[dict[str, Any]]: ...

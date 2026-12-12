@@ -2,6 +2,9 @@
 name = "futu-opend-nt"
 version = "0.7.0"
 edition = "2021"
+description = "Independent Futu OpenD adapter compatible with NautilusTrader"
+license = "MIT"
+repository = "https://github.com/loadstarCN/futu-opend-nt"
 
 [lib]
 name = "futu_opend_nt"
