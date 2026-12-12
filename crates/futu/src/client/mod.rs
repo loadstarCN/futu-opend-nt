@@ -30,7 +30,10 @@ impl FutuClient {
     /// Create a new FutuClient and connect to OpenD.
     pub async fn connect(config: FutuConfig) -> Result<Self, ConnectionError> {
         let request_timeout = Duration::from_secs(config.request_timeout_secs.max(1));
-        let conn = Arc::new(FutuConnection::connect(config).await?);
+        let connection = tokio::time::timeout(request_timeout, FutuConnection::connect(config))
+            .await
+            .map_err(|_| ConnectionError::ConnectTimeout(request_timeout.as_secs()))??;
+        let conn = Arc::new(connection);
         let dispatcher = Arc::new(Dispatcher::new());
         let (connected_tx, _rx) = watch::channel(false);
 
@@ -52,7 +55,11 @@ impl FutuClient {
             return Ok(resp);
         }
 
-        let resp = init::init_connect(&self.conn).await?;
+        // InitConnect runs before the regular request dispatcher is available.
+        // A gateway accepting TCP without replying must not stall reconnects.
+        let resp = tokio::time::timeout(self.request_timeout, init::init_connect(&self.conn))
+            .await
+            .map_err(|_| ConnectionError::Timeout(self.request_timeout.as_secs(), init::PROTO_ID_INIT_CONNECT))??;
         tracing::info!("InitConnect success, keepalive_interval={}s", resp.keep_alive_interval);
 
         // Start keepalive with failure notification channel

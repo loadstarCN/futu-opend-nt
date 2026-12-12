@@ -181,6 +181,8 @@ pub enum ConnectionError {
     Decryption(String),
     #[error("connection disconnected")]
     Disconnected,
+    #[error("TCP connection timed out after {0}s")]
+    ConnectTimeout(u64),
     #[error("request timed out after {0}s (proto_id={1})")]
     Timeout(u64, u32),
 }

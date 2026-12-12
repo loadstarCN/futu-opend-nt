@@ -40,6 +40,21 @@ def _wait(predicate, timeout: float = 3.0) -> bool:
 
 
 class TestConnectionLifecycle:
+    def test_handshake_timeout_allows_clean_retry(self, server):
+        client = PyFutuClient()
+        server.ignore_protos.add(1001)
+        try:
+            with pytest.raises(RuntimeError, match="timed out.*1001"):
+                _connect(client, server, timeout=1)
+            assert not client.is_connected()
+            assert client.connection_generation() == 0
+            server.ignore_protos.clear()
+            _connect(client, server)
+            assert client.is_connected()
+            assert client.connection_generation() == 1
+        finally:
+            client.disconnect()
+
     def test_handshake_request_and_push(self, server):
         client = PyFutuClient()
         _connect(client, server)

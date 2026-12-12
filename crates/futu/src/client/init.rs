@@ -3,7 +3,7 @@ use crate::client::connection::{FutuConnection, ConnectionError};
 use crate::protocol::encryption::RsaCipher;
 
 /// ProtoID for InitConnect
-const PROTO_ID_INIT_CONNECT: u32 = 1001;
+pub(super) const PROTO_ID_INIT_CONNECT: u32 = 1001;
 
 /// `Common.PacketEncAlgo` values.
 const PACKET_ENC_ALGO_FTAES_ECB: i32 = 0;

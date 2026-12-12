@@ -24,8 +24,8 @@ pub struct FutuConfig {
     pub reconnect: bool,
     /// Reconnect interval in seconds
     pub reconnect_interval_secs: u64,
-    /// Maximum time to wait for a response to a request before failing with
-    /// `ConnectionError::Timeout` (default: 15s).
+    /// Separate deadlines for TCP connection, InitConnect and each request
+    /// response (default 15s per stage, minimum 1s).
     pub request_timeout_secs: u64,
 }
 
