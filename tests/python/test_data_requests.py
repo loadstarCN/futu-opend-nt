@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
-from unittest.mock import AsyncMock, call
+from unittest.mock import call
 
 import pandas as pd
 import pytest
@@ -72,7 +72,7 @@ def test_broker_failure_completes_real_message_bus_request_exactly_once(h, kind)
     engine.register_client(h.client)
     for method in ("get_static_info", "get_security_snapshot", "get_ticker", "get_history_kl", "get_order_book"):
         getattr(h.rust, method).side_effect = RuntimeError("offline")
-    h.client._instrument_provider.load_all_async = AsyncMock(side_effect=RuntimeError("offline"))
+    h.rust.stock_filter.side_effect = RuntimeError("offline")
     try:
         h.run(send_request(h, kind, expected_count=0))
         assert engine.response_count == 1

@@ -99,6 +99,7 @@ class FutuConnectionManager:
         self._quotes: dict[QuoteKey, _QuoteStream] = {}
         self._retire_lock = asyncio.Lock()
         self.market_state_limit = RequestWindow(10)
+        self.stock_filter_limit = RequestWindow(10)
         self.trading_days_limit = RequestWindow(30)
 
     @property

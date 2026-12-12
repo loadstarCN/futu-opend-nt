@@ -54,8 +54,7 @@ from futu_opend_nt.markets import (
     requested_security,
     trading_days,
 )
-from futu_opend_nt.parsing.combo import is_spread_id
-from futu_opend_nt.parsing.instruments import parse_futu_instrument
+from futu_opend_nt.parsing.combo import is_spread_id, spread_legs
 from futu_opend_nt.parsing.market_data import (
     HAS_OPTION_GREEKS,
     bar_spec_duration_ns,
@@ -145,7 +144,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             config=config,
         )
         self._client = client
-        self._instrument_provider = instrument_provider
+        self._instrument_provider: FutuInstrumentProvider = instrument_provider
         self._config = config
         self._conn = connection or FutuConnectionManager(
             client=client,
@@ -869,27 +868,29 @@ class FutuLiveDataClient(LiveMarketDataClient):
         # forward prices here, and an option's last price is not a forward.
         self._handle_forward_prices([], request.id, request.params)
 
+    async def _fresh_instruments(self, ids: list[InstrumentId]) -> dict[InstrumentId, Instrument]:
+        generation = self._conn.generation
+        self._check_quote_session(generation)
+        instruments = await self._instrument_provider.fetch_ids_async(ids, ts_init=self._clock.timestamp_ns())
+        self._check_quote_session(generation)
+        return {instrument.id: instrument for instrument in instruments}
+
     async def _request_instrument(self, request) -> None:
         """Complete the request even if OpenD has no matching instrument."""
         instrument_id = request.instrument_id
         instrument = None
         params = request.params
         try:
-            if is_spread_id(instrument_id):
-                await self._instrument_provider.load_async(instrument_id)
-                spread = self._instrument_provider.find(instrument_id)
-                if spread is not None:
-                    for leg_id, _ in spread.legs():
-                        self._handle_data(self._instrument_provider.find(leg_id))
-                    instrument = spread
-            else:
-                security = instrument_id_to_futu_security(instrument_id)
-                rows = await asyncio.to_thread(self._client.get_static_info, [security])
-                if rows:
-                    (info,) = rows
-                    instrument = parse_futu_instrument(info, self._clock.timestamp_ns(), requested_id=instrument_id)
-                    if instrument is None:
-                        raise ValueError("OpenD returned incompatible instrument metadata")
+            fresh = await self._fresh_instruments([instrument_id])
+            if fresh:
+                if instrument_id not in fresh:
+                    raise ValueError("OpenD returned incomplete or incompatible spread legs")
+                if is_spread_id(instrument_id):
+                    for leg_id, _ in spread_legs(instrument_id):
+                        self._instrument_provider.add(fresh[leg_id])
+                        self._handle_data(fresh[leg_id])
+                self._instrument_provider.add(fresh[instrument_id])
+                instrument = fresh[instrument_id]
         except Exception as e:
             self._log.error(f"Failed to request instrument {instrument_id}: {e}")
             params = _error_params(request)
@@ -902,12 +903,16 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._handle_instrument(instrument, request.id, request.start, request.end, params)
 
     async def _request_instruments(self, request) -> None:
-        """Request every instrument of a venue (enumerated through the provider)."""
+        """Only return definitions from the current venue query."""
         venue: Venue = request.venue
         params = request.params
         try:
-            await self._instrument_provider.load_all_async({"venues": [venue]})
-            instruments = [i for i in self._instrument_provider.list_all() if i.id.venue == venue]
+            generation = self._conn.generation
+            self._check_quote_session(generation)
+            instruments = await self._instrument_provider.fetch_venue_async(venue, ts_init=self._clock.timestamp_ns())
+            self._check_quote_session(generation)
+            for instrument in instruments:
+                self._instrument_provider.add(instrument)
         except Exception as e:
             self._log.error(f"Failed to request instruments for {venue}: {e}")
             instruments, params = [], _error_params(request)

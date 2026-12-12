@@ -94,6 +94,7 @@ class FutuLiveDataClientFactory(LiveDataClientFactory):
         provider = FutuInstrumentProvider(
             client=manager.client,
             config=config.instrument_provider,
+            stock_filter_limit=manager.stock_filter_limit,
         )
 
         return FutuLiveDataClient(
@@ -126,6 +127,7 @@ class FutuLiveExecClientFactory(LiveExecClientFactory):
         provider = FutuInstrumentProvider(
             client=manager.client,
             config=config.instrument_provider,
+            stock_filter_limit=manager.stock_filter_limit,
         )
 
         return FutuLiveExecutionClient(

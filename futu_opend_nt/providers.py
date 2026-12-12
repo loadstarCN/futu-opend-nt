@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from itertools import batched
 from typing import Any
 
 from nautilus_trader.common.providers import InstrumentProvider
@@ -10,8 +11,10 @@ from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.model.identifiers import InstrumentId, Venue
 from nautilus_trader.model.instruments import Instrument, OptionContract
 
-from futu_opend_nt.common import instrument_id_to_futu_security
-from futu_opend_nt.constants import VENUE_TO_FUTU_MARKET
+from futu_opend_nt.common import futu_security_to_instrument_id, instrument_id_to_futu_security
+from futu_opend_nt.constants import FUTU_QOT_MARKET_CNSH, FUTU_QOT_MARKET_CNSZ, VENUE_TO_FUTU_MARKET
+from futu_opend_nt.limits import RequestWindow
+from futu_opend_nt.markets import Security, requested_security
 from futu_opend_nt.parsing.combo import is_spread_id, make_option_spread, spread_legs
 from futu_opend_nt.parsing.instruments import parse_futu_instrument, parse_option_chain
 
@@ -19,6 +22,15 @@ from futu_opend_nt.parsing.instruments import parse_futu_instrument, parse_optio
 STATIC_INFO_BATCH_SIZE = 100
 # Page size for Qot_StockFilter when enumerating a whole market.
 STOCK_FILTER_PAGE_SIZE = 200
+_CN_MARKETS = frozenset({FUTU_QOT_MARKET_CNSH, FUTU_QOT_MARKET_CNSZ})
+
+
+def _security_key(item: Any) -> Security:
+    if isinstance(item, dict):
+        market, code = item.get("market"), item.get("code")
+        if type(market) is int and market > 0 and isinstance(code, str) and code and code == code.strip():
+            return market, code
+    raise ValueError("Invalid OpenD security identity")
 
 
 class FutuInstrumentProvider(InstrumentProvider):
@@ -41,9 +53,26 @@ class FutuInstrumentProvider(InstrumentProvider):
         The instrument provider configuration.
     """
 
-    def __init__(self, client: Any, config: InstrumentProviderConfig | None = None) -> None:
+    def __init__(
+        self,
+        client: Any,
+        config: InstrumentProviderConfig | None = None,
+        *,
+        stock_filter_limit: RequestWindow | None = None,
+    ) -> None:
         super().__init__(config=config)
         self._client = client
+        self._stock_filter_limit = stock_filter_limit or RequestWindow(10)
+
+    def _generation(self) -> int:
+        # Lightweight standalone providers may not have a connection manager.
+        generation = getattr(self._client, "connection_generation", None)
+        return int(generation()) if generation is not None else 0
+
+    def _check_session(self, generation: int) -> None:
+        connected = getattr(self._client, "is_connected", None)
+        if self._generation() != generation or (connected is not None and not connected()):
+            raise ConnectionError("OpenD session changed during instrument query")
 
     # ------------------------------------------------------------------
     # InstrumentProvider API
@@ -58,8 +87,7 @@ class FutuInstrumentProvider(InstrumentProvider):
             )
             return
 
-        markets: list[int] = list(filters.get("markets") or [])
-        venues: dict[int, set[Venue]] = {}
+        venues: dict[int, set[Venue]] = {market: set() for market in filters.get("markets") or []}
         for venue in filters.get("venues") or []:
             venue_obj = venue if isinstance(venue, Venue) else Venue(str(venue))
             market = VENUE_TO_FUTU_MARKET.get(venue_obj)
@@ -67,18 +95,8 @@ class FutuInstrumentProvider(InstrumentProvider):
                 self._log.warning(f"Unknown venue for Futu: {venue}")
             else:
                 venues.setdefault(market, set()).add(venue_obj)
-                if market not in markets:
-                    markets.append(market)
-
-        for market in markets:
-            securities = await self._enumerate_market(market)
-            self._log.info(f"Market {market}: {len(securities)} securities found via stock filter")
-            if market in venues:
-                await self.load_ids_async([
-                    InstrumentId.from_str(f"{code}.{venue}") for _, code in securities for venue in venues[market]
-                ])
-            else:
-                await self.load_securities_async(securities)
+        for instrument in await self._fetch_markets(venues):
+            self.add(instrument)
 
         for plate in filters.get("plates") or []:
             plate_market, plate_code = plate
@@ -103,7 +121,14 @@ class FutuInstrumentProvider(InstrumentProvider):
         filters: dict | None = None,
     ) -> None:
         """Load instruments by their IDs (batched into single OpenD requests)."""
-        requested: dict[tuple[int, str], set[InstrumentId]] = {}
+        for instrument in await self.fetch_ids_async(instrument_ids):
+            self.add(instrument)
+
+    async def fetch_ids_async(
+        self, instrument_ids: list[InstrumentId], *, ts_init: int = 0,
+    ) -> list[Instrument]:
+        """Return fresh leg definitions followed by complete spreads, without touching the cache."""
+        requested: dict[Security, set[InstrumentId]] = {}
         spreads: dict[InstrumentId, list[InstrumentId]] = {}
         for iid in instrument_ids:
             ids = [iid]
@@ -115,8 +140,8 @@ class FutuInstrumentProvider(InstrumentProvider):
                     continue
                 spreads[iid] = ids
             for leg in ids:
-                requested.setdefault(instrument_id_to_futu_security(leg), set()).add(leg)
-        loaded = await self.load_securities_async(list(requested), requested=requested)
+                requested.setdefault(requested_security(leg), set()).add(leg)
+        loaded = await self._fetch_securities(list(requested), requested=requested, ts_init=ts_init)
         found = {inst.id for inst in loaded}
         options = {inst.id: inst for inst in loaded if isinstance(inst, OptionContract)}
         for iid, ids in spreads.items():
@@ -125,11 +150,12 @@ class FutuInstrumentProvider(InstrumentProvider):
             except ValueError as exc:
                 self._log.warning(f"Cannot load {iid}: {exc}")
                 continue
-            self.add(spread)
+            loaded.append(spread)
             found.add(iid)
         for instrument_id in instrument_ids:
             if instrument_id not in found:
                 self._log.warning(f"Instrument not found on Futu: {instrument_id}")
+        return loaded
 
     async def load_async(
         self,
@@ -143,28 +169,73 @@ class FutuInstrumentProvider(InstrumentProvider):
     # Futu-specific helpers
     # ------------------------------------------------------------------
 
-    async def load_securities_async(
-        self, securities: list[tuple[int, str]], *,
-        requested: dict[tuple[int, str], set[InstrumentId]] | None = None,
-    ) -> list[Instrument]:
-        """Fetch static info for ``(market, code)`` pairs, add and return the instruments."""
-        instruments: list[Instrument] = []
-        for start in range(0, len(securities), STATIC_INFO_BATCH_SIZE):
-            batch = securities[start : start + STATIC_INFO_BATCH_SIZE]
-            try:
-                static_info = await asyncio.to_thread(self._client.get_static_info, batch)
-            except Exception as e:
-                self._log.error(f"Failed to load static info for {len(batch)} securities: {e}")
+    async def fetch_venue_async(self, venue: Venue, *, ts_init: int = 0) -> list[Instrument]:
+        """Fetch a complete venue result independently of existing provider entries."""
+        market = VENUE_TO_FUTU_MARKET.get(venue)
+        if market is None:
+            raise ValueError(f"Unknown venue for Futu: {venue}")
+        return await self._fetch_markets({market: {venue}}, ts_init=ts_init)
+
+    async def _fetch_markets(self, venues: dict[int, set[Venue]], *, ts_init: int = 0) -> list[Instrument]:
+        requested: dict[Security, set[InstrumentId]] = {}
+        enumerated: set[int] = set()
+        for market in venues:
+            if market in enumerated:
                 continue
-            for info in static_info or []:
-                key = (info.get("market"), info.get("code"))
+            # Either mainland market returns both. Count every row towards
+            # pagination, then select only the requested exchanges.
+            if market in _CN_MARKETS:
+                enumerated.update(_CN_MARKETS)
+            for key in await self._enumerate_market(market):
+                actual, code = key
+                if actual not in venues:
+                    continue
+                primary = futu_security_to_instrument_id(actual, code)
+                requested[key] = {InstrumentId(primary.symbol, venue) for venue in venues[actual]} or {primary}
+        return await self._fetch_securities(list(requested), requested=requested, ts_init=ts_init, require_all=True)
+
+    async def load_securities_async(
+        self, securities: list[Security], *,
+        requested: dict[Security, set[InstrumentId]] | None = None,
+    ) -> list[Instrument]:
+        """Fetch static information and add it only after all batches succeed."""
+        instruments = await self._fetch_securities(list(dict.fromkeys(securities)), requested=requested)
+        for instrument in instruments:
+            self.add(instrument)
+        return instruments
+
+    async def _fetch_securities(
+        self, securities: list[Security], *,
+        requested: dict[Security, set[InstrumentId]] | None = None,
+        ts_init: int = 0,
+        require_all: bool = False,
+    ) -> list[Instrument]:
+        generation = self._generation()
+        instruments: list[Instrument] = []
+        for batch in batched(securities, STATIC_INFO_BATCH_SIZE):
+            self._check_session(generation)
+            rows = await asyncio.to_thread(self._client.get_static_info, list(batch))
+            self._check_session(generation)
+            if not isinstance(rows, list):
+                raise ValueError("Invalid OpenD static information response")
+            pending = set(batch)
+            by_key = {}
+            for info in rows:
+                key = _security_key(info)
+                if key not in pending:
+                    raise ValueError("Unexpected or duplicate OpenD static information")
+                pending.remove(key)
+                by_key[key] = info
+            if require_all and pending:
+                raise ValueError("OpenD returned incomplete static information for the market")
+            for key in batch:
+                if key in pending:
+                    continue
                 targets = requested.get(key, ()) if requested is not None else (None,)
                 for iid in targets:
-                    instrument = parse_futu_instrument(info, requested_id=iid)
+                    instrument = parse_futu_instrument(by_key[key], ts_init, requested_id=iid)
                     if instrument is None:
-                        self._log.warning(f"Failed to parse instrument {key}")
-                        continue
-                    self.add(instrument)
+                        raise ValueError(f"Invalid OpenD instrument metadata for {key}")
                     instruments.append(instrument)
         return instruments
 
@@ -228,21 +299,30 @@ class FutuInstrumentProvider(InstrumentProvider):
         return list(contracts)
 
     async def _enumerate_market(self, market: int) -> list[tuple[int, str]]:
-        """List every security of a market through Qot_StockFilter pagination."""
-        securities: list[tuple[int, str]] = []
-        begin = 0
+        """Read one consistent stock-filter result, including both mainland exchanges for A shares."""
+        generation = self._generation()
+        allowed = _CN_MARKETS if market in _CN_MARKETS else {market}
+        securities: dict[Security, None] = {}
+        total = None
         while True:
-            try:
-                page = await asyncio.to_thread(
-                    self._client.stock_filter, market, begin, STOCK_FILTER_PAGE_SIZE,
-                )
-            except Exception as e:
-                self._log.error(f"Stock filter failed for market {market} at offset {begin}: {e}")
-                break
-            data = page.get("data") or []
+            await self._stock_filter_limit.acquire()
+            self._check_session(generation)
+            page = await asyncio.to_thread(self._client.stock_filter, market, len(securities), STOCK_FILTER_PAGE_SIZE)
+            self._check_session(generation)
+            if not isinstance(page, dict):
+                raise ValueError("Invalid OpenD stock-filter response")
+            count, last, data = page.get("all_count"), page.get("last_page"), page.get("data")
+            if type(count) is not int or count < 0 or (total is not None and count != total):
+                raise ValueError("Invalid or changing OpenD stock-filter count")
+            total = count
+            if not isinstance(last, bool) or not isinstance(data, list) or len(data) > STOCK_FILTER_PAGE_SIZE:
+                raise ValueError("Invalid OpenD stock-filter page")
             for item in data:
-                securities.append((int(item["market"]), str(item["code"])))
-            if page.get("last_page", True) or not data:
-                break
-            begin += len(data)
-        return securities
+                key = _security_key(item)
+                if key[0] not in allowed or key in securities:
+                    raise ValueError("Unexpected or duplicate OpenD stock-filter security")
+                securities[key] = None
+            if len(securities) > total or last != (len(securities) == total) or (not data and not last):
+                raise ValueError("Inconsistent or stalled OpenD stock-filter pagination")
+            if last:
+                return list(securities)

@@ -251,6 +251,14 @@ async def inspect_market(data_client):
 - [交易日历](https://openapi.futunn.com/futu-api-doc/quote/request-trading-days.html)按交易所当地日期查询，含首尾两天，按日期升序返回 `FutuTradingDay`。在 `instrument_id` 和 `market` 中选一个。市场代码可用 `HK`、`US`、`CN`、`NT`、`ST`、`JP_FUTURE`、`SG_FUTURE`、`SG`、`MY`、`JP`。OpenD 提供过去十年至当年年底的日历，未计入临时休市。全天、仅上午、仅下午分别为 `WHOLE`、`MORNING`、`AFTERNOON`。未提供类型时保留 `None`。
 - 同一连接在滚动 30 秒内分别限制为 10 次状态查询和 30 次日历查询。其他进程或独立连接可能共享券商额度。市场状态和计划交易日不能证明个股可交易或账户已获授权。
 
+### 合约查询
+
+单个合约通过 [OpenD 静态资料](https://openapi.futunn.com/futu-api-doc/quote/get-static-info.html)查询。组合合约需要在本次查询中取得所有成分腿，旧缓存不会补足缺腿。在 NautilusTrader 中通过 `on_instrument` 或缓存读取合约。引擎处理合约后，请求完成回调的数据列表可能为空。
+
+按交易所请求合约（`request_instruments`）或配置 `InstrumentProviderConfig(load_all=True, filters={"venues": ["SSE", "SZSE"]})` 时，适配器使用[条件选股接口](https://openapi.futunn.com/futu-api-doc/quote/get-stock-filter.html)分页读取股票列表，再分批查询静态资料。沪深共用一份列表，按实际市场筛选。美股的 `NASDAQ` 和 `NYSE` 是行情路由别名，无法用这个接口区分实际上市交易所。期权请使用下方的期权链查询。
+
+同一连接每 30 秒最多请求 10 页，每页最多 200 条。全市场查询可能耗时较长。重复页、总数变化、资料缺失或跨连接的查询会失败，已缓存的合约保留，响应不混入旧条目。指定少量合约时优先用 `load_ids`。
+
 ### 行情请求与空结果
 
 单次报价和盘口请求读取当前快照，逐笔查询读取已订阅标的的最近成交（最多 1,000 条）。适配器会按请求的起止时间过滤报价、逐笔和 K 线。历史盘口深度及增量没有可用的 OpenD 接口，请求返回空列表。

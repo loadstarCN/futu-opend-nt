@@ -90,6 +90,9 @@ pub async fn get_static_info(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing static information payload".into()));
+    }
     Ok(response)
 }
 
@@ -220,6 +223,9 @@ pub async fn stock_filter(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing stock filter payload".into()));
+    }
     Ok(response)
 }
 
