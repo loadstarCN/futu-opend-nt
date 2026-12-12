@@ -208,9 +208,12 @@ client.disconnect()
 ```bash
 futu-opend-nt doctor
 futu-opend-nt doctor --host 127.0.0.1 --port 11111 --timeout 5 --json
+futu-opend-nt doctor --quotes-only --instrument 00700.HKEX --json
 ```
 
 命令检查 Python、适配器、NautilusTrader 和 OpenD 版本，显示加密状态、行情与交易登录状态、[订阅额度](https://openapi.futunn.com/futu-api-doc/quote/query-subscription.html)和活跃模拟账户数量。不会解锁、下单或订阅行情。仅按账户类型统计美股期权账户，组合单权限仍需单独核实。旧网关缺少的期权额度显示为 `unknown`（JSON 为 `null`），与剩余额度为 0 区分。
+
+只接行情时使用 `--quotes-only`，跳过账户查询，交易服务未登录也可通过。加上 `--instrument CODE.VENUE` 会额外查询一次静态资料和一次快照，核对市场和代码，并尝试构建 NautilusTrader 合约。快照可用不代表实时行情权限已开通。仓库中的 `tests/integration/test_connect.py` 使用相同的只读检查。
 
 使用加密连接时传入 `--rsa-key-path`。如果未协商成功，诊断会在查询账户之前退出。`--timeout` 分别限制 TCP 连接、握手和每次请求的应答等待时间，单位为秒。检查通过返回 0，查询或登录失败返回 1，参数错误返回 2。
 

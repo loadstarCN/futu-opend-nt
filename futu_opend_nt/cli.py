@@ -19,8 +19,47 @@ _MESSAGES = {
     "trade_login": "OpenD trading service is not logged in.",
     "quota": "Cannot read subscription quotas.",
     "accounts": "Cannot read the account list.",
+    "instrument": "OpenD did not return matching instrument metadata. Check the symbol and venue.",
+    "snapshot": "OpenD did not return a matching snapshot. Check the symbol and quote permissions.",
     "disconnect": "OpenD disconnect failed.",
 }
+
+
+def _instrument_id(value: str) -> Any:
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    from futu_opend_nt.constants import FUTU_ROUTING_VENUES
+
+    symbol, _, venue = value.rpartition(".")
+    if not symbol or venue not in FUTU_ROUTING_VENUES or any(c.isspace() for c in symbol):
+        raise argparse.ArgumentTypeError("use a single CODE.VENUE, e.g. 00700.HKEX or AAPL.NASDAQ")
+    return InstrumentId.from_str(value)
+
+
+def _inspect_instrument(client: Any, instrument_id: Any, report: dict) -> None:
+    from futu_opend_nt.common import instrument_id_to_futu_security
+    from futu_opend_nt.parsing.instruments import parse_futu_instrument
+
+    security = instrument_id_to_futu_security(instrument_id)
+    details: dict[str, Any] = {"metadata": False, "snapshot": False}
+    report["instrument"] = details
+    try:
+        (row,) = client.get_static_info([security])
+        if (row["market"], row["code"]) != security:
+            raise ValueError
+        instrument = parse_futu_instrument(row, requested_id=instrument_id)
+        if instrument is None:
+            raise ValueError
+        details.update(metadata=True, kind=type(instrument).__name__)
+    except Exception:
+        report["errors"].append("instrument")
+    try:
+        (snapshot,) = client.get_security_snapshot([security])
+        if (snapshot["market"], snapshot["code"]) != security:
+            raise ValueError
+        details.update(snapshot=True, suspended=snapshot.get("is_suspended"))
+    except Exception:
+        report["errors"].append("snapshot")
 
 
 def _paper_summary(accounts: list[dict]) -> dict[str, int]:
@@ -79,7 +118,7 @@ def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> Non
             "quote_login": state["qot_logined"],
             "trade_login": state["trd_logined"],
         }
-        for key in ("quote_login", "trade_login"):
+        for key in ("quote_login",) if args.quotes_only else ("quote_login", "trade_login"):
             if not report["opend"][key]:
                 errors.append(key)
     except Exception:
@@ -94,6 +133,10 @@ def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> Non
         }
     except Exception:
         errors.append("quota")
+    if args.instrument is not None:
+        _inspect_instrument(client, args.instrument, report)
+    if args.quotes_only:
+        return
     try:
         report["paper_accounts"] = _paper_summary(client.get_acc_list(None, True))
     except Exception:
@@ -152,6 +195,8 @@ def _print_report(report: dict[str, Any]) -> None:
             f"{paper['us_unknown_type']} US unknown types"
         )
         print("Account types alone do not confirm combo order permission. No orders submitted.")
+    if info := report.get("instrument"):
+        print(f"Instrument  {info.get('kind', 'unknown')}  Metadata {info['metadata']}  Snapshot {info['snapshot']}")
     for error in report["errors"]:
         print(f"[{error}] {_MESSAGES[error]}")
 
@@ -164,6 +209,10 @@ def main(argv: list[str] | None = None) -> int:
     doctor.add_argument("--port", type=int, default=11111)
     doctor.add_argument("--timeout", type=int, default=5, help="Seconds per connection, handshake and request")
     doctor.add_argument("--rsa-key-path", help="PEM key for encrypted OpenD connections")
+    doctor.add_argument("--quotes-only", action="store_true", help="Skip account queries and trading login checks")
+    doctor.add_argument(
+        "--instrument", type=_instrument_id, metavar="CODE.VENUE", help="Check metadata and one snapshot"
+    )
     doctor.add_argument("--json", action="store_true", help="Print a redacted JSON report")
     args = parser.parse_args(argv)
     if not 0 < args.port <= 65535:

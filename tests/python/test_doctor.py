@@ -11,6 +11,7 @@ import pytest
 from futu_opend_nt import __version__
 from futu_opend_nt.cli import main
 from futu_opend_nt.parsing.market_data import HAS_OPTION_GREEKS
+from tests.integration.test_connect import main as check_connection
 from tests.python.fake_opend import FakeOpenD, error_response, f_bytes, f_str, f_varint
 
 rust = pytest.importorskip("futu_opend_nt._rust")
@@ -137,7 +138,17 @@ def test_disconnect_and_redaction_on_early_failure(monkeypatch, capsys, failure)
     )
 
 
-@pytest.mark.parametrize("args", [["--port", "0"], ["--port", "65536"], ["--timeout", "-1"]])
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--port", "0"],
+        ["--port", "65536"],
+        ["--timeout", "-1"],
+        ["--instrument", "AAPL"],
+        ["--instrument", "AAPL.INVALID"],
+        ["--instrument", ".HKEX"],
+    ],
+)
 def test_invalid_options_do_not_connect(args, monkeypatch):
     factory = MagicMock()
     monkeypatch.setattr(rust, "PyFutuClient", factory)
@@ -145,3 +156,72 @@ def test_invalid_options_do_not_connect(args, monkeypatch):
         main(["doctor", *args])
     assert exit_info.value.code == 2
     factory.assert_not_called()
+
+
+def _instrument(code="AAPL"):
+    sec = f_varint(1, 11) + f_str(2, code)
+    basic = (
+        f_bytes(1, sec)
+        + f_varint(2, 123)
+        + f_varint(3, 1)
+        + f_varint(4, 3)
+        + f_str(5, "private-company")
+        + f_str(6, "1980-12-12")
+    )
+    snapshot = f_bytes(1, sec) + f_varint(2, 3) + f_varint(3, 1) + f_str(4, "1980-12-12") + f_varint(5, 1)
+    return _reply(f_bytes(1, f_bytes(1, basic))), _reply(f_bytes(1, f_bytes(1, snapshot)))
+
+
+def test_manual_connect_script_can_check_quotes_without_account_access(gateway, capsys):
+    gateway.handlers[1002] = lambda _: _state(trade=False)
+    static, snapshot = _instrument()
+    sent = {}
+
+    def capture(proto, body, reply):
+        sent[proto] = body
+        return reply
+
+    gateway.handlers[3202] = lambda body: capture(3202, body, static)
+    gateway.handlers[3203] = lambda body: capture(3203, body, snapshot)
+    assert (
+        check_connection(
+            [
+                "--quotes-only",
+                "--instrument",
+                "AAPL.NASDAQ",
+                "--port",
+                str(gateway.port),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "private" not in output.out and "AAPL" not in output.out
+    result = json.loads(output.out)
+    assert result["errors"] == []
+    assert result["instrument"] == {"metadata": True, "snapshot": True, "kind": "Equity", "suspended": True}
+    assert not result["opend"]["trade_login"] and "paper_accounts" not in result
+    assert [p for p, _ in gateway.received if p != 1004] == [1001, 1002, 3003, 3202, 3203]
+    sec = f_varint(1, 11) + f_str(2, "AAPL")
+    assert sent[3202] == f_bytes(1, f_bytes(3, sec))
+    assert sent[3203] == f_bytes(1, f_bytes(1, sec))
+
+
+@pytest.mark.parametrize("failed,reason", [(3202, "instrument"), (3203, "snapshot")])
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_instrument_errors_and_unrelated_replies_are_redacted(gateway, capsys, failed, reason, mismatch):
+    static, snapshot = _instrument()
+    gateway.handlers[3202] = lambda _: static
+    gateway.handlers[3203] = lambda _: snapshot
+    failed_result = _instrument("NVDA")[failed - 3202] if mismatch else error_response("private details")
+    gateway.handlers[failed] = lambda _: failed_result
+    assert main(["doctor", "--instrument", "AAPL.NYSE", "--port", str(gateway.port), "--json"]) == 1
+    output = capsys.readouterr()
+    assert "private" not in output.out + output.err
+    result = json.loads(output.out)
+    assert result["errors"] == [reason]
+    assert result["instrument"]["metadata"] == (failed != 3202)
+    assert result["instrument"]["snapshot"] == (failed != 3203)
+    assert [p for p, _ in gateway.received if p != 1004] == [1001, 1002, 3003, 3202, 3203, 2001]

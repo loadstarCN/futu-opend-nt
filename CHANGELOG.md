@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Replace the old connection script with read-only diagnostics. Use `doctor --quotes-only` to skip account access and `--instrument CODE.VENUE` to verify metadata and a snapshot.
 - Expose on-demand order fees for live accounts with typed totals and line items, batched server ID lookup and explicit missing values. Keep order totals separate from fill commissions.
 - Reconcile time-bounded orders and live fills against OpenD history and current snapshots. Deduplicate overlapping results, apply fill corrections and cancellations, and reject missing or misrouted account responses.
 - Add standard CPython 3.14 builds and keep 3.12 and 3.13. Test the minimum NautilusTrader 1.222.0 separately and constrain the adapter to the 1.x API.
