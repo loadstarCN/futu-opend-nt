@@ -32,8 +32,8 @@ from nautilus_trader.model.identifiers import (
     TradeId,
     VenueOrderId,
 )
-from nautilus_trader.model.instruments import Instrument
-from nautilus_trader.model.objects import Currency, Money
+from nautilus_trader.model.instruments import FuturesContract, Instrument, OptionContract
+from nautilus_trader.model.objects import Currency, Money, Price, Quantity
 from nautilus_trader.model.orders import Order
 
 from futu_opend_nt.common import futu_security_to_instrument_id
@@ -88,7 +88,7 @@ from futu_opend_nt.constants import (
     FUTU_TRD_SIDE_SELL_SHORT,
     VENUE_TO_FUTU_MARKET,
 )
-from futu_opend_nt.parsing.combo import combo_candidates, is_combo_row, normalize_combo
+from futu_opend_nt.parsing.combo import combo_candidates, is_combo_row, is_spread_id, normalize_combo
 from futu_opend_nt.parsing.market_data import event_time_ns, make_price, make_qty
 
 logger = logging.getLogger(__name__)
@@ -269,6 +269,8 @@ def _fill_outside_rth_from_tags(tags: list[str] | None) -> bool | None:
     """Read the ``FUTU_RTH:0|1`` order tag."""
     selected = None
     for tag in tags or []:
+        if tag == FUTU_TAG_FILL_OUTSIDE_RTH:
+            raise ValueError("Expected FUTU_RTH:0 or FUTU_RTH:1")
         if tag.startswith(FUTU_TAG_FILL_OUTSIDE_RTH + ":"):
             value = tag.split(":", 1)[1].strip().lower()
             if value not in ("1", "true", "yes", "0", "false", "no"):
@@ -300,9 +302,60 @@ def _validate_order_constraints(order: Order) -> None:
         raise ValueError("The adapter cannot transmit the requested trigger source")
 
 
+def _wire_number(value: Decimal, name: str, places: int | None) -> float:
+    """An OpenD double must preserve the decimal value without broker rounding."""
+    if not value.is_finite():
+        raise ValueError(f"Invalid {name}")
+    if places is not None:
+        _, digits, exponent = value.as_tuple()
+        if isinstance(exponent, int) and exponent < -places and any(digits[exponent + places:]):
+            raise ValueError(f"OpenD {name} requires at most {places} decimal places")
+    result = float(value)
+    if not math.isfinite(result) or Decimal(str(result)) != value:
+        raise ValueError(f"OpenD cannot represent the requested {name} without rounding")
+    return result
+
+
+def wire_order_values(
+    instrument_id: InstrumentId,
+    instrument: Instrument | None,
+    quantity: Quantity,
+    price: Price | None,
+    trigger: Price | None,
+    *,
+    modifying: bool = False,
+) -> tuple[float, float | None, float | None]:
+    """Validate outgoing constraints independently of inbound fill precision."""
+    if isinstance(instrument, FuturesContract):
+        raise ValueError("Futures cannot be routed through a securities account")
+    if quantity <= 0:
+        raise ValueError("Order quantity must be positive")
+    qty = _wire_number(quantity.as_decimal(), "order quantity", 0)
+    combo = is_spread_id(instrument_id)
+    us = VENUE_TO_FUTU_MARKET.get(instrument_id.venue) == FUTU_QOT_MARKET_US
+
+    def convert(value: Price | None, name: str) -> float | None:
+        if value is None:
+            return None
+        amount = value.as_decimal()
+        if combo:
+            return _wire_number(amount, name, None)
+        if amount <= 0:
+            raise ValueError(f"Order {name} must be positive")
+        # OpenD documents a stricter three-place cap on securities amendments.
+        places = 3
+        if us:
+            places = 2 if isinstance(instrument, OptionContract) or amount >= 1 else (3 if modifying else 4)
+        return _wire_number(amount, name, places)
+
+    return qty, convert(price, "price"), convert(trigger, "trigger price")
+
+
 def build_futu_order_params(
     order: Order,
     default_fill_outside_rth: bool = False,
+    *,
+    instrument: Instrument | None = None,
 ) -> dict[str, Any]:
     """Translate a Nautilus order into ``PyFutuClient.place_order`` keyword arguments.
 
@@ -312,12 +365,22 @@ def build_futu_order_params(
     _validate_order_constraints(order)
 
     order_type = nautilus_order_type_to_futu(order.order_type)
+    us = VENUE_TO_FUTU_MARKET.get(order.instrument_id.venue) == FUTU_QOT_MARKET_US
+    if not us and order.order_type == OrderType.MARKET and order.time_in_force == TimeInForce.GTC:
+        raise ValueError("Hong Kong and A-share market orders require DAY")
+    qty, price, trigger = wire_order_values(
+        order.instrument_id, instrument, order.quantity,
+        order.price if order.has_price and order.order_type != OrderType.TRAILING_STOP_LIMIT else None,
+        order.trigger_price if order.has_trigger_price and order.order_type in (
+            OrderType.STOP_MARKET, OrderType.STOP_LIMIT, OrderType.MARKET_IF_TOUCHED, OrderType.LIMIT_IF_TOUCHED,
+        ) else None,
+    )
     params: dict[str, Any] = {
         "trd_side": nautilus_order_side_to_futu(order.side),
         "order_type": order_type,
-        "qty": float(order.quantity),
-        "price": None,
-        "aux_price": None,
+        "qty": qty,
+        "price": price,
+        "aux_price": trigger,
         "trail_type": None,
         "trail_value": None,
         "trail_spread": None,
@@ -325,43 +388,38 @@ def build_futu_order_params(
         "remark": client_order_id_to_remark(order.client_order_id),
     }
 
-    if order.has_price:
-        params["price"] = float(order.price)
-
-    if order.has_trigger_price and order.order_type in (
-        OrderType.STOP_MARKET,
-        OrderType.STOP_LIMIT,
-        OrderType.MARKET_IF_TOUCHED,
-        OrderType.LIMIT_IF_TOUCHED,
-    ):
-        params["aux_price"] = float(order.trigger_price)
-
     if order.order_type in (OrderType.TRAILING_STOP_MARKET, OrderType.TRAILING_STOP_LIMIT):
         offset_type = order.trailing_offset_type
         offset = order.trailing_offset
-        if offset is None:
-            raise ValueError("Trailing stop orders require `trailing_offset`")
+        if offset is None or not offset.is_finite() or offset <= 0:
+            raise ValueError("Trailing stop orders require a positive trailing offset")
         if offset_type == TrailingOffsetType.PRICE:
             params["trail_type"] = FUTU_TRAIL_TYPE_AMOUNT
-            params["trail_value"] = float(offset)
+            places = (2 if isinstance(instrument, OptionContract) else 4) if us else 3
+            params["trail_value"] = _wire_number(offset, "trailing amount", places)
         elif offset_type == TrailingOffsetType.BASIS_POINTS:
             params["trail_type"] = FUTU_TRAIL_TYPE_RATIO
-            params["trail_value"] = float(offset) / 100.0  # bps -> percent
+            _wire_number(offset, "trailing basis points", 0)
+            params["trail_value"] = _wire_number(offset.scaleb(-2), "trailing percentage", 2)
         else:
             raise ValueError(f"Unsupported trailing offset type for Futu: {offset_type}")
         if order.order_type == OrderType.TRAILING_STOP_LIMIT:
             limit_offset = getattr(order, "limit_offset", None)
-            params["trail_spread"] = float(limit_offset) if limit_offset is not None else 0.0
-            # Futu derives the limit price from the trail; explicit price not used
-            params["price"] = None
+            if limit_offset is None or not limit_offset.is_finite() or limit_offset < 0:
+                raise ValueError("Trailing stop limit orders require a nonnegative limit offset")
+            params["trail_spread"] = _wire_number(limit_offset, "trailing spread", 3)
 
     # `fillOutsideRTH` only applies to US orders; OpenD may reject it elsewhere,
     # so it is omitted (None) for every other market.
-    if VENUE_TO_FUTU_MARKET.get(order.instrument_id.venue) == FUTU_QOT_MARKET_US:
-        tag_rth = _fill_outside_rth_from_tags(order.tags)
+    tag_rth = _fill_outside_rth_from_tags(order.tags)
+    if us:
         fill_outside_rth = default_fill_outside_rth if tag_rth is None else tag_rth
+        if fill_outside_rth and order.order_type == OrderType.MARKET:
+            raise ValueError("US market orders cannot request extended hours")
         params["fill_outside_rth"] = bool(fill_outside_rth)
     else:
+        if tag_rth:
+            raise ValueError("The FUTU_RTH:1 override is supported only for US orders")
         params["fill_outside_rth"] = None
 
     return params

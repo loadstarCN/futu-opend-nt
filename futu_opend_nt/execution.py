@@ -41,7 +41,7 @@ from nautilus_trader.model.identifiers import (
     InstrumentId,
     VenueOrderId,
 )
-from nautilus_trader.model.instruments import OptionSpread
+from nautilus_trader.model.instruments import OptionContract, OptionSpread
 from nautilus_trader.model.objects import AccountBalance, Currency, MarginBalance, Money, Price, Quantity
 from nautilus_trader.model.orders import Order
 
@@ -68,6 +68,7 @@ from futu_opend_nt.constants import (
     FUTU_PROTO_TRD_FILL,
     FUTU_PROTO_TRD_ORDER,
     FUTU_SIM_ACC_TYPE_OPTION,
+    FUTU_SIM_ACC_TYPE_STOCK,
     FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION,
     FUTU_TRD_ENV_REAL,
     FUTU_TRD_ENV_SIMULATE,
@@ -112,6 +113,7 @@ from futu_opend_nt.parsing.orders import (
     qot_market_to_currency,
     sec_market_to_qot_market,
     venue_id_value,
+    wire_order_values,
 )
 from futu_opend_nt.trade_queries import (
     TradeQueryLimit,
@@ -1368,8 +1370,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     async def _place_order(self, order: Order) -> None:
         instrument_id = order.instrument_id
-        spread = self._instrument_for(instrument_id)
-        is_combo = is_spread_id(instrument_id) or isinstance(spread, OptionSpread)
+        instrument = self._instrument_for(instrument_id)
+        is_combo = is_spread_id(instrument_id) or isinstance(instrument, OptionSpread)
 
         self.generate_order_submitted(
             strategy_id=order.strategy_id,
@@ -1384,26 +1386,29 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 self._acquired and (not self._conn.is_connected or self._conn.generation != self._restored_generation)
             ):
                 raise ValueError("Trading session is recovering; new submissions are disabled")
-            params = build_futu_order_params(order, self._config.fill_outside_rth)
+            params = build_futu_order_params(order, self._config.fill_outside_rth, instrument=instrument)
             if client_order_id_from_remark(params["remark"]) != order.client_order_id:
                 raise ValueError("Client order ID must fit the 64-byte remark and contain no whitespace")
             if self._trd_env == FUTU_TRD_ENV_SIMULATE and trd_market == FUTU_TRD_MARKET_US and params["fill_outside_rth"]:
                 raise ValueError("US simulated orders do not support extended hours")
+            if self._trd_env == FUTU_TRD_ENV_SIMULATE and self._sim_acc_type not in (
+                None, 0, FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION,
+            ):
+                option = is_combo or isinstance(instrument, OptionContract)
+                needed = FUTU_SIM_ACC_TYPE_OPTION if option else FUTU_SIM_ACC_TYPE_STOCK
+                if self._sim_acc_type != needed:
+                    raise ValueError("Simulation account type does not match this security")
             if is_combo:
                 if self._trd_env != FUTU_TRD_ENV_SIMULATE or trd_market != FUTU_TRD_MARKET_US:
                     raise ValueError("Option spreads require a US simulated account")
-                if self._sim_acc_type not in (None, 0, FUTU_SIM_ACC_TYPE_OPTION, FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION):
-                    raise ValueError("Select an option or stock-and-option simulation account")
-                if not isinstance(spread, OptionSpread):
+                if not isinstance(instrument, OptionSpread):
                     raise ValueError("Load the OptionSpread before submitting a combo")
-                contracts = [self._instrument_for(leg) for leg, _ in spread.legs()]
+                contracts = [self._instrument_for(leg) for leg, _ in instrument.legs()]
                 validate_contracts(instrument_id, contracts)
-                if spread.underlying != contracts[0].underlying or spread.multiplier != contracts[0].multiplier:
+                if instrument.underlying != contracts[0].underlying or instrument.multiplier != contracts[0].multiplier:
                     raise ValueError("Spread underlying or multiplier does not match its legs")
                 if order.order_type != OrderType.LIMIT or order.time_in_force != TimeInForce.DAY:
                     raise ValueError("Option spreads require LIMIT and DAY")
-                if not params["qty"].is_integer() or params["qty"] <= 0:
-                    raise ValueError("Option spread quantity must be a positive integer")
                 legs = combo_legs(instrument_id, order.side)
                 price = net_price(params["price"], order.side)
         except ValueError as e:
@@ -1650,11 +1655,14 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if progress is not None and quantity.as_decimal() <= Decimal(str(progress.filled)):
                 raise ValueError("Amended quantity must exceed the latest confirmed fill")
             combo = is_spread_id(order.instrument_id)
-            wire_price = float(price) if price is not None else None
+            wire_qty, wire_price, wire_trigger = wire_order_values(
+                order.instrument_id, self._instrument_for(order.instrument_id), quantity, price, trigger_price,
+                modifying=True,
+            )
             if combo:
                 if self._trd_env != FUTU_TRD_ENV_SIMULATE or trigger_price is not None or wire_price is None:
                     raise ValueError("Only simulated spread limit orders can be modified")
-                if not float(quantity).is_integer() or quantity <= order.filled_qty:
+                if quantity <= order.filled_qty:
                     raise ValueError("Spread quantity must be a whole number above the filled quantity")
                 wire_price = net_price(wire_price, order.side)
             else:
@@ -1664,9 +1672,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     raise ValueError("Cannot add a price to this order type")
                 if command.trigger_price is not None and not order.has_trigger_price:
                     raise ValueError("Cannot add a trigger to this order type")
-                if (price is not None and price <= 0) or (trigger_price is not None and trigger_price <= 0):
-                    raise ValueError("Amended prices must be positive")
             market = self._trd_market_for(order.instrument_id)
+            if market == FUTU_TRD_MARKET_HKCC:
+                raise ValueError("Stock Connect supports cancellation but not modification")
             change = _OrderChange(venue_order_id, market, (quantity, price, trigger_price))
             self._pending_edits[venue_order_id.value] = change
             if len(self._pending_edits) > _SEEN_FILLS_MAX:
@@ -1675,9 +1683,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 order, market, self._client.modify_order,
                 venue_order_id.value if combo else int(venue_order_id.value),
                 FUTU_MODIFY_ORDER_OP_NORMAL,
-                float(quantity),
+                wire_qty,
                 wire_price,
-                float(trigger_price) if trigger_price is not None else None,
+                wire_trigger,
                 change=change,
             )
         except asyncio.CancelledError:

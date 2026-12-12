@@ -65,6 +65,29 @@ def request(h, *, cancel=False):
         h.run(h.client._modify_order(h.command))
 
 
+@pytest.mark.parametrize("bad", ["qty", "price", "stock_connect"])
+def test_unrepresentable_change_rejects_locally_before_allocating_a_lookup(h, bad):
+    if bad == "qty":
+        h.command.quantity = Quantity.from_str("123.45")
+    elif bad == "price":
+        h.command.price = Price.from_str("299.9999")
+    else:
+        from futu_opend_nt.parsing.instruments import parse_futu_instrument
+
+        cn = parse_futu_instrument({"market": 21, "code": "600519", "lot_size": 100, "sec_type": 3})
+        h.cache.add_instrument(cn)
+        h.order = h.add_limit_order(instrument=cn, client_order_id="CN-1")
+        h.accept(h.order, "888")
+        h.client._trd_market_auth_list = [4]
+        h.command.client_order_id = h.order.client_order_id
+        h.command.venue_order_id = h.order.venue_order_id
+    request(h)
+    h.rust.modify_order.assert_not_called()
+    h.rust.get_order_list.assert_not_called()
+    assert not h.client._pending_edits and not h.client._lookup_tasks
+    assert h.order.status == OrderStatus.ACCEPTED and len(h.events_of(OrderModifyRejected)) == 1
+
+
 def settle(h):
     async def wait():
         await asyncio.wait_for(asyncio.gather(*list(h.client._lookup_tasks.values())), 3)

@@ -67,16 +67,21 @@ class TestBuildFutuOrderParams:
 
     def test_market_gtc(self, factory):
         order = factory.market(US.id, OrderSide.SELL, Quantity.from_int(5), time_in_force=TimeInForce.GTC)
-        p = build_futu_order_params(order, default_fill_outside_rth=True)
+        p = build_futu_order_params(order)
         assert p["order_type"] == FUTU_ORDER_TYPE_MARKET
         assert p["trd_side"] == FUTU_TRD_SIDE_SELL
         assert p["price"] is None
         assert p["time_in_force"] == FUTU_TIF_GTC
-        assert p["fill_outside_rth"] is True
+        assert p["fill_outside_rth"] is False
+        with pytest.raises(ValueError, match="extended hours"):
+            build_futu_order_params(order, default_fill_outside_rth=True)
 
     def test_rth_only_sent_for_us_orders(self, factory):
-        hk = factory.limit(HK.id, OrderSide.BUY, Quantity.from_int(100), Price.from_str("300.000"), tags=["FUTU_RTH:1"])
+        hk = factory.limit(HK.id, OrderSide.BUY, Quantity.from_int(100), Price.from_str("300.000"))
         assert build_futu_order_params(hk, default_fill_outside_rth=True)["fill_outside_rth"] is None
+        tagged = factory.limit(HK.id, OrderSide.BUY, Quantity.from_int(100), Price.from_str("300.000"), tags=["FUTU_RTH:1"])
+        with pytest.raises(ValueError, match="FUTU_RTH"):
+            build_futu_order_params(tagged)
         us = factory.limit(US.id, OrderSide.BUY, Quantity.from_int(1), Price.from_str("190.00"))
         assert build_futu_order_params(us)["fill_outside_rth"] is False
 
@@ -136,6 +141,48 @@ class TestBuildFutuOrderParams:
     def test_ioc_rejected(self, factory):
         order = factory.limit(HK.id, OrderSide.BUY, Quantity.from_int(100), Price.from_str("300.000"), time_in_force=TimeInForce.IOC)
         with pytest.raises(ValueError, match="DAY and GTC"):
+            build_futu_order_params(order)
+
+    @pytest.mark.parametrize("venue,price", [(HK, "0.0001"), (HK, "300.0001"), (US, "1.001"), (US, "0.99991")])
+    def test_rejects_prices_requiring_rounding(self, factory, venue, price):
+        for kind in (factory.limit, factory.stop_market):
+            order = kind(venue.id, OrderSide.BUY, Quantity.from_int(100), Price.from_str(price))
+            with pytest.raises(ValueError, match="decimal places"):
+                build_futu_order_params(order, instrument=venue)
+
+    @pytest.mark.parametrize("venue,price", [(HK, "0.001"), (HK, "300.12300"), (US, "1.010"), (US, "0.99990")])
+    def test_supported_values_include_trailing_zeroes(self, factory, venue, price):
+        order = factory.limit(venue.id, OrderSide.BUY, Quantity.from_str("100.000"), Price.from_str(price))
+        params = build_futu_order_params(order, instrument=venue)
+        assert params["price"] == float(price) and params["qty"] == 100.0
+
+    def test_order_quantities_are_never_silently_truncated(self, factory):
+        order = factory.limit(US.id, OrderSide.BUY, Quantity.from_str("2.001"), Price.from_str("100.00"))
+        with pytest.raises(ValueError, match="order quantity"):
+            build_futu_order_params(order)
+
+    def test_hk_market_order_does_not_silently_drop_gtc(self, factory):
+        for tif in (TimeInForce.DAY, TimeInForce.GTC):
+            order = factory.market(HK.id, OrderSide.SELL, Quantity.from_int(100), time_in_force=tif)
+            if tif == TimeInForce.DAY:
+                assert build_futu_order_params(order)["price"] is None
+            else:
+                with pytest.raises(ValueError, match="require DAY"):
+                    build_futu_order_params(order)
+
+    @pytest.mark.parametrize("kind,offset,spread", [
+        (TrailingOffsetType.BASIS_POINTS, "150.1", "0.1"),
+        (TrailingOffsetType.PRICE, "1.0001", "0.01"),
+        (TrailingOffsetType.PRICE, "1", "0.0001"),
+        (TrailingOffsetType.PRICE, "1.00000000000000000000000000000001", "0.1"),
+    ])
+    def test_trailing_fields_reject_precision_loss(self, factory, kind, offset, spread):
+        order = factory.trailing_stop_limit(
+            instrument_id=HK.id, order_side=OrderSide.SELL, quantity=Quantity.from_int(100),
+            price=Price.from_str("280.000"), trailing_offset=Decimal(offset),
+            trailing_offset_type=kind, limit_offset=Decimal(spread), trigger_type=TriggerType.LAST_PRICE,
+        )
+        with pytest.raises(ValueError, match="decimal places"):
             build_futu_order_params(order)
 
     def test_post_only_rejected(self, factory):

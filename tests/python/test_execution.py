@@ -779,6 +779,33 @@ def _account(**kwargs):
 
 
 class TestSessionSafety:
+    @pytest.mark.parametrize("sim_type,option,allowed", [
+        (1, True, False), (2, False, False), (3, True, False), (3, False, False),
+        (1, False, True), (2, True, True), (4, True, True), (4, False, True),
+    ])
+    def test_simulation_type_is_checked_for_single_leg_orders(self, h, sim_type, option, allowed):
+        from tests.python.test_combo import load_spread
+
+        h.client._sim_acc_type = sim_type
+        instrument = US_INSTRUMENT
+        if option:
+            legs = load_spread(h).legs()
+            instrument = h.cache.instrument(legs[0][0])
+        local = h.add_limit_order(instrument=instrument, submitted=False, price="0.85")
+        h.run(h.client._submit_order(SimpleNamespace(order=local)))
+        assert local.status == (OrderStatus.SUBMITTED if allowed else OrderStatus.REJECTED)
+        assert h.rust.place_order.call_count == int(allowed)
+        h.rust.place_combo_order.assert_not_called()
+
+    def test_subdollar_us_option_is_not_priced_as_an_equity(self, h):
+        from tests.python.test_combo import load_spread
+
+        instrument = h.cache.instrument(load_spread(h).legs()[0][0])
+        local = h.add_limit_order(instrument=instrument, submitted=False, price="0.851")
+        h.run(h.client._submit_order(SimpleNamespace(order=local)))
+        assert local.status == OrderStatus.REJECTED
+        h.rust.place_order.assert_not_called()
+
     @pytest.mark.parametrize("missing", ["average", "position_side", "filled_quantity"])
     def test_only_a_complete_followup_snapshot_can_resume_trading(self, h, missing):
         h.rust.connection_generation.return_value = 7
