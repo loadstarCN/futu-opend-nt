@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 (2026-12-12)
 
 - Derive simulated executions from cumulative order updates. Buffer early real fills and deduplicate only after successful emission.
 - Check uncertain submissions against OpenD without resending. Reject ambiguous accounts, unauthorized routes and client IDs that cannot round-trip through the broker remark.

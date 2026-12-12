@@ -50,7 +50,7 @@ pip install .
 
 ### 迁移说明
 
-1. 将依赖文件中的 `nautilus-futu` 改为 `futu-opend-nt`，从 0.6.0 开始更新版本约束和锁文件。
+1. 将依赖文件中的 `nautilus-futu` 改为 `futu-opend-nt`，从 PyPI 首发版本 `0.6.1` 开始更新版本约束和锁文件。
 2. 将代码和配置中的 `nautilus_futu` 替换为 `futu_opend_nt`，例如 `from futu_opend_nt.config import FutuDataClientConfig`。保留 `nautilus_trader` 的导入路径。
 3. 在新环境中安装并验证策略。若复用原环境，确认迁移成功且没有其他项目依赖旧包后，再运行 `python -m pip uninstall nautilus-futu`。
 
