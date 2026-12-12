@@ -596,3 +596,35 @@ def test_oversized_bar_never_clips_or_silently_truncates_history(h):
     assert float(parse_futu_bar(dict(huge, hp_volume=1.5), req.bar_type).volume) == 1.5
     with pytest.raises(BarVolumeOutOfRange):
         parse_futu_bar(dict(row, hp_volume=QUANTITY_MAX + 1.0), req.bar_type)
+
+
+def test_historical_bar_request_publishes_once_per_timestamp_and_completes_after_delivery(h):
+    engine = DataEngine(msgbus=h.msgbus, cache=h.cache, clock=h.clock)
+    engine.register_client(h.client)
+    rows, completions = [], []
+    h.msgbus.subscribe(topic="historical.data.bars.*", handler=rows.append)
+    h.rust.get_history_kl.return_value = [
+        dict(timestamp=stamp.timestamp(), high_price=110, open_price=100, low_price=90, close_price=close, volume=100)
+        for stamp, close in ((END, 100), (START, 99), (END, 101))
+    ]
+
+    async def run():
+        ready = asyncio.Event()
+
+        def callback(response):
+            completions.append((response, len(rows)))
+            ready.set()
+
+        request = request_for(h, "bars", callback, limit=0)
+        request.params.clear()
+        h.msgbus.request(endpoint="DataEngine.request", request=request)
+        await asyncio.wait_for(ready.wait(), 2)
+        assert not h.msgbus.is_pending_request(request.id)
+        ((response, count),) = completions
+        assert response.correlation_id == request.id and response.data == [] and count == 2
+        assert [(row.ts_event, float(row.close)) for row in rows] == [(START.value, 99), (END.value, 101)]
+
+    try:
+        h.run(run())
+    finally:
+        engine.dispose()

@@ -316,22 +316,38 @@ class FutuLiveDataClient(LiveMarketDataClient):
         proto_id = msg["proto_id"]
         data = msg["data"]
         try:
+            if proto_id != FUTU_PROTO_NOTIFY and (
+                self._quote_owner is None or self._stream_generation != self._conn.generation
+            ):
+                return
             if proto_id == FUTU_PROTO_ORDER_BOOK:
-                self._handle_push_order_book(data)
+                if self._owns_push(data, FUTU_SUB_TYPE_ORDER_BOOK):
+                    self._handle_push_order_book(data)
             elif proto_id == FUTU_PROTO_TICKER:
-                key = (data["market"], data["code"], FUTU_SUB_TYPE_TICKER)
-                if self._conn.owns_quote(self._quote_owner, key):
+                if self._owns_push(data, FUTU_SUB_TYPE_TICKER):
                     self._handle_push_ticker(data)
             elif proto_id == FUTU_PROTO_KL:
                 sub_type = FUTU_KL_TYPE_TO_SUB_TYPE.get(data["kl_type"])
-                if sub_type is not None and self._conn.owns_quote(self._quote_owner, (data["market"], data["code"], sub_type)):
+                if sub_type is not None and self._owns_push(data, sub_type):
                     self._handle_push_kl(data)
             elif proto_id == FUTU_PROTO_BASIC_QOT:
-                self._handle_push_basic_qot(data)
+                self._handle_push_basic_qot(row for row in data if self._owns_push(row, FUTU_SUB_TYPE_BASIC))
             elif proto_id == FUTU_PROTO_NOTIFY:
                 self._handle_push_notify(data)
         except Exception as e:
             self._log.error(f"Error handling push proto_id={proto_id}: {e}")
+
+    def _owns_push(self, row: Any, sub_type: int) -> bool:
+        # The Rust channel is per protocol. A shared socket can also carry
+        # another client's securities and streams awaiting deferred removal.
+        if not isinstance(row, dict):
+            return False
+        market, code = row.get("market"), row.get("code")
+        return (
+            type(market) is int
+            and isinstance(code, str)
+            and self._conn.owns_quote(self._quote_owner, (market, code, sub_type))
+        )
 
     async def _reconnect(self) -> None:
         """Wait, then re-establish the shared connection (subscriptions are restored by the loop)."""
@@ -402,7 +418,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
     def _instrument_for(self, instrument_id: InstrumentId):
         return self._cache.instrument(instrument_id)
 
-    def _handle_push_basic_qot(self, data_list: list) -> None:
+    def _handle_push_basic_qot(self, data_list: Iterable[dict]) -> None:
         """Route each BasicQot only to its requested consumers."""
         if not (self._quote_fallback_basic or self._greeks_ids or self._status_ids):
             return

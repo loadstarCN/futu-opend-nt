@@ -395,3 +395,48 @@ def test_native_ambiguous_subscription_ack_is_verified_on_the_same_gateway(monke
         assert [p for p, _ in gateway.received if p != 1004] == [1001, 3001, 3003, 3001]
     finally:
         gateway.stop()
+
+
+@pytest.mark.parametrize("change", ["disconnect", "new_socket", "owner_replaced"])
+def test_retired_consumers_ignore_queued_frames_of_every_quote_protocol(h, change):
+    from futu_opend_nt.constants import (
+        FUTU_PROTO_BASIC_QOT,
+        FUTU_PROTO_KL,
+        FUTU_PROTO_ORDER_BOOK,
+        FUTU_PROTO_TICKER,
+    )
+    from tests.python.test_data_live import book_push, kl_push
+    from tests.python.test_stream_lifecycle import BAR, START, ticker, trades
+
+    a, b = h.client, peer(h)
+    delivered = []
+    b._handle_data = delivered.append
+    for client in (a, b):
+        h.run(a._conn.acquire())
+        client._acquired = True
+        h.run(client._subscribe_instrument_status(IID))
+        h.run(client._subscribe_quote_ticks(IID))
+        h.run(client._subscribe_trade_ticks(IID))
+        h.run(client._subscribe_bars(BAR))
+    assert h.rust.subscribe.call_count == 4
+    if change == "disconnect":
+        h.run(a._disconnect())
+    elif change == "new_socket":
+        h.rust.connection_generation.return_value = 2
+        h.run(b._restore_subscriptions())
+    else:
+        a._quote_owner = object()
+    rows = [None, {"market": [], "code": []}, {"market": 1, "code": "00700", "is_suspended": True}]
+    for proto, data in (
+        (FUTU_PROTO_BASIC_QOT, rows),
+        (FUTU_PROTO_ORDER_BOOK, book_push()),
+        (FUTU_PROTO_TICKER, trades(ticker(1))),
+        (FUTU_PROTO_KL, kl_push(START, 345.1)),
+    ):
+        for client in (a, b):
+            client._dispatch_push({"proto_id": proto, "data": data})
+    assert not h.data and not a._partial_bars
+    assert [type(item).__name__ for item in delivered] == ["InstrumentStatus", "QuoteTick", "TradeTick"]
+    assert BAR in b._partial_bars
+    h.run(a._disconnect())
+    h.run(b._disconnect())
