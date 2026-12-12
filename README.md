@@ -12,6 +12,8 @@
 
 Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) — 通过富途 OpenD 网关接入港股、美股、沪深港通等市场的量化交易适配器。
 
+> **当前分支为 `1.0.0rc1` 验证版。** PyPI 的发布基线仍是 `0.7.0`。候选版包含行情和交易适配、断线恢复、只读诊断与跨平台安装测试。正式版还需核实盘中连续推送及真实 OpenD 的模拟委托回报。详见[验收清单](docs/1.0-readiness.md)。
+
 ## 特性
 
 - **独立安装包** — 不依赖 NautilusTrader 主仓库，自主控制版本发布
@@ -24,7 +26,7 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 
 ## 支持市场
 
-下表列出适配器已实现的接口和路由。实际可用范围取决于 OpenD 版本、行情权限、账户和交易环境。稳定版的核心验收与可选能力范围见[验收清单](https://github.com/loadstarCN/futu-opend-nt/blob/main/docs/1.0-readiness.md)。实盘独有的逐笔成交和费用字段仍待用脱敏样本核实。
+下表列出适配器已实现的接口和路由。实际可用范围取决于 OpenD 版本、行情权限、账户和交易环境。实盘独有的逐笔成交和费用字段仍待用脱敏样本核实。
 
 | 市场 | 行情 | 交易 | 备注 |
 |------|------|------|------|
@@ -48,12 +50,13 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 python -m pip install futu-opend-nt
 ```
 
-从源码安装：
+如需试用候选版，请在独立虚拟环境中从验证分支安装。该分支会继续更新。可用 `git rev-parse HEAD` 记录此次安装对应的提交。
 
 ```bash
-git clone https://github.com/loadstarCN/futu-opend-nt.git
+git clone --single-branch --branch verify/1.0-rc https://github.com/loadstarCN/futu-opend-nt.git
 cd futu-opend-nt
-pip install .
+python -m pip install .
+python -I -c "from futu_opend_nt import __version__; print(__version__)"
 ```
 
 ### 迁移说明
@@ -88,6 +91,8 @@ git remote set-url origin git@github.com:loadstarCN/futu-opend-nt.git
 
 ### 从 0.7.0 升级到当前源码
 
+- 保留 Python 3.12 和 3.13，新增标准 CPython 3.14。可先运行 `python examples/full_example.py --all` 检查应用导入和节点构建，全程离线。
+- 配置项在创建时校验。请明确指定模拟或实盘环境、账户类型、所需交易市场和连接参数。模拟客户端不会调用交易解锁接口。重连状态见[观察会话恢复](#观察会话恢复)。
 - `load_plate_async`、`load_option_chain_async` 和批量静态资料查询遇到网关错误会抛出异常。请分别处理查询失败和成功返回空列表。一次 `load_all_async` 配置的市场、板块和期权链查询全部成功后才写入合约缓存。
 - 行情连接发生变化或数据客户端重启后，未完成的旧查询会被丢弃。收到 `futu_error=query_failed` 可在连接恢复后重新查询。未支持的市场和组合合约的直接行情请求返回 `futu_error=unsupported`。
 - 升级前检查 [K 线周期和成交量上限](#k-线周期)。旧版 OpenD 可能缺少某些周期。大成交量的长周期 K 线也可能超出当前 NautilusTrader 构建的数量范围。
@@ -657,7 +662,7 @@ futu-opend-nt/
 
 ## 开发
 
-从 0.7.0 到 1.0 的候选迭代、兼容性矩阵和待验证项见[验收清单](https://github.com/loadstarCN/futu-opend-nt/blob/main/docs/1.0-readiness.md)。适配器负责协议转换、数据映射与会话恢复。策略、仓位管理和风险预算由上层处理。
+从 0.7.0 到 1.0 的候选迭代、兼容性矩阵和待验证项见[验收清单](docs/1.0-readiness.md)。适配器负责协议转换、数据映射与会话恢复。策略、仓位管理和风险预算由上层处理。
 
 ```bash
 # 创建并激活虚拟环境
