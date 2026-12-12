@@ -1,9 +1,12 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::Mutex;
+use tokio::time::{timeout_at, Instant};
 use tokio_util::codec::{FramedRead, FramedWrite};
+use tokio_util::sync::CancellationToken;
 use futures::stream::StreamExt;
 use futures::sink::SinkExt;
 
@@ -27,6 +30,7 @@ pub struct FutuConnection {
     config: FutuConfig,
     writer: Mutex<Writer>,
     reader: Mutex<Reader>,
+    closed: CancellationToken,
     serial_counter: AtomicU32,
     conn_id: Mutex<u64>,
     /// Unix time (ms) of the last frame received from OpenD.  Used by the
@@ -51,6 +55,7 @@ impl FutuConnection {
             config,
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
+            closed: CancellationToken::new(),
             serial_counter: AtomicU32::new(1),
             conn_id: Mutex::new(0),
             last_recv_ms: AtomicU64::new(now_millis()),
@@ -71,17 +76,77 @@ impl FutuConnection {
 
     /// Send a message with a specific serial number (with optional encryption).
     pub async fn send_with_serial(&self, proto_id: u32, body: &[u8], serial_no: u32) -> Result<(), ConnectionError> {
+        let deadline = Instant::now() + Duration::from_secs(self.config.request_timeout_secs.max(1));
+        self.send_until(proto_id, body, serial_no, deadline).await
+    }
+
+    /// Waiting for the writer and flushing a frame share the request's deadline.
+    pub(super) async fn send_until(
+        &self,
+        proto_id: u32,
+        body: &[u8],
+        serial_no: u32,
+        deadline: Instant,
+    ) -> Result<(), ConnectionError> {
         tracing::debug!("SEND proto_id={}, serial_no={}, body_len={}", proto_id, serial_no, body.len());
+        let timeout = || ConnectionError::Timeout(self.config.request_timeout_secs.max(1), proto_id);
+        let mut writer = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return Err(ConnectionError::Disconnected),
+            lock = timeout_at(deadline, self.writer.lock()) => lock.map_err(|_| timeout())?,
+        };
+        if Instant::now() >= deadline {
+            return Err(timeout());
+        }
         let msg = FutuMessage { proto_id, serial_no, body: body.to_vec() };
-        let mut writer = self.writer.lock().await;
-        writer.send(msg).await.map_err(|e| ConnectionError::Send(e.to_string()))?;
+        self.flush_frame(&mut *writer, msg, deadline).await
+    }
+
+    async fn flush_frame<W: AsyncWrite + Unpin>(
+        &self,
+        writer: &mut FramedWrite<W, FrameCodec>,
+        msg: FutuMessage,
+        deadline: Instant,
+    ) -> Result<(), ConnectionError> {
+        let proto_id = msg.proto_id;
+        // Once send starts, cancellation can leave a partial frame buffered.
+        // Seal this session before releasing the writer in every failure path.
+        let guard = self.closed.clone().drop_guard();
+        tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return Err(ConnectionError::Disconnected),
+            result = timeout_at(deadline, writer.send(msg)) => {
+                result.map_err(|_| ConnectionError::Timeout(self.config.request_timeout_secs.max(1), proto_id))?
+                    .map_err(|e| ConnectionError::Send(e.to_string()))?;
+            }
+        }
+        guard.disarm();
         Ok(())
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+
+    pub(super) async fn cancelled(&self) {
+        self.closed.cancelled().await;
+    }
+
+    pub(super) async fn shutdown(&self) {
+        self.closed.cancel();
+        // Bypass the framed writer so a canceled send is never flushed later.
+        let _ = self.writer.lock().await.get_mut().shutdown().await;
     }
 
     /// Receive the next message (with optional decryption).
     pub async fn recv(&self) -> Result<FutuMessage, ConnectionError> {
         let mut reader = self.reader.lock().await;
-        match reader.next().await {
+        let frame = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return Err(ConnectionError::Disconnected),
+            frame = reader.next() => frame,
+        };
+        match frame {
             Some(Ok(msg)) => {
                 tracing::debug!("RECV proto_id={}, serial_no={}, body_len={}", msg.proto_id, msg.serial_no, msg.body.len());
                 self.last_recv_ms.store(now_millis(), Ordering::Relaxed);
@@ -145,4 +210,58 @@ pub enum ConnectionError {
     ConnectTimeout(u64),
     #[error("request timed out after {0}s (proto_id={1})")]
     Timeout(u64, u32),
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    async fn unresponsive_peer() -> (FutuConnection, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = FutuConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            request_timeout_secs: 1,
+            ..Default::default()
+        };
+        let conn = FutuConnection::connect(config).await.unwrap();
+        let (peer, _) = listener.accept().await.unwrap();
+        (conn, peer)
+    }
+
+    #[tokio::test]
+    async fn waiting_for_writer_expires_without_poisoning_transport() {
+        let (conn, _peer) = unresponsive_peer().await;
+        let guard = conn.writer.lock().await;
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let result = conn.send_until(3001, b"test", 1, deadline).await;
+        assert!(matches!(result, Err(ConnectionError::Timeout(1, 3001))));
+        drop(guard);
+        assert!(!conn.is_closed());
+        conn.send(3001, b"test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn blocked_write_seals_socket_and_interrupts_reader() {
+        let (conn, _peer) = unresponsive_peer().await;
+        // Keep the write buffer smaller than one 44-byte header. A TCP socket's
+        // OS-dependent loopback buffer can swallow even multi-megabyte writes.
+        let (stream, mut peer) = tokio::io::duplex(16);
+        let mut writer = FramedWrite::new(stream, FrameCodec::Plain);
+        let msg = FutuMessage { proto_id: 3001, serial_no: 1, body: vec![] };
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let (send, recv) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(conn.flush_frame(&mut writer, msg, deadline), conn.recv())
+        }).await.expect("blocked socket must time out");
+        assert!(matches!(send, Err(ConnectionError::Timeout(1, 3001))), "{send:?}");
+        assert!(matches!(recv, Err(ConnectionError::Disconnected)));
+        drop(writer);
+        let mut partial = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut partial).await.unwrap();
+        assert_eq!(partial.len(), 16);
+        assert!(matches!(conn.send(3001, &[]).await, Err(ConnectionError::Disconnected)));
+        conn.shutdown().await;
+    }
 }

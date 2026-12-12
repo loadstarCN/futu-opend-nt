@@ -26,7 +26,7 @@ class FutuConnectionManager:
     rsa_key_path : str | None
         Optional RSA private key for the encrypted transport.
     request_timeout : float
-        Per-request response deadline in seconds.
+        Deadline in seconds for writing a request and receiving its reply.
     """
 
     def __init__(

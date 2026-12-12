@@ -175,7 +175,7 @@ impl PyFutuClient {
     ///
     /// `rsa_key_path`: PEM private key shared with OpenD to enable the
     /// RSA/AES encrypted transport.  `request_timeout_secs`: per-request
-    /// response deadline.
+    /// deadline covering both writing the request and receiving its reply.
     #[pyo3(signature = (host, port, client_id, client_ver, rsa_key_path=None, request_timeout_secs=15))]
     #[allow(clippy::too_many_arguments)]
     fn connect(
@@ -246,7 +246,7 @@ impl PyFutuClient {
             }
             let old = self.client.lock().take();
             if let Some(client) = old {
-                self.runtime.block_on(client.clear_pending());
+                self.runtime.block_on(client.disconnect());
             }
         });
         tracing::info!("Disconnected from Futu OpenD");

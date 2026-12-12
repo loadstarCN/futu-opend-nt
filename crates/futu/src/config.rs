@@ -14,7 +14,7 @@ pub struct FutuConfig {
     /// Path to RSA private key file (optional, for encrypted connections).
     ///
     /// When set, the `InitConnect` handshake is RSA-encrypted with this key and
-    /// all subsequent packets are AES-ECB encrypted with the key returned by
+    /// all subsequent packets are AES-CBC encrypted with the key and IV returned by
     /// OpenD.  The same private key must be configured in OpenD
     /// (`rsa_private_key` in FutuOpenD.xml).
     pub rsa_key_path: Option<PathBuf>,
@@ -24,8 +24,8 @@ pub struct FutuConfig {
     pub reconnect: bool,
     /// Reconnect interval in seconds
     pub reconnect_interval_secs: u64,
-    /// Separate deadlines for TCP connection, InitConnect and each request
-    /// response (default 15s per stage, minimum 1s).
+    /// Separate deadlines for TCP connection, InitConnect and each complete
+    /// request (write and response together, default 15s per stage, minimum 1s).
     pub request_timeout_secs: u64,
 }
 

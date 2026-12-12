@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 tokio = { version = "1", features = ["full"] }
 prost = "0.13"
 bytes = "1"
-tokio-util = { version = "0.7", features = ["codec"] }
+tokio-util = { version = "0.7", features = ["codec", "rt"] }
 rsa = "0.9"
 aes = "0.8"
 cbc = { version = "0.1.2", features = ["alloc", "block-padding"] }

@@ -276,7 +276,7 @@ self.subscribe_option_chain(series, strike_range=strikes)
 | 配置项 | 说明 |
 |--------|------|
 | `rsa_key_path` | 与 OpenD 共用的 RSA 私钥（PEM）。配置后要求 RSA 握手和 AES-CBC 加密，协商失败时断开连接 |
-| `request_timeout` | TCP 连接、握手及单个请求各自等待的秒数，默认 15 |
+| `request_timeout` | TCP 连接、握手、每个请求各有独立时限，默认各 15 秒。单个请求从等待写入到收到回复共用同一时限 |
 | `reconnect` / `reconnect_interval` | 断线自动重连及间隔 |
 | `handle_revised_bars` | 为 True 时把未完成 K 线的每次更新以 `is_revision=True` 推送 |
 | `order_book_depth` | 盘口档位上限（港股/美股 10，A 股 5） |

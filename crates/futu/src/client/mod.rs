@@ -75,6 +75,9 @@ impl FutuClient {
         let conn = Arc::clone(&self.conn);
         let dispatcher = Arc::clone(&self.dispatcher);
         let connected_tx = self.connected_tx.clone();
+        // Publish before spawning so an immediate peer close cannot be
+        // overwritten by a late "connected" notification.
+        self.connected_tx.send_replace(true);
         let recv_handle = tokio::spawn(async move {
             tracing::debug!("Recv loop started");
             let mut ka_fail_rx = ka_fail_rx;
@@ -106,12 +109,12 @@ impl FutuClient {
             // Flip the connection flag first so anyone polling sees the change,
             // then release everything waiting on this connection.
             connected_tx.send_replace(false);
+            conn.shutdown().await;
             dispatcher.clear_pending().await;
             dispatcher.clear_push_handlers().await;
         });
         self.recv_handle = Some(recv_handle);
 
-        self.connected_tx.send_replace(true);
         self.init_response = Some(resp);
         // SAFETY: init_response was set to Some on the line above
         Ok(self.init_response.as_ref().expect("init_response was just set"))
@@ -119,7 +122,7 @@ impl FutuClient {
 
     /// Whether the connection is currently alive (initialized and recv loop running).
     pub fn is_connected(&self) -> bool {
-        *self.connected_tx.borrow()
+        *self.connected_tx.borrow() && !self.conn.is_closed()
     }
 
     /// A watch receiver that flips to `false` when the connection dies.
@@ -133,14 +136,15 @@ impl FutuClient {
         if !self.is_connected() {
             return Err(ConnectionError::Disconnected);
         }
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
         // Register BEFORE sending to avoid race with recv loop
         let serial_no = self.conn.next_serial();
         let rx = self.dispatcher.register_request(proto_id, serial_no).await;
-        if let Err(e) = self.conn.send_with_serial(proto_id, body, serial_no).await {
+        if let Err(e) = self.conn.send_until(proto_id, body, serial_no, deadline).await {
             self.dispatcher.remove_pending(proto_id, serial_no).await;
             return Err(e);
         }
-        match tokio::time::timeout(self.request_timeout, rx).await {
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(msg)) => Ok(msg),
             Ok(Err(_)) => Err(ConnectionError::Disconnected),
             Err(_) => {
@@ -181,15 +185,16 @@ impl FutuClient {
     }
 
     /// Disconnect and clean up.
-    pub async fn disconnect(&mut self) {
+    pub async fn disconnect(&self) {
         self.connected_tx.send_replace(false);
+        self.conn.shutdown().await;
         // Clear pending requests first so callers get Disconnected error
         self.dispatcher.clear_pending().await;
         self.dispatcher.clear_push_handlers().await;
-        if let Some(handle) = self.keepalive_handle.take() {
+        if let Some(handle) = &self.keepalive_handle {
             handle.abort();
         }
-        if let Some(handle) = self.recv_handle.take() {
+        if let Some(handle) = &self.recv_handle {
             handle.abort();
         }
         tracing::info!("Disconnected from Futu OpenD");
@@ -410,7 +415,7 @@ mod tests {
     #[tokio::test]
     async fn test_push_delivery_and_close_on_disconnect() {
         let addr = spawn_fake_opend(FakeOpts { push_after_sub: true, ..Default::default() }).await;
-        let mut client = connect_client(addr, 5).await;
+        let client = connect_client(addr, 5).await;
         let mut push_rx = client.subscribe_push(3005).await;
         client.request(3001, &[]).await.expect("sub");
         let push = tokio::time::timeout(Duration::from_secs(3), push_rx.recv())

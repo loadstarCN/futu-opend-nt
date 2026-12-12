@@ -32,7 +32,7 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
         Path to the RSA private key shared with OpenD.  When set, the
         handshake is RSA-encrypted and all traffic is AES-encrypted.
     request_timeout : float, default 15.0
-        Seconds to wait for an OpenD response before a request fails.
+        Seconds allowed for sending a request and receiving its reply.
     instrument_provider : InstrumentProviderConfig
         The instrument provider configuration.
     rehab_type : int, default 1
@@ -86,7 +86,7 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
     rsa_key_path : str | None, default None
         Path to the RSA private key shared with OpenD (see data config).
     request_timeout : float, default 15.0
-        Seconds to wait for an OpenD response before a request fails.
+        Seconds allowed for sending a request and receiving its reply.
     instrument_provider : InstrumentProviderConfig
         The instrument provider configuration.
     trd_env : int, default 0

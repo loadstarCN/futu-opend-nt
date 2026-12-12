@@ -245,3 +245,20 @@ def test_reconnect_discards_old_backlog_and_preserves_channel_ids(connected, ser
     assert connected.poll_push(active, 2000)["data"][0]["cur_price"] == 22
     with pytest.raises(RuntimeError, match="Unknown push channel"):
         connected.poll_push(removed)
+
+
+def test_explicit_disconnect_interrupts_inflight_request_and_allows_reconnect(connected, server):
+    async def run():
+        server.ignore_protos.add(3001)
+        request = asyncio.create_task(asyncio.to_thread(connected.subscribe, [(1, "00700")], [1], True))
+        assert await asyncio.to_thread(_wait, lambda: any(p == 3001 for p, _ in server.received))
+        connected.disconnect()
+        with pytest.raises(RuntimeError, match="(?i)disconnected"):
+            await asyncio.wait_for(request, 1)
+        assert await asyncio.to_thread(_wait, lambda: server.connection_count == 0)
+        server.ignore_protos.clear()
+        _connect(connected, server)
+        connected.subscribe([(1, "00700")], [1], True)
+        assert sum(p == 3001 for p, _ in server.received) == 2
+
+    asyncio.run(run())

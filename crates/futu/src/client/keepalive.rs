@@ -40,7 +40,10 @@ pub fn start_keepalive(
         let mut consecutive_failures: u32 = 0;
 
         loop {
-            ticker.tick().await;
+            tokio::select! {
+                _ = conn.cancelled() => break,
+                _ = ticker.tick() => {}
+            }
             let result = send_keepalive(&conn).await;
             let silent_ms = conn.millis_since_last_recv();
             let failure: Option<String> = match result {
