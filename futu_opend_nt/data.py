@@ -183,7 +183,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 self._handle_data(instrument)
 
             if self._push_channel_id is None:
-                self._push_channel_id = await asyncio.to_thread(self._client.start_push, _DATA_PUSH_PROTOS)
+                self._push_channel_id = await self._conn.start_push(_DATA_PUSH_PROTOS)
             await self._restore_subscriptions()
             self._push_task = self.create_task(self._run_push_loop())
             self._bar_flush_task = self.create_task(self._run_bar_flush_loop())

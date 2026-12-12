@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Clean up late connections and push registrations when startup is cancelled. Serialize the next connection attempt with any in-progress disconnect.
 - Include writer contention and socket writes in the request deadline. Close a partially written connection and interrupt pending reads on explicit disconnect. A slow reply alone leaves the transport available.
 - Preserve push order across protocols on each consumer. Release stopped consumers independently and discard stale queues on reconnect. End the session on queue overflow so recovery can reconcile execution state.
 - Correct encrypted OpenD framing. Use RSA for InitConnect, AES-CBC for subsequent packets and the plaintext checksum required by the protocol. Refuse plaintext fallback when a key is configured. Share connections only for matching transport settings on the same event loop.

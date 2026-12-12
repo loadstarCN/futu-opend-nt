@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
@@ -151,3 +152,98 @@ def test_connection_sharing_respects_key_timeout_and_event_loop(tmp_path):
     finally:
         first.close()
         second.close()
+
+
+async def _cancel_while_blocking(method, operation, *, after=None):
+    entered, resume = Event(), Event()
+    original = method.side_effect
+
+    def blocked(*args, **kwargs):
+        entered.set()
+        assert resume.wait(5)
+        return original(*args, **kwargs) if original else method.return_value
+
+    method.side_effect = blocked
+    task = asyncio.create_task(operation())
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+        if after is not None:
+            after()
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
+    method.side_effect = original
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_cancelled_connect_closes_only_unclaimed_socket(shared):
+    client = _client()
+    manager = FutuConnectionManager(client, "h", 1)
+
+    async def run():
+        if shared:
+            await manager.acquire()
+            client.is_connected.return_value = False
+        await _cancel_while_blocking(client.connect, manager.acquire)
+        assert manager.refcount == int(shared)
+        assert manager.is_connected == shared
+        assert client.disconnect.call_count == int(not shared)
+        assert await manager.acquire() is not shared
+        await manager.release()
+        if shared:
+            assert manager.is_connected
+            await manager.release()
+        assert not manager.is_connected
+
+    asyncio.run(run())
+
+
+def test_cancelled_push_registration_removes_late_channel():
+    client = _client()
+    manager = FutuConnectionManager(client, "h", 1)
+    client.start_push.return_value = 0
+
+    async def run():
+        await manager.acquire()
+        await _cancel_while_blocking(client.start_push, lambda: manager.start_push([3005]))
+        client.stop_push.assert_called_once_with(0)
+        assert manager.refcount == 1
+        assert manager.is_connected
+        await manager.release()
+
+    asyncio.run(run())
+
+
+def test_cancelled_release_finishes_before_next_acquire():
+    client = _client()
+    manager = FutuConnectionManager(client, "h", 1)
+
+    async def run():
+        await manager.acquire()
+        contenders = []
+        await _cancel_while_blocking(
+            client.disconnect,
+            manager.release,
+            after=lambda: contenders.append(asyncio.create_task(manager.acquire())),
+        )
+        assert await contenders[0] is True
+        assert manager.refcount == 1
+        assert manager.generation == 2
+        assert manager.is_connected
+        await manager.release()
+
+    asyncio.run(run())
+
+
+def test_socket_closed_during_handshake_does_not_count_as_acquired():
+    client = _client()
+    client.connect.side_effect = None
+    manager = FutuConnectionManager(client, "h", 1)
+    with pytest.raises(ConnectionError, match="initialization"):
+        asyncio.run(manager.acquire())
+    assert manager.refcount == 0
+    client.disconnect.assert_called_once()

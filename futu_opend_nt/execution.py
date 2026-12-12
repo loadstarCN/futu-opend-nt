@@ -346,7 +346,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             # the connection, so they are logged exactly once.
             if self._push_channel_id is None:
                 protos = _EXEC_PUSH_PROTOS + ([FUTU_PROTO_NOTIFY] if created else [])
-                self._push_channel_id = await asyncio.to_thread(self._client.start_push, protos)
+                self._push_channel_id = await self._conn.start_push(protos)
             await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id])
             self._log.info(f"Subscribed to trade push for acc_id={self._acc_id}")
 

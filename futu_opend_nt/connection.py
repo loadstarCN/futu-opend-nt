@@ -11,7 +11,33 @@ other one triggered and restore its own subscriptions.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from contextlib import suppress
+from functools import partial
 from typing import Any
+
+
+async def _lifecycle_call[T](operation: Callable[[], T], rollback: Callable[[T], None] | None = None) -> T:
+    """Settle a blocking ownership change before propagating cancellation.
+
+    Cancelling to_thread() cannot stop an already running worker. Keep the
+    calling manager's lock until that worker settles and undo unclaimed state.
+    """
+    worker = asyncio.create_task(asyncio.to_thread(operation))
+    cancelled = None
+    while not worker.done():
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+        except Exception:
+            break  # worker.result() propagates the original exception below
+    if cancelled is not None:
+        if not worker.cancelled() and worker.exception() is None and rollback is not None:
+            with suppress(Exception):
+                await _lifecycle_call(partial(rollback, worker.result()))
+        raise cancelled
+    return worker.result()
 
 
 class FutuConnectionManager:
@@ -88,19 +114,25 @@ class FutuConnectionManager:
                 raise
             self.client.connect(self.host, self.port, self.client_id, self.client_ver)
         try:
+            if not self.is_connected:
+                raise ConnectionError("OpenD disconnected during initialization")
             self._check_encryption()
         except Exception:
             self.client.disconnect()
             raise
 
+    async def _connect_locked(self) -> bool:
+        if self.is_connected:
+            self._check_encryption()
+            return False
+        rollback = None if self._refcount else lambda _: self.client.disconnect()
+        await _lifecycle_call(self._connect_blocking, rollback)
+        return True
+
     async def ensure_connected(self) -> bool:
         """Connect if the link is down.  Returns True when a new connection was made."""
         async with self._lock:
-            if self.is_connected:
-                self._check_encryption()
-                return False
-            await asyncio.to_thread(self._connect_blocking)
-            return True
+            return await self._connect_locked()
 
     async def acquire(self) -> bool:
         """Register a consumer and make sure the link is up.
@@ -109,28 +141,26 @@ class FutuConnectionManager:
         failed connect does not leave a phantom reference behind.
         """
         async with self._lock:
-            if self.is_connected:
-                self._check_encryption()
-                self._refcount += 1
-                return False
-            await asyncio.to_thread(self._connect_blocking)
+            created = await self._connect_locked()
             self._refcount += 1
-            return True
+            return created
+
+    async def start_push(self, proto_ids: list[int]) -> int:
+        """Register a consumer, releasing any channel left behind by a cancelled task."""
+        return await _lifecycle_call(
+            partial(self.client.start_push, proto_ids), getattr(self.client, "stop_push", None),
+        )
 
     async def release(self) -> None:
         """Unregister a consumer; disconnect when the last one leaves."""
         async with self._lock:
             self._refcount = max(0, self._refcount - 1)
             if self._refcount == 0:
-                try:
-                    await asyncio.to_thread(self.client.disconnect)
-                except Exception:
-                    pass
+                with suppress(Exception):
+                    await _lifecycle_call(self.client.disconnect)
 
     async def force_disconnect(self) -> None:
         """Tear the link down regardless of consumers (used before a reconnect)."""
         async with self._lock:
-            try:
-                await asyncio.to_thread(self.client.disconnect)
-            except Exception:
-                pass
+            with suppress(Exception):
+                await _lifecycle_call(self.client.disconnect)
