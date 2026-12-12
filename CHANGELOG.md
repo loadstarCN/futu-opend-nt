@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Preserve the exact balance identity at each currency's precision, expose the basis for each free-cash amount in `AccountState.info`, and discard invalid cash or margin snapshots as a unit.
 - Recover missing fill details before closing an order. Report persistent discrepancies through `FutuFillGap` and process confirmed size amendments before larger executions. Verify simulated orders, portfolio updates and reconnects with a native loopback server and the live execution engine.
 - Pin trading commands to the original connection. Share placement and change limits per account in each event loop. Revalidate queued writes at worker startup and reject unsupported extended hours for US simulated orders.
 - Check trade command and cached order ownership. Wait for a trusted venue ID on early changes, deduplicate concurrent cancels, and query when submission or cancellation acknowledgements are missing a status push. Surface unresolved commands on the local `FutuOrderCommandIssue` topic.

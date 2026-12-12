@@ -57,7 +57,6 @@ from futu_opend_nt.connection import FutuConnectionManager, outcome_unknown
 from futu_opend_nt.constants import (
     FUTU_ACC_TYPE_CASH,
     FUTU_ACC_TYPE_MARGIN,
-    FUTU_CURRENCY_TO_STR,
     FUTU_CURRENCY_USD,
     FUTU_FILL_STATUS_CANCELLED,
     FUTU_FILL_STATUS_CHANGED,
@@ -84,6 +83,10 @@ from futu_opend_nt.constants import (
 )
 from futu_opend_nt.fees import FutuOrderFeeReport, fee_report
 from futu_opend_nt.fills import FutuFillGap, FutuFillRevision
+from futu_opend_nt.parsing.accounts import FundsSnapshot, parse_funds
+from futu_opend_nt.parsing.accounts import parse_funds_to_balance as parse_funds_to_balance
+from futu_opend_nt.parsing.accounts import parse_funds_to_balances as parse_funds_to_balances
+from futu_opend_nt.parsing.accounts import parse_funds_to_margins as parse_funds_to_margins
 from futu_opend_nt.parsing.combo import (
     combo_candidates,
     combo_legs,
@@ -135,78 +138,6 @@ _TRD_MARKET_CURRENCY = FUTU_TRD_MARKET_TO_CURRENCY
 
 class _NotDispatched(ValueError):
     """The adapter has proof that no command was written to OpenD."""
-
-
-# ---------------------------------------------------------------------------
-# Funds parsing (module-level so it is unit-testable without a client)
-# ---------------------------------------------------------------------------
-
-
-def parse_funds_to_balance(funds: dict, currency: Currency) -> AccountBalance:
-    """Parse a Futu ``get_funds`` response into a single-currency ``AccountBalance``.
-
-    ``total`` is the *cash* balance (not ``total_assets``, which includes the
-    market value of positions and would let the risk engine over-buy),
-    ``locked`` is ``frozen_cash`` (reserved by open orders) and
-    ``free = total - locked``.
-    """
-    cash = float(funds.get("cash") or 0.0)
-    frozen = float(funds.get("frozen_cash") or 0.0)
-    free = cash - frozen
-    return AccountBalance(
-        total=Money(cash, currency),
-        locked=Money(frozen, currency),
-        free=Money(free, currency),
-    )
-
-
-def parse_funds_to_balances(funds: dict, default_currency: Currency) -> list[AccountBalance]:
-    """Parse ``get_funds`` into per-currency balances.
-
-    Unified/futures accounts report a ``cash_info_list`` with one entry per
-    currency; plain accounts only carry the aggregate ``cash``/``frozen_cash``
-    in the account currency.
-    """
-    balances: list[AccountBalance] = []
-    seen: set[str] = set()
-    for info in funds.get("cash_info_list") or []:
-        code = FUTU_CURRENCY_TO_STR.get(info.get("currency"))
-        if code is None or code in seen or info.get("cash") is None:
-            continue
-        cash = float(info.get("cash") or 0.0)
-        available = info.get("available_balance")
-        if available is None:
-            available = cash
-        available = float(available)
-        locked = max(0.0, cash - available) if available <= cash else 0.0
-        currency = Currency.from_str(code)
-        balances.append(
-            AccountBalance(
-                total=Money(cash, currency),
-                locked=Money(locked, currency),
-                free=Money(cash - locked, currency),
-            )
-        )
-        seen.add(code)
-
-    if not balances and funds.get("cash") is not None:
-        code = FUTU_CURRENCY_TO_STR.get(int(funds.get("currency") or 0)) or default_currency.code
-        balances.append(parse_funds_to_balance(funds, Currency.from_str(code)))
-    return balances
-
-
-def parse_funds_to_margins(funds: dict, currency: Currency) -> list[MarginBalance]:
-    """Margin requirements for margin accounts (empty when OpenD reports none)."""
-    initial = funds.get("initial_margin")
-    maintenance = funds.get("maintenance_margin")
-    if initial is None and maintenance is None:
-        return []
-    return [
-        MarginBalance(
-            initial=Money(float(initial or 0.0), currency),
-            maintenance=Money(float(maintenance or 0.0), currency),
-        )
-    ]
 
 
 type _OrderTerms = tuple[Quantity, Price | None, Price | None]
@@ -680,21 +611,20 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     async def _update_account_state(self, initial: bool = False, *, refresh_cache: bool = False) -> None:
         """Only publish observed balances. Missing funds must never look like a zero account."""
-        result = await self._get_account_balances(refresh_cache=refresh_cache)
-        if result is None or not result[0]:
+        snapshot = await self._get_funds_snapshot(refresh_cache=refresh_cache)
+        if snapshot is None or not snapshot.balances:
             if initial:
                 raise RuntimeError("Cannot initialize account without confirmed balances")
             self._log.warning("Account refresh failed; keeping last known balances")
             return
-        balances, margins = result
-
         self.generate_account_state(
-            balances=balances,
-            margins=margins,
+            balances=snapshot.balances,
+            margins=snapshot.margins,
             reported=True,
             ts_event=self._clock.timestamp_ns(),
+            info={"futu_balance_sources": snapshot.sources},
         )
-        self._log.debug(f"Updated OpenD balances for {len(balances)} currencies")
+        self._log.debug(f"Updated OpenD balances for {len(snapshot.balances)} currencies")
 
     async def _get_account_balance(self) -> list[AccountBalance]:
         """Backwards-compatible wrapper returning balances only (empty on failure)."""
@@ -720,6 +650,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self, *, refresh_cache: bool = False,
     ) -> tuple[list[AccountBalance], list[MarginBalance]] | None:
         """Query funds; ``None`` when OpenD could not be queried."""
+        snapshot = await self._get_funds_snapshot(refresh_cache=refresh_cache)
+        return (snapshot.balances, snapshot.margins) if snapshot else None
+
+    async def _get_funds_snapshot(self, *, refresh_cache: bool) -> FundsSnapshot | None:
         currency = Currency.from_str(FUTU_TRD_MARKET_TO_CURRENCY.get(self._trd_market, "USD"))
         try:
             funds = await self._read_funds(refresh_cache)
@@ -727,15 +661,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._log.warning(f"Failed to get funds: {e}")
             return None
 
-        if not funds or (funds.get("cash") is None and not funds.get("cash_info_list")):
+        if not isinstance(funds, dict) or (funds.get("cash") is None and not funds.get("cash_info_list")):
             return None
-        balances = parse_funds_to_balances(funds, currency)
-        margins: list[MarginBalance] = []
-        if self.account_type == AccountType.MARGIN:
-            code = FUTU_CURRENCY_TO_STR.get(funds.get("currency") or 0)
-            margin_currency = Currency.from_str(code) if code else currency
-            margins = parse_funds_to_margins(funds, margin_currency)
-        return balances, margins
+        try:
+            return parse_funds(funds, currency, margin_account=self.account_type == AccountType.MARGIN)
+        except (ArithmeticError, TypeError, ValueError):
+            self._log.warning("Invalid OpenD account snapshot, discarding the entire update")
+            return None
 
     def _schedule_account_refresh(self) -> None:
         """Coalesce bursts but refresh again if a fill arrived during the read."""
