@@ -188,8 +188,8 @@ def gateway():
         server.stop()
 
 
-def header(env=1, account=ACC_ID):
-    return f_varint(1, env) + f_varint(2, account) + f_varint(3, 1)
+def header(env=1, account=ACC_ID, market=1):
+    return f_varint(1, env) + f_varint(2, account) + f_varint(3, market)
 
 
 def success(body=b""):
@@ -243,10 +243,12 @@ def test_empty_and_misdirected_wire_responses_are_not_empty_accounts(gateway):
     for proto, method, extra in (
         (2101, client.get_funds, [2]),
         (2102, client.get_position_list, []),
+        (2111, client.get_max_trd_qtys, [1, "00700", 300.0]),
         (2201, client.get_order_list, []),
         (2211, client.get_order_fill_list, []),
         (2221, client.get_history_order_list, []),
         (2222, client.get_history_order_fill_list, []),
+        (2223, client.get_margin_ratio, [[(1, "00700")]]),
         (2225, client.get_order_fee, [["EX555"]]),
     ):
         server.handlers[proto] = lambda _: f_varint(1, 0)
@@ -256,6 +258,9 @@ def test_empty_and_misdirected_wire_responses_are_not_empty_accounts(gateway):
             server.handlers[proto] = lambda _, h=bad_header: f_varint(1, 0) + f_bytes(4, f_bytes(1, h))
             with pytest.raises(RuntimeError, match="environment mismatch"):
                 method(1, ACC_ID, 1, *extra)
+        server.handlers[proto] = lambda _: f_varint(1, 0) + f_bytes(4, f_bytes(1, header(market=2)))
+        with pytest.raises(RuntimeError, match="market mismatch"):
+            method(1, ACC_ID, 1, *extra)
 
 
 def fees(h, *numbers, **kwargs):

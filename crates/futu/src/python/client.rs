@@ -732,6 +732,9 @@ impl PyFutuClient {
             })
         }).map_err(|e| match e {
             crate::trade::TradeError::InvalidOrder(reason) => PyValueError::new_err(reason),
+            crate::trade::TradeError::Connection(_) | crate::trade::TradeError::Decode(_) => {
+                PyConnectionError::new_err(format!("Modify order outcome unknown: {}", e))
+            }
             _ => PyRuntimeError::new_err(format!("Modify order failed: {}", e)),
         })?;
 

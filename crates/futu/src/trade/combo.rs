@@ -98,6 +98,11 @@ pub async fn place_combo_order(
             msg: response.ret_msg.unwrap_or_default(),
         });
     }
+    let ack = super::checked_payload(response.s2c.as_ref(), header, |data| &data.header)?;
+    let id = ack.order_id_ex.as_deref().unwrap_or_default();
+    if id.is_empty() || id == "0" || id.chars().any(char::is_whitespace) {
+        return Err(TradeError::Decode("missing or invalid combo order ID".into()));
+    }
     Ok(response)
 }
 

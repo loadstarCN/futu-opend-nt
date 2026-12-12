@@ -586,7 +586,12 @@ def test_combo_over_tcp_from_nautilus_to_push_history_and_cancel(h, gateway):
     assert order.status == OrderStatus.PARTIALLY_FILLED
     assert [(int(e.last_qty), float(e.last_px)) for e in h.events_of(OrderFilled)] == [(2, 1.3)]
 
-    server.handlers[2205] = lambda body: requests.append(body) or f_varint(1, 0)
+    def change_reply(body):
+        requests.append(body)
+        ids = f_varint(2, 0) + f_str(3, EX_ID) if body.endswith(f_str(16, EX_ID)) else f_varint(2, 54321)
+        return f_varint(1, 0) + f_bytes(4, f_bytes(1, header) + ids)
+
+    server.handlers[2205] = change_reply
     h.pending_cancel(order)
     h.run(
         h.client._cancel_order(
@@ -622,3 +627,47 @@ def test_combo_transport_refuses_live_and_never_retries_lost_response(gateway):
     with pytest.raises(ConnectionError, match="timed out"):
         client.place_combo_order(0, ACC_ID, 2, legs, 1, 0)
     assert [p for p, _ in server.received if p in (2202, 2227)] == [2227, 2227]
+
+
+@pytest.mark.parametrize("kind", ["place", "combo", "modify", "cancel_combo"])
+def test_mutation_replies_require_matching_headers_and_order_identity(gateway, kind):
+    client, server = gateway
+    legs = [(11, LOW, 1, 1), (11, MID, 2, 2)]
+    proto = {"place": 2202, "combo": 2227, "modify": 2205, "cancel_combo": 2205}[kind]
+
+    def send():
+        if kind == "place":
+            return client.place_order(0, ACC_ID, 2, 1, 1, "AAPL", 10.0, 150.0)
+        if kind == "combo":
+            return client.place_combo_order(0, ACC_ID, 2, legs, 1, 1)
+        if kind == "modify":
+            return client.modify_order(0, ACC_ID, 2, 345, 1, 12.0, 150.0)
+        return client.modify_order(0, ACC_ID, 2, EX_ID, 2)
+
+    def response(env=0, account=ACC_ID, market=2, numeric=345, extended=EX_ID):
+        account_header = f_varint(1, env) + f_varint(2, account) + f_varint(3, market)
+        ids = f_str(2, extended) if kind == "combo" else f_varint(2, numeric) + f_str(3, extended)
+        return f_varint(1, 0) + f_bytes(4, f_bytes(1, account_header) + ids)
+
+    invalid = [f_varint(1, 0), response(env=1), response(account=999), response(market=1)]
+    if kind == "place":
+        invalid += [response(numeric=0)]
+    elif kind == "combo":
+        invalid += [response(extended="0"), response(extended="bad id")]
+    elif kind == "modify":
+        invalid += [response(numeric=10)]
+    else:
+        invalid += [response(extended="OTHER"), response(numeric=0, extended="")]
+    for payload in invalid:
+        server.handlers[proto] = lambda _, body=payload: body
+        with pytest.raises(ConnectionError, match="decode error"):
+            send()
+    server.handlers[proto] = lambda _: response()
+    result = send()
+    if kind == "place":
+        assert result == {"order_id": 345, "order_id_ex": EX_ID}
+    elif kind == "combo":
+        assert result == {"order_id_ex": EX_ID}
+    else:
+        assert result is None
+    assert sum(p == proto for p, _ in server.received) == len(invalid) + 1

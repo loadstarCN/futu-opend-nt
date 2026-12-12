@@ -88,6 +88,10 @@ pub async fn place_order(
         });
     }
 
+    let ack = super::checked_payload(response.s2c.as_ref(), header, |data| &data.header)?;
+    if ack.order_id.unwrap_or_default() == 0 {
+        return Err(TradeError::Decode("missing numeric venue order ID".into()));
+    }
     Ok(response)
 }
 
@@ -109,6 +113,7 @@ pub async fn modify_order(
     trail_spread: Option<f64>,
 ) -> Result<crate::generated::trd_modify_order::Response, TradeError> {
     let (order_id, order_id_ex) = match order_id.into() {
+        OrderId::Numeric(0) => return Err(TradeError::InvalidOrder("missing numeric venue order ID")),
         OrderId::Numeric(id) => (id, None),
         OrderId::Extended(id) => {
             use crate::generated::trd_common::{ModifyOrderOp, TrdEnv, TrdMarket};
@@ -173,6 +178,14 @@ pub async fn modify_order(
         });
     }
 
+    let ack = super::checked_payload(response.s2c.as_ref(), header, |data| &data.header)?;
+    let matches = match &request.c2s.order_id_ex {
+        Some(id) => ack.order_id_ex.as_ref() == Some(id),
+        None => ack.order_id == order_id,
+    };
+    if !matches {
+        return Err(TradeError::Decode("modification response order ID mismatch".into()));
+    }
     Ok(response)
 }
 
