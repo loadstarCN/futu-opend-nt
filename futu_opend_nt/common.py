@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import re
+
 from nautilus_trader.model.identifiers import InstrumentId, Symbol
 
 from futu_opend_nt.constants import (
+    CME_VENUE,
     FUTU_MARKET_TO_VENUE,
     FUTU_NOTIFY_TYPE_CONN_STATUS,
     FUTU_NOTIFY_TYPE_GTW_EVENT,
@@ -15,6 +18,23 @@ from futu_opend_nt.constants import (
     NASDAQ_VENUE,
     VENUE_TO_FUTU_MARKET,
 )
+
+_CME_BITCOIN_MONTH = re.compile(r"(?:BTC|MBT)[0-9]{2}(?:0[1-9]|1[0-2])")
+
+
+def is_cme_bitcoin_future(market: int, code: str) -> bool:
+    """Only dated OpenD BTC/MBT contracts. BTC alone can be a US share."""
+    return (
+        type(market) is int and market == FUTU_QOT_MARKET_US and isinstance(code, str)
+        and len(code) == 7 and _CME_BITCOIN_MONTH.fullmatch(code) is not None
+    )
+
+
+def is_us_future_alias(market: int, code: str) -> bool:
+    """Block continuous aliases and noncanonical spellings on US equity routes."""
+    return market == FUTU_QOT_MARKET_US and len(code) == 7 and (
+        code.upper() in ("BTCMAIN", "MBTMAIN") or is_cme_bitcoin_future(market, code.upper())
+    )
 
 
 def log_futu_notify(log, data: dict) -> None:
@@ -64,14 +84,14 @@ def futu_security_to_instrument_id(market: int, code: str) -> InstrumentId:
     """
     if not isinstance(code, str) or not code.strip() or not code.isprintable():
         raise ValueError("Invalid OpenD security code")
-    venue = FUTU_MARKET_TO_VENUE.get(market, FUTU_VENUE)
+    venue = CME_VENUE if is_cme_bitcoin_future(market, code) else FUTU_MARKET_TO_VENUE.get(market, FUTU_VENUE)
     return InstrumentId(Symbol(code), venue)
 
 
 def security_ids(market: int, code: str) -> tuple[InstrumentId, ...]:
     """OpenD identifies US shares by code alone. Preserve the requested venue."""
     primary = futu_security_to_instrument_id(market, code)
-    if market == FUTU_QOT_MARKET_US:
+    if market == FUTU_QOT_MARKET_US and primary.venue != CME_VENUE:
         return primary, InstrumentId(primary.symbol, NASDAQ_VENUE)
     return (primary,)
 
@@ -92,4 +112,8 @@ def instrument_id_to_futu_security(instrument_id: InstrumentId) -> tuple[int, st
     venue = instrument_id.venue
     market = VENUE_TO_FUTU_MARKET.get(venue, 0)
     code = instrument_id.symbol.value
+    if venue == CME_VENUE:
+        return (FUTU_QOT_MARKET_US if is_cme_bitcoin_future(FUTU_QOT_MARKET_US, code) else 0), code
+    if is_us_future_alias(market, code):
+        return 0, code
     return market, code

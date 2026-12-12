@@ -12,12 +12,12 @@ from nautilus_trader.config import InstrumentProviderConfig
 from nautilus_trader.model.identifiers import InstrumentId, Venue
 from nautilus_trader.model.instruments import Instrument, OptionContract
 
-from futu_opend_nt.common import futu_security_to_instrument_id, instrument_id_to_futu_security
+from futu_opend_nt.common import futu_security_to_instrument_id, instrument_id_to_futu_security, is_cme_bitcoin_future
 from futu_opend_nt.constants import FUTU_QOT_MARKET_CNSH, FUTU_QOT_MARKET_CNSZ, VENUE_TO_FUTU_MARKET
 from futu_opend_nt.limits import InstrumentRequestLimits, RequestWindow
 from futu_opend_nt.markets import Security, requested_security
 from futu_opend_nt.parsing.combo import is_spread_id, make_option_spread, spread_legs
-from futu_opend_nt.parsing.instruments import parse_futu_instrument, parse_option_chain
+from futu_opend_nt.parsing.instruments import parse_futu_instrument, parse_option_chain, with_future_details
 
 # OpenD accepts at most this many securities per Qot_GetStaticInfo request.
 STATIC_INFO_BATCH_SIZE = 100
@@ -273,6 +273,24 @@ class FutuInstrumentProvider(InstrumentProvider):
                 by_key[key] = info
             if require_all and pending:
                 raise ValueError("OpenD returned incomplete static information for the market")
+            contracts = [key for key in by_key if is_cme_bitcoin_future(*key)]
+            if contracts:
+                # The static batch is smaller than the 200-contract detail limit.
+                await self._limits.future_info.acquire()
+                self._check_session(generation, check_owner)
+                details = await asyncio.to_thread(self._client.get_future_info, contracts)
+                self._check_session(generation, check_owner)
+                missing = set(contracts)
+                if not isinstance(details, list):
+                    raise ValueError("Invalid OpenD futures response")
+                for detail in details:
+                    key = _security_key(detail)
+                    if key not in missing:
+                        raise ValueError("Unexpected or duplicate OpenD futures contract")
+                    missing.remove(key)
+                    by_key[key] = with_future_details(by_key[key], detail)
+                if missing:
+                    raise ValueError("Missing OpenD futures contract details")
             for key in batch:
                 if key in pending:
                     continue

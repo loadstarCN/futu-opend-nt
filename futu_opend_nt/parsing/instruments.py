@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from decimal import Decimal
 from math import isfinite
 from typing import Any
 
 from nautilus_trader.model.enums import AssetClass, OptionKind
 from nautilus_trader.model.identifiers import InstrumentId, Symbol, Venue
 from nautilus_trader.model.instruments import Equity, FuturesContract, OptionContract
-from nautilus_trader.model.objects import Currency, Price, Quantity
+from nautilus_trader.model.objects import PRICE_MAX, QUANTITY_MAX, Currency, Price, Quantity
 
-from futu_opend_nt.common import futu_security_to_instrument_id, security_ids
+from futu_opend_nt.common import futu_security_to_instrument_id, is_cme_bitcoin_future, security_ids
 from futu_opend_nt.constants import (
+    CME_VENUE,
     FUTU_OPTION_TYPE_CALL,
     FUTU_OPTION_TYPE_PUT,
     FUTU_QOT_MARKET_HK,
@@ -25,7 +27,7 @@ from futu_opend_nt.constants import (
     FUTU_SEC_TYPE_STOCK,
     FUTU_SEC_TYPE_WARRANT,
 )
-from futu_opend_nt.parsing.market_data import infer_precision
+from futu_opend_nt.parsing.market_data import MAX_PRECISION, infer_precision, seconds_to_ns
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +151,8 @@ def parse_futu_instrument(
         currency = _determine_currency(market)
 
         family = _instrument_family(static_info)
+        if instrument_id.venue == CME_VENUE and (family != "future" or static_info.get("sec_type") != FUTU_SEC_TYPE_FUTURE):
+            return None
         if family == "option":
             return _parse_futu_option(static_info, instrument_id, currency, ts_init)
         if family == "future":
@@ -241,6 +245,55 @@ def _parse_futu_option(
     )
 
 
+def with_future_details(info: dict[str, Any], details: dict[str, Any]) -> dict[str, Any]:
+    """Merge a matching Qot_GetFutureInfo response without replacing the static identity."""
+    if (
+        not is_cme_bitcoin_future(info["market"], info["code"])
+        or type(details.get("market")) is not int
+        or (info["market"], info["code"]) != (details["market"], details["code"])
+        or type(info.get("sec_type")) is not int or info["sec_type"] != FUTU_SEC_TYPE_FUTURE
+    ):
+        raise ValueError("Mismatched OpenD future details")
+    if (
+        info.get("is_main_contract") or details.get("origin_code") not in (None, "", info["code"])
+        or details.get("origin_market") not in (None, info["market"])
+    ):
+        raise ValueError("Expected an individual futures contract")
+    expiry = details.get("last_trade_timestamp")
+    if expiry is None:
+        expiry = info.get("last_trade_timestamp")
+    if not seconds_to_ns(expiry, 0) or info.get("last_trade_timestamp") not in (None, expiry):
+        raise ValueError("Inconsistent OpenD contract expiry")
+    return {
+        **info, "last_trade_timestamp": expiry,
+        **{k: details[k] for k in ("exchange", "quote_currency", "contract_size", "min_var")},
+    }
+
+
+def _cme_terms(info: dict[str, Any]) -> tuple[Quantity, Price, int]:
+    # Qot_GetStaticInfo.lotSize is integral. A micro contract can represent
+    # a fraction of a bitcoin, so the contract details are mandatory.
+    if str(info.get("exchange")).strip().upper() not in {
+        "CME", "CME GROUP", "CHICAGO MERCANTILE EXCHANGE", "芝商所", "芝加哥商业交易所", "芝加哥商業交易所",
+    } or str(info.get("quote_currency")).strip().upper() not in {"USD", "美元"}:
+        raise ValueError("Expected a USD contract on CME")
+    size, tick = info["contract_size"], info["min_var"]
+    if any(type(v) not in (float, int) or not isfinite(v) or v <= 0 for v in (size, tick)):
+        raise ValueError("Invalid OpenD contract size or tick")
+    decimal_size = Decimal(str(size)).normalize()
+    if size > QUANTITY_MAX or tick > PRICE_MAX or int(decimal_size.as_tuple().exponent) < -MAX_PRECISION:
+        raise ValueError("OpenD contract size or tick out of range")
+    multiplier = Quantity.from_str(format(decimal_size, "f"))
+    increment = Price.from_str(f"{tick:.{max(2, infer_precision(tick))}f}")
+    expiry = seconds_to_ns(info.get("last_trade_timestamp"), 0)
+    if (
+        multiplier.as_decimal() != decimal_size or increment.as_decimal() != Decimal(str(tick))
+        or not expiry or info.get("is_main_contract")
+    ):
+        raise ValueError("Cannot represent OpenD contract terms exactly")
+    return multiplier, increment, expiry
+
+
 def _parse_futu_future(
     static_info: dict[str, Any],
     instrument_id: InstrumentId,
@@ -255,19 +308,24 @@ def _parse_futu_future(
     expiration_ns = int(last_trade_timestamp * 1e9) if last_trade_timestamp else _parse_time_string_ns(static_info.get("last_trade_time"))
 
     market = static_info.get("market", 0)
-    spread = static_info.get("price_spread")
-    precision, increment = _precision_from_spread(spread, market)
-    asset_class = AssetClass.INDEX if market in (FUTU_QOT_MARKET_HK, FUTU_QOT_MARKET_HK_FUTURE) else AssetClass.COMMODITY
-    underlying = static_info.get("owner_code") or code
+    if instrument_id.venue == CME_VENUE:
+        multiplier, price_increment, expiration_ns = _cme_terms(static_info)
+        asset_class, underlying = AssetClass.CRYPTOCURRENCY, "BTC"
+    else:
+        precision, increment = _precision_from_spread(static_info.get("price_spread"), market)
+        price_increment = Price.from_str(increment)
+        multiplier = Quantity.from_int(int(lot_size))
+        asset_class = AssetClass.INDEX if market in (FUTU_QOT_MARKET_HK, FUTU_QOT_MARKET_HK_FUTURE) else AssetClass.COMMODITY
+        underlying = static_info.get("owner_code") or code
 
     return FuturesContract(
         instrument_id=instrument_id,
         raw_symbol=Symbol(code),
         asset_class=asset_class,
         currency=currency,
-        price_precision=precision,
-        price_increment=Price.from_str(increment),
-        multiplier=Quantity.from_int(int(lot_size)),
+        price_precision=price_increment.precision,
+        price_increment=price_increment,
+        multiplier=multiplier,
         lot_size=Quantity.from_int(1),
         underlying=underlying,
         activation_ns=0,

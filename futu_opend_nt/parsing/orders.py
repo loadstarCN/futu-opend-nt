@@ -37,8 +37,9 @@ from nautilus_trader.model.instruments import Equity, FuturesContract, Instrumen
 from nautilus_trader.model.objects import Currency, Money, Price, Quantity
 from nautilus_trader.model.orders import Order
 
-from futu_opend_nt.common import futu_security_to_instrument_id
+from futu_opend_nt.common import futu_security_to_instrument_id, is_us_future_alias
 from futu_opend_nt.constants import (
+    CME_VENUE,
     FUTU_ORDER_SESSIONS,
     FUTU_ORDER_STATUS_CANCELLED_ALL,
     FUTU_ORDER_STATUS_CANCELLED_PART,
@@ -342,7 +343,10 @@ def wire_order_values(
     modifying: bool = False,
 ) -> tuple[float, float | None, float | None]:
     """Validate outgoing constraints independently of inbound fill precision."""
-    if isinstance(instrument, FuturesContract):
+    if (
+        isinstance(instrument, FuturesContract) or instrument_id.venue == CME_VENUE
+        or is_us_future_alias(VENUE_TO_FUTU_MARKET.get(instrument_id.venue, 0), instrument_id.symbol.value)
+    ):
         raise ValueError("Futures cannot be routed through a securities account")
     if quantity <= 0:
         raise ValueError("Order quantity must be positive")

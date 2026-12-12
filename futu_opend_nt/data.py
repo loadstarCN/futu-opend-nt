@@ -20,10 +20,11 @@ from nautilus_trader.live.data_client import LiveMarketDataClient
 from nautilus_trader.model.data import Bar, BarType, DataType, OrderBookDeltas, TradeTick
 from nautilus_trader.model.enums import BarAggregation, BookType, MarketStatusAction
 from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
-from nautilus_trader.model.instruments import Instrument, OptionContract
+from nautilus_trader.model.instruments import FuturesContract, Instrument, OptionContract
 
 from futu_opend_nt.common import (
     instrument_id_to_futu_security,
+    is_cme_bitcoin_future,
     log_futu_notify,
     security_ids,
 )
@@ -643,8 +644,12 @@ class FutuLiveDataClient(LiveMarketDataClient):
         if is_spread_id(instrument_id):
             self._log.warning(f"No direct market data for {instrument_id}. Request the individual option legs.")
             return False
-        if not instrument_id_to_futu_security(instrument_id)[0]:
+        market, code = instrument_id_to_futu_security(instrument_id)
+        if not market:
             self._log.warning(f"Unsupported OpenD market for {instrument_id}")
+            return False
+        if is_cme_bitcoin_future(market, code) and not isinstance(self._instrument_for(instrument_id), FuturesContract):
+            self._log.warning(f"Load the dated futures contract before requesting {instrument_id} data")
             return False
         return True
 
@@ -670,22 +675,24 @@ class FutuLiveDataClient(LiveMarketDataClient):
         required = f"{minimum // 100}.{minimum % 100}.{build}"
         raise _UnsupportedQuoteFeature(f"{feature} requires OpenD {required} or later, connected to {connected}")
 
-    async def _session_options(self, market: int, kl_type: int | None) -> dict[str, int]:
+    async def _session_options(self, market: int, code: str, kl_type: int | None) -> dict[str, int]:
         if kl_type in FUTU_KL_TYPES_SINCE_10_5:
             await self._require_quote_version(FUTU_EXTENDED_KL_RELEASE, "10-minute and 2/3/4-hour K-lines")
         # A missing K-line type denotes the ticker stream, never level-1/depth.
-        if market != FUTU_QOT_MARKET_US or (kl_type is not None and kl_type not in FUTU_SESSION_KL_TYPES):
+        if market != FUTU_QOT_MARKET_US or is_cme_bitcoin_future(market, code):
+            return {}
+        if kl_type is not None and kl_type not in FUTU_SESSION_KL_TYPES:
             return {}
         session = FUTU_QUOTE_SESSIONS[self._config.us_session]
         if session:
             await self._require_quote_version(FUTU_QUOTE_SESSION_RELEASE, "US quote session selection")
         return {"session": session} if session else {}
 
-    async def _subscription_options(self, market: int, sub_type: int) -> dict[str, int]:
+    async def _subscription_options(self, market: int, code: str, sub_type: int) -> dict[str, int]:
         kl_type = FUTU_SUB_TYPE_TO_KL_TYPE.get(sub_type)
         if kl_type is None and sub_type != FUTU_SUB_TYPE_TICKER:
             return {}
-        options = await self._session_options(market, kl_type)
+        options = await self._session_options(market, code, kl_type)
         if kl_type is not None and self._config.rehab_type != FUTU_REHAB_TYPE_FORWARD:
             # With no regPushRehabTypeList OpenD uses forward adjustment.
             options["rehab_type"] = self._config.rehab_type
@@ -723,7 +730,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             if is_sub and key in self._active_streams:
                 return True
             try:
-                options = await self._subscription_options(market, sub_type) if is_sub else None
+                options = await self._subscription_options(market, code, sub_type) if is_sub else None
                 await self._conn.change_quote(self._quote_owner, generation, key, options)
             except Exception as e:
                 if not is_sub:
@@ -1255,7 +1262,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                     market, code, rehab_type, kl_type, begin_str, end_str, limit,
                     # Only the initial page counts. Rust follows all cursors.
                     window=self._conn.history_limit,
-                    **(await self._session_options(market, kl_type)),
+                    **(await self._session_options(market, code, kl_type)),
                 )
                 bars = parse_futu_history(
                     result, bar_type, self._instrument_for(instrument_id),

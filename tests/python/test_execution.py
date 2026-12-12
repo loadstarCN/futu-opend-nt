@@ -208,6 +208,7 @@ class Harness:
         return [e for e in self.events if isinstance(e, cls)]
 
     def add_limit_order(self, client_order_id="O-1", instrument=HK_INSTRUMENT, price="300.000", qty=100, submitted=True, **kwargs):
+        kwargs.setdefault("time_in_force", TimeInForce.DAY)
         order = TestExecStubs.limit_order(
             instrument=instrument,
             order_side=OrderSide.BUY,
@@ -317,7 +318,7 @@ class TestSubmitOrder:
         assert args[7] == 300.0
         assert args[8] == FUTU_TRD_SEC_MARKET_HK
         assert args[9] == "O-1"  # remark carries the client order id
-        assert args[10] == FUTU_TIF_GTC  # Nautilus orders default to GTC
+        assert args[10] == FUTU_TIF_DAY
         assert h.cache.client_order_id(VenueOrderId("555")) == ClientOrderId("O-1")
         assert h.cache.venue_order_id(ClientOrderId("O-1")) == VenueOrderId("555")
 
@@ -327,11 +328,21 @@ class TestSubmitOrder:
         h.run(h.client._submit_order(cmd))
         assert h.rust.place_order.call_args.args[2] == FUTU_TRD_MARKET_US
 
-    def test_submit_day(self, h):
-        order = h.add_limit_order(submitted=False, time_in_force=TimeInForce.DAY)
+    @pytest.mark.parametrize("instrument", [HK_INSTRUMENT, US_INSTRUMENT])
+    def test_simulated_gtc_is_never_shortened_to_day(self, h, instrument):
+        order = h.add_limit_order(instrument=instrument, submitted=False, time_in_force=TimeInForce.GTC)
+        h.run(h.client._submit_order(SimpleNamespace(order=order)))
+        h.rust.place_order.assert_not_called()
+        assert order.status == OrderStatus.REJECTED
+        assert "DAY" in h.events_of(OrderRejected)[0].reason
+
+    @pytest.mark.parametrize("tif, wire", [(TimeInForce.GTC, FUTU_TIF_GTC), (TimeInForce.DAY, FUTU_TIF_DAY)])
+    def test_live_limit_keeps_requested_validity(self, h, tif, wire):
+        h.client._trd_env = 1
+        order = h.add_limit_order(submitted=False, time_in_force=tif)
         cmd = SubmitOrder(trader_id=TRADER_ID, strategy_id=STRATEGY_ID, order=order, command_id=UUID4(), ts_init=0)
         h.run(h.client._submit_order(cmd))
-        assert h.rust.place_order.call_args.args[10] == FUTU_TIF_DAY
+        assert h.rust.place_order.call_args.args[10] == wire
 
     def test_submit_unsupported_tif_is_rejected_locally(self, h):
         order = h.add_limit_order(submitted=False, time_in_force=TimeInForce.IOC)
@@ -840,6 +851,9 @@ class TestSessionSafety:
     @pytest.mark.parametrize("accounts", [
         [], [_account(trd_env=1)], [_account(acc_status=1)], [_account(trd_market_auth_list=[2])],
         [_account(acc_id=321)], [_account(acc_type=2)],
+        [_account(trd_env=False)], [_account(acc_status=False)], [_account(acc_type=True)],
+        [_account(acc_id=float(ACC_ID))], [_account(trd_market_auth_list=[True])], [_account(sim_acc_type=True)],
+        [_account(), _account(trd_env=1)],
     ])
     def test_bad_account_aborts_connect_without_leaking(self, h, accounts):
         h.rust.get_acc_list.return_value = accounts
@@ -855,6 +869,17 @@ class TestSessionSafety:
             with pytest.raises(RuntimeError):
                 h.run(h.client._discover_account())
             assert h.client._acc_id == 0
+
+    @pytest.mark.parametrize("changed", [None, 0, 2, 3, 4])
+    def test_restore_never_switches_paper_product_on_the_same_account(self, h, changed):
+        h.rust.get_acc_list.side_effect = [[_account(sim_acc_type=1)], [_account(sim_acc_type=changed)]]
+        h.run(h.client._discover_account())
+        with pytest.raises(RuntimeError, match="Simulation account type"):
+            h.run(h.client._restore_session())
+        assert h.client._recovering and h.client._sim_acc_type == 1
+        h.rust.sub_acc_push.assert_not_called()
+        h.rust.get_funds.assert_not_called()
+        h.rust.unlock_trade.assert_not_called()
 
     def test_unauthorized_market_is_rejected_before_submit(self, h):
         h.client._trd_market_auth_list = [1]

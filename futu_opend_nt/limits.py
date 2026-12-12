@@ -123,3 +123,4 @@ class InstrumentRequestLimits:
         self.plate_security = RequestWindow(10)
         self.option_chain = RequestWindow(10)
         self.option_expiration = RequestWindow(60)
+        self.future_info = RequestWindow(30)

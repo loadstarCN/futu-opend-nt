@@ -25,13 +25,14 @@ _MESSAGES = {
     "paper_funds": "Cannot validate cash and margin balances for the simulation account.",
     "paper_orders": "Cannot read or convert the simulation account's current individual orders.",
     "paper_positions": "Cannot read or convert the simulation account's positions.",
+    "future_info": "Cannot verify dated futures contract terms. Check CME quote permissions and contract details.",
     "instrument": "OpenD did not return matching instrument metadata. Check the symbol and venue.",
     "snapshot": "OpenD did not return a matching snapshot. Check the symbol and quote permissions.",
     "market_state": "OpenD did not return a matching market state.",
     "calendar": "Cannot read the requested trading calendar. Check the date range and permissions.",
     "reconnect": "The diagnostic connection could not be re-established and verified.",
     "session_changed": "The connection generation did not advance or the encryption setting changed.",
-    "instrument_changed": "Instrument identity, currency, lot or precision changed after reconnect.",
+    "instrument_changed": "Instrument identity, currency, lot, precision, multiplier or expiry changed after reconnect.",
     "disconnect": "OpenD disconnect failed.",
 }
 
@@ -39,32 +40,40 @@ _MESSAGES = {
 def _instrument_id(value: str) -> Any:
     from nautilus_trader.model.identifiers import InstrumentId
 
-    from futu_opend_nt.constants import FUTU_ROUTING_VENUES
+    from futu_opend_nt.common import instrument_id_to_futu_security
+    from futu_opend_nt.constants import FUTU_QUOTE_VENUES
     from futu_opend_nt.parsing.combo import is_spread_id
 
     symbol, _, venue = value.rpartition(".")
-    if not symbol or not symbol.isprintable() or venue not in FUTU_ROUTING_VENUES or any(c.isspace() for c in symbol):
+    if not symbol or not symbol.isprintable() or venue not in FUTU_QUOTE_VENUES or any(c.isspace() for c in symbol):
         raise argparse.ArgumentTypeError("use a single CODE.VENUE, e.g. 00700.HKEX or AAPL.NASDAQ")
     instrument_id = InstrumentId.from_str(value)
     if is_spread_id(instrument_id):
         raise argparse.ArgumentTypeError("check one option leg at a time")
+    if not instrument_id_to_futu_security(instrument_id)[0]:
+        raise argparse.ArgumentTypeError("use a dated BTC or MBT contract on CME")
     return instrument_id
 
 
 def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> tuple | None:
-    from futu_opend_nt.common import instrument_id_to_futu_security
+    from futu_opend_nt.common import instrument_id_to_futu_security, is_cme_bitcoin_future
     from futu_opend_nt.markets import FutuMarketState, calendar_request, market_state_rows, trading_days
-    from futu_opend_nt.parsing.instruments import parse_futu_instrument
+    from futu_opend_nt.parsing.instruments import parse_futu_instrument, with_future_details
 
     instrument_id = args.instrument
     security = instrument_id_to_futu_security(instrument_id)
     details: dict[str, Any] = {"metadata": False, "snapshot": False}
     report["instrument"] = details
     identity = None
+    failure = "instrument"
     try:
         (row,) = client.get_static_info([security])
         if (row["market"], row["code"]) != security:
             raise ValueError
+        if is_cme_bitcoin_future(*security):
+            failure = "future_info"
+            (contract,) = client.get_future_info([security])
+            row = with_future_details(row, contract)
         instrument = parse_futu_instrument(row, requested_id=instrument_id)
         if instrument is None:
             raise ValueError
@@ -72,10 +81,11 @@ def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> 
         identity = (
             instrument.id, type(instrument), instrument.quote_currency, instrument.lot_size,
             instrument.price_precision, instrument.size_precision, instrument.price_increment, instrument.size_increment,
+            instrument.multiplier, getattr(instrument, "expiration_ns", None),
         )
         details.update(metadata=True, kind=type(instrument).__name__)
     except Exception:
-        report["errors"].append("instrument")
+        report["errors"].append(failure)
     try:
         (snapshot,) = client.get_security_snapshot([security])
         if (snapshot["market"], snapshot["code"]) != security:
@@ -133,15 +143,9 @@ def _paper_summary(accounts: list[dict]) -> dict[str, int]:
         FUTU_TRD_ENV_SIMULATE,
         FUTU_TRD_MARKET_US,
     )
+    from futu_opend_nt.parsing.accounts import active_account
 
-    # Match the execution client's filters, without choosing an account.
-    paper = [
-        account
-        for account in accounts
-        if account.get("acc_id")
-        and account.get("trd_env") == FUTU_TRD_ENV_SIMULATE
-        and account.get("acc_status") in (None, 0)
-    ]
+    paper = [account for account in accounts if active_account(account, FUTU_TRD_ENV_SIMULATE)]
     us = [a for a in paper if FUTU_TRD_MARKET_US in (a.get("trd_market_auth_list") or [])]
     option_types = (FUTU_SIM_ACC_TYPE_OPTION, FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION)
     return {
@@ -167,7 +171,7 @@ def _paper_check(client: Any, selected: str, report: dict, previous: tuple | Non
         FUTU_TRD_MARKET_TO_FUTU_CURRENCY,
         FUTU_TRD_MARKET_US,
     )
-    from futu_opend_nt.parsing.accounts import parse_funds
+    from futu_opend_nt.parsing.accounts import active_account, parse_funds
     from futu_opend_nt.parsing.combo import is_combo_row
     from futu_opend_nt.parsing.orders import parse_futu_order_to_report, parse_futu_position_to_report
 
@@ -175,15 +179,13 @@ def _paper_check(client: Any, selected: str, report: dict, previous: tuple | Non
     code = "accounts"
     try:
         generation = client.connection_generation()
+        accounts = client.get_acc_list(None, True)
         candidates = [
-            item for item in client.get_acc_list(None, True)
-            if type(item.get("trd_env")) is int and item["trd_env"] == FUTU_TRD_ENV_SIMULATE
-            and type(item.get("acc_id")) is int and 0 < item["acc_id"] < 2**64
-            and item.get("acc_status") in (None, 0)
-            and market in (item.get("trd_market_auth_list") or [])
+            item for item in accounts
+            if active_account(item, FUTU_TRD_ENV_SIMULATE, market)
             and item.get("sim_acc_type") in (FUTU_SIM_ACC_TYPE_STOCK, FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION)
         ]
-        if len(candidates) != 1:
+        if len(candidates) != 1 or sum(row.get("acc_id") == candidates[0]["acc_id"] for row in accounts) != 1:
             report["errors"].append("paper_selection")
             return None
         account = candidates[0]

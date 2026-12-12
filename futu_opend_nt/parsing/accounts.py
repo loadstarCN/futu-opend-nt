@@ -1,4 +1,4 @@
-"""Convert OpenD cash and margin amounts using Nautilus currency precision."""
+"""Validate OpenD account routes and convert cash and margin amounts."""
 
 from dataclasses import dataclass
 from decimal import Decimal
@@ -8,6 +8,19 @@ from nautilus_trader.model.enums import CurrencyType
 from nautilus_trader.model.objects import MONEY_MAX, MONEY_MIN, AccountBalance, Currency, MarginBalance, Money
 
 from futu_opend_nt.constants import FUTU_CURRENCY_TO_STR
+
+
+def active_account(account: dict, environment: int, market: int | None = None) -> bool:
+    """Do not treat booleans or floats as account IDs, environments or market permissions."""
+    markets = account.get("trd_market_auth_list")
+    return (
+        type(account.get("acc_id")) is int and 0 < account["acc_id"] < 2**64
+        and type(account.get("trd_env")) is int and account["trd_env"] == environment
+        and account.get("acc_status") in (None, 0)
+        and all(account.get(k) is None or type(account[k]) is int for k in ("acc_status", "sim_acc_type", "acc_type"))
+        and isinstance(markets, (list, tuple)) and all(type(m) is int for m in markets)
+        and (market is None or market in markets)
+    )
 
 
 def _currency(code: str) -> Currency:

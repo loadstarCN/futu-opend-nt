@@ -35,6 +35,7 @@ from nautilus_trader.model.identifiers import InstrumentId, TradeId
 from nautilus_trader.model.instruments import Instrument
 from nautilus_trader.model.objects import QUANTITY_MAX, Price, Quantity
 
+from futu_opend_nt.common import instrument_id_to_futu_security
 from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
     FUTU_KL_TYPE_3MIN,
@@ -56,7 +57,6 @@ from futu_opend_nt.constants import (
     FUTU_SUB_TYPE_TO_KL_TYPE,
     FUTU_TICKER_DIR_ASK,
     FUTU_TICKER_DIR_BID,
-    VENUE_TO_FUTU_MARKET,
 )
 
 # NautilusTrader's maximum fixed-point precision (standard precision build).
@@ -202,7 +202,7 @@ def event_time_ns(row: dict, instrument_id: InstrumentId, default: int, prefix: 
     try:
         local = datetime.fromisoformat(label)
         if local.tzinfo is None:
-            market = VENUE_TO_FUTU_MARKET[instrument_id.venue]
+            market, _ = instrument_id_to_futu_security(instrument_id)
             local = local.replace(tzinfo=ZoneInfo(FUTU_QOT_MARKET_TO_TZ[market]))
             if local.utcoffset() != local.replace(fold=1).utcoffset():
                 # Local clock time is ambiguous or nonexistent across a DST change.

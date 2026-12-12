@@ -11,7 +11,7 @@ from nautilus_trader.config import LiveExecEngineConfig
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.messages import CancelOrder, ModifyOrder, SubmitOrder
 from nautilus_trader.live.execution_engine import LiveExecutionEngine
-from nautilus_trader.model.enums import OrderSide, OrderStatus
+from nautilus_trader.model.enums import OrderSide, OrderStatus, TimeInForce
 from nautilus_trader.model.events import OrderAccepted, OrderCanceled, OrderFilled, OrderSubmitted, OrderUpdated
 from nautilus_trader.model.identifiers import ClientOrderId, VenueOrderId
 from nautilus_trader.model.objects import Price, Quantity
@@ -21,7 +21,7 @@ from nautilus_trader.test_kit.stubs.execution import TestExecStubs
 
 from futu_opend_nt import FutuOrderCommandIssue
 from futu_opend_nt.config import FutuExecClientConfig
-from futu_opend_nt.constants import FUTU_POSITION_SIDE_LONG
+from futu_opend_nt.constants import FUTU_ORDER_TYPE_ABSOLUTE_LIMIT, FUTU_ORDER_TYPE_NORMAL, FUTU_POSITION_SIDE_LONG
 from futu_opend_nt.factories import FutuLiveExecClientFactory
 from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint
 from tests.python.test_adapter_gateway import LABEL, TIME, _ok, _until
@@ -37,9 +37,9 @@ def _response(fields=b""):
     return _ok(f_bytes(1, PAPER) + fields)
 
 
-def _row(status, stamp, *, filled=0, average=None, qty=100, price=300, remark="O-1"):
+def _row(status, stamp, *, filled=0, average=None, qty=100, price=300, remark="O-1", order_type=FUTU_ORDER_TYPE_NORMAL):
     return (
-        f_varint(1, 1) + f_varint(2, 1) + f_varint(3, status) + f_varint(4, 555) + f_str(5, "EX555")
+        f_varint(1, 1) + f_varint(2, order_type) + f_varint(3, status) + f_varint(4, 555) + f_str(5, "EX555")
         + f_str(6, "00700") + f_str(7, "TENCENT") + f_double(8, qty) + f_double(9, price)
         + f_str(10, LABEL) + f_str(11, LABEL) + f_double(12, filled)
         + (f_double(13, average) if average is not None else b"")
@@ -133,7 +133,7 @@ async def _submit(p):
     order = TestExecStubs.limit_order(
         instrument=HK_INSTRUMENT, order_side=OrderSide.BUY, quantity=Quantity.from_int(100),
         price=Price.from_str("300.000"), client_order_id=ClientOrderId("O-1"),
-        trader_id=TRADER_ID, strategy_id=STRATEGY_ID,
+        trader_id=TRADER_ID, strategy_id=STRATEGY_ID, time_in_force=TimeInForce.DAY,
     )
     p.engine.execute(SubmitOrder(TRADER_ID, STRATEGY_ID, order, UUID4(), p.clock.timestamp_ns(), client_id=p.client.id))
     await _until(lambda: p.cache.venue_order_id(order.client_order_id) == VenueOrderId("555"))
@@ -153,6 +153,40 @@ def _change(p, order, *, cancel=False, qty=120, price="301.000"):
         TRADER_ID, STRATEGY_ID, order.instrument_id, order.client_order_id, order.venue_order_id,
         command_id=UUID4(), ts_init=p.clock.timestamp_ns(), client_id=p.client.id, **values,
     ))
+
+
+def test_hk_paper_limit_retyped_at_acceptance_reconciles_amended_order():
+    async def exercise():
+        async with _paper() as p:
+            order = await _submit(p)
+            # A working HK paper limit can use a different OpenD order type
+            # than the submitting notice. Exercise mixed timestamp precision.
+            submitted = _row(2, 1.678)
+            accepted = _row(5, 1, order_type=FUTU_ORDER_TYPE_ABSOLUTE_LIMIT)
+            _push(p.server, submitted, accepted, accepted)
+            await _until(lambda: order.status == OrderStatus.ACCEPTED)
+            _change(p, order, qty=100, price="299.000")
+            await _until(lambda: float(order.price) == 299)
+            changed = _row(5, 2, order_type=FUTU_ORDER_TYPE_ABSOLUTE_LIMIT, price=299)
+            p.orders.append(changed)
+            _push(p.server, changed, submitted)
+            generation = p.client._restored_generation
+            p.server.drop_connections()
+            await _until(lambda: p.client._restored_generation > generation)
+            assert order.status == OrderStatus.ACCEPTED and float(order.price) == 299
+            assert p.cache.venue_order_id(order.client_order_id) == VenueOrderId("555")
+            _change(p, order, cancel=True)
+            await _until(lambda: len(p.calls) == 3)
+            canceled = _row(15, 3, order_type=FUTU_ORDER_TYPE_ABSOLUTE_LIMIT, price=299)
+            p.orders[:] = [canceled]
+            _push(p.server, changed, canceled, canceled, accepted)
+            await _until(lambda: order.is_closed)
+            await asyncio.gather(*p.client._lookup_tasks.values())
+            assert [type(e) for e in p.events] == [OrderSubmitted, OrderAccepted, OrderUpdated, OrderCanceled]
+            assert [kind for kind, _ in p.calls] == [2202, 2205, 2205]
+            assert not p.issues and not p.cache.positions_open() and order.filled_qty == 0
+
+    asyncio.run(exercise())
 
 
 def test_queued_paper_order_amend_partial_fills_and_cancel():

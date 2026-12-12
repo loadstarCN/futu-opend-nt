@@ -59,6 +59,7 @@ def test_history_is_opt_in_and_snapshot_does_not_require_a_subscription(server, 
 
 @pytest.mark.parametrize("args", [
     ["--instrument", "00700"], ["--instrument", "XYZ.INVALID"], ["--port", "0"],
+    ["--instrument", "MBT2612.NYSE"], ["--instrument", "BTCmain.CME"],
     ["--subscribe-seconds", "59"], ["--history", "2026-04-01", "2026-03-31"],
 ])
 def test_example_validates_inputs_before_connect(server, args):

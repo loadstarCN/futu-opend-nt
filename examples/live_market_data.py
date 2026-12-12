@@ -11,15 +11,15 @@ import sys
 from datetime import date
 from time import monotonic
 
-from nautilus_trader.model.identifiers import InstrumentId
-
 from futu_opend_nt._rust import PyFutuClient
+from futu_opend_nt.cli import _instrument_id
 from futu_opend_nt.common import instrument_id_to_futu_security
 from futu_opend_nt.constants import (
+    CME_VENUE,
     FUTU_KL_TYPE_DAY,
     FUTU_PROTO_BASIC_QOT,
     FUTU_REHAB_TYPE_FORWARD,
-    FUTU_ROUTING_VENUES,
+    FUTU_REHAB_TYPE_NONE,
     FUTU_SUB_TYPE_BASIC,
 )
 
@@ -48,22 +48,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=11111)
     parser.add_argument("--rsa-key-path", help="OpenD RSA private key file for an encrypted connection")
-    parser.add_argument("--instrument", default="00700.HKEX", help="One CODE.VENUE such as AAPL.NASDAQ")
+    parser.add_argument("--instrument", default="00700.HKEX", type=_instrument_id, help="One CODE.VENUE such as AAPL.NASDAQ")
     parser.add_argument("--history", nargs=2, type=date.fromisoformat, metavar=("START", "END"),
                         help="Request up to 30 daily bars for these exchange-local dates (uses history quota)")
     parser.add_argument("--subscribe-seconds", type=int,
                         help="Subscribe to basic quotes for at least 60 seconds (uses one subscription)")
     args = parser.parse_args(argv)
-    symbol, _, venue = args.instrument.rpartition(".")
-    if not symbol or not symbol.isprintable() or any(c.isspace() for c in symbol) or venue not in FUTU_ROUTING_VENUES:
-        parser.error("Use a single instrument in CODE.VENUE format")
     if not 1 <= args.port <= 65535:
         parser.error("Port must be in 1..65535")
     if args.history and args.history[0] > args.history[1]:
         parser.error("History start must not be after end")
     if args.subscribe_seconds is not None and args.subscribe_seconds < 60:
         parser.error("OpenD requires at least 60 seconds before unsubscribe")
-    instrument = InstrumentId.from_str(args.instrument)
+    instrument = args.instrument
     security = instrument_id_to_futu_security(instrument)
     client = PyFutuClient()
     try:
@@ -77,9 +74,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{instrument}  Snapshot price  {snapshot.get('cur_price')}")
         if args.history:
             start, end = args.history
-            bars = client.get_history_kl(
-                *security, FUTU_REHAB_TYPE_FORWARD, FUTU_KL_TYPE_DAY, start.isoformat(), end.isoformat(), max_count=30,
-            )
+            rehab = FUTU_REHAB_TYPE_NONE if instrument.venue == CME_VENUE else FUTU_REHAB_TYPE_FORWARD
+            bars = client.get_history_kl(*security, rehab, FUTU_KL_TYPE_DAY, start.isoformat(), end.isoformat(), max_count=30)
             print(f"Daily bars  {len(bars)}")
         if args.subscribe_seconds is not None:
             print_quotes(client, security, args.subscribe_seconds)

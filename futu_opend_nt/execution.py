@@ -86,7 +86,7 @@ from futu_opend_nt.constants import (
 )
 from futu_opend_nt.fees import FutuOrderFeeReport, fee_report
 from futu_opend_nt.fills import FutuFillGap, FutuFillRevision
-from futu_opend_nt.parsing.accounts import FundsSnapshot, parse_funds
+from futu_opend_nt.parsing.accounts import FundsSnapshot, active_account, parse_funds
 from futu_opend_nt.parsing.accounts import parse_funds_to_balance as parse_funds_to_balance
 from futu_opend_nt.parsing.accounts import parse_funds_to_balances as parse_funds_to_balances
 from futu_opend_nt.parsing.accounts import parse_funds_to_margins as parse_funds_to_margins
@@ -487,11 +487,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             raise ValueError(f"Unknown trading environment {self._trd_env}")
         matches = [
             acc for acc in accounts
-            if acc.get("acc_id")
+            if active_account(acc, self._trd_env, self._trd_market)
             and (not self._acc_id or acc["acc_id"] == self._acc_id)
-            and acc.get("trd_env") == self._trd_env
-            and acc.get("acc_status") in (None, 0)
-            and self._trd_market in (acc.get("trd_market_auth_list") or [])
         ]
         if not matches:
             raise RuntimeError(
@@ -501,6 +498,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if len(matches) > 1:
             raise RuntimeError("Multiple matching trading accounts, configure acc_id explicitly")
         acc = matches[0]
+        if sum(row.get("acc_id") == acc["acc_id"] for row in accounts) != 1:
+            raise RuntimeError("Ambiguous OpenD account identifier")
+        if (
+            self._trd_env == FUTU_TRD_ENV_SIMULATE and self._sim_acc_type not in (None, 0)
+            and acc.get("sim_acc_type") != self._sim_acc_type
+        ):
+            raise RuntimeError("Simulation account type changed during reconnect")
         expected = FUTU_ACC_TYPE_MARGIN if self.account_type == AccountType.MARGIN else FUTU_ACC_TYPE_CASH
         if acc.get("acc_type") in (FUTU_ACC_TYPE_CASH, FUTU_ACC_TYPE_MARGIN) and acc["acc_type"] != expected:
             raise RuntimeError(f"Account type mismatch for {self.account_id_str}, check account_type")
@@ -891,6 +895,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 if not self._submission_confirmed(order):
                     self._schedule_confirmation(order, self._trd_market_for(order.instrument_id))
                 return
+            # A gateway's "submitting" or "cancelling" timestamp can be
+            # finer than the subsequent broker decision. Keep the event time
+            # for any cumulative fills, but order revisions by confirmed rows.
+            revision = previous.updated if nt_status in (
+                OrderStatus.INITIALIZED, OrderStatus.SUBMITTED, OrderStatus.PENDING_CANCEL,
+            ) else max(previous.updated, updated)
             if order_status_int == FUTU_ORDER_STATUS_FILL_CANCELLED:
                 # The order's old cumulative quantity is no longer authoritative.
                 # Never book it as a new simulated trade on a bust.
@@ -911,7 +921,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 ):
                     deferred = dict(data, order=data["order"].copy())
                     gap = _OrderProgress(
-                        max(updated, previous.updated), previous.filled, None, previous.terms,
+                        revision, previous.filled, None, previous.terms,
                         deferred, missing_total=True, superseded=previous.superseded,
                     )
                     if not previous.terminal_seen or gap.terminal_seen:
@@ -945,7 +955,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 return
 
             progress = _OrderProgress(
-                max(previous.updated, updated), filled, terms=previous.terms, superseded=previous.superseded,
+                revision, filled, terms=previous.terms, superseded=previous.superseded,
             )
             # A fill can be the first evidence of an amendment. The engine
             # must see the new quantity before any fill above the old size.
@@ -1485,6 +1495,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             params = build_futu_order_params(order, self._config.fill_outside_rth, instrument=instrument)
             if client_order_id_from_remark(params["remark"]) != order.client_order_id:
                 raise ValueError("Client order ID must fit the 64-byte remark and contain no whitespace")
+            if self._trd_env == FUTU_TRD_ENV_SIMULATE and not is_combo:
+                if order.order_type not in (OrderType.LIMIT, OrderType.MARKET):
+                    raise ValueError("Simulated securities orders require LIMIT or MARKET")
+                if order.time_in_force != TimeInForce.DAY:
+                    raise ValueError("Simulated securities orders require DAY time-in-force")
             if self._trd_env == FUTU_TRD_ENV_SIMULATE and trd_market == FUTU_TRD_MARKET_US and (
                 params["fill_outside_rth"] or params.get("session") not in (None, FUTU_ORDER_SESSIONS["RTH"])
             ):

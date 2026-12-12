@@ -7,7 +7,7 @@ import pytest
 from nautilus_trader.common.factories import OrderFactory
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.execution.messages import SubmitOrderList
-from nautilus_trader.model.enums import OrderSide, OrderStatus, TriggerType
+from nautilus_trader.model.enums import OrderSide, OrderStatus, TimeInForce, TriggerType
 from nautilus_trader.model.events.order import OrderDenied, OrderRejected
 from nautilus_trader.model.identifiers import OrderListId
 from nautilus_trader.model.objects import Price, Quantity
@@ -39,6 +39,27 @@ def assert_no_gateway_changes(h):
     h.rust.place_combo_order.assert_not_called()
     h.rust.modify_order.assert_not_called()
     assert not h.client._lookup_tasks
+
+
+@pytest.mark.parametrize("kind", ["stop_market", "stop_limit", "market_if_touched", "limit_if_touched"])
+def test_paper_trading_never_drops_trigger_conditions(h, kind):
+    options = {"price": Price.from_str("306.000")} if "limit" in kind else {}
+    order = getattr(h.factory, kind)(
+        **h.base, trigger_price=Price.from_str("305.000"), time_in_force=TimeInForce.DAY, **options,
+    )
+    h.cache.add_order(order)
+    h.run(h.client._submit_order(SimpleNamespace(order=order)))
+    assert order.status == OrderStatus.REJECTED
+    assert "LIMIT or MARKET" in h.events_of(OrderRejected)[0].reason
+    assert_no_gateway_changes(h)
+
+
+def test_paper_day_market_order_keeps_the_simulated_route(h):
+    order = h.factory.market(**h.base, time_in_force=TimeInForce.DAY)
+    h.cache.add_order(order)
+    h.run(h.client._submit_order(SimpleNamespace(order=order)))
+    args = h.rust.place_order.call_args.args
+    assert args[0] == 0 and args[2:6] == (1, 1, 2, "00700") and args[7] is None and args[10] == 0
 
 
 @pytest.mark.parametrize(

@@ -20,7 +20,9 @@ from futu_opend_nt.constants import (
     FUTU_ORDER_STATUS_FILLED_ALL,
     FUTU_ORDER_STATUS_FILLED_PART,
     FUTU_ORDER_STATUS_SUBMITTED,
+    FUTU_ORDER_STATUS_SUBMITTING,
     FUTU_ORDER_STATUS_TIMEOUT,
+    FUTU_ORDER_STATUS_WAITING_SUBMIT,
 )
 from tests.python.test_execution import Harness
 
@@ -42,6 +44,41 @@ def h(monkeypatch):
 
 def push(h, status=FUTU_ORDER_STATUS_SUBMITTED, t=1, **kwargs):
     h.client._handle_push_order(h.order_push(status=status, update_timestamp=TIME + t, **kwargs))
+
+
+@pytest.mark.parametrize("notice", [FUTU_ORDER_STATUS_WAITING_SUBMIT, FUTU_ORDER_STATUS_SUBMITTING])
+@pytest.mark.parametrize("result, expected", [
+    (FUTU_ORDER_STATUS_SUBMITTED, OrderStatus.ACCEPTED),
+    (FUTU_ORDER_STATUS_FAILED, OrderStatus.REJECTED),
+    (FUTU_ORDER_STATUS_CANCELLED_ALL, OrderStatus.CANCELED),
+])
+def test_local_notice_time_cannot_hide_a_broker_decision(h, notice, result, expected):
+    push(h, notice, t=1.8)
+    push(h, result, t=1)
+    push(h, notice, t=1.8)
+    push(h, result, t=1)
+    assert h.order.status == expected
+    assert len(h.events) == 1
+
+
+def test_newer_transient_cannot_block_a_change_or_let_old_terms_replay(h):
+    push(h, t=1)
+    push(h, FUTU_ORDER_STATUS_SUBMITTING, t=3.8)
+    push(h, t=3, price=301.0)
+    push(h, t=2, price=302.0)
+    push(h, FUTU_ORDER_STATUS_CANCELLING_ALL, t=4.8)
+    push(h, FUTU_ORDER_STATUS_CANCELLED_ALL, t=4, price=301.0)
+    assert float(h.order.price) == 301.0
+    assert h.order.status == OrderStatus.CANCELED
+    assert len(h.events_of(OrderUpdated)) == 1
+
+
+def test_pending_cancel_can_deliver_a_fill_without_masking_final_broker_time(h):
+    push(h)
+    for status, stamp in [(FUTU_ORDER_STATUS_CANCELLING_PART, 2.9), (FUTU_ORDER_STATUS_CANCELLED_PART, 2)]:
+        push(h, status, t=stamp, fill_qty=40, fill_avg_price=299.0)
+    assert h.order.status == OrderStatus.CANCELED and h.order.filled_qty == 40
+    assert len(h.events_of(OrderFilled)) == len(h.events_of(OrderCanceled)) == 1
 
 
 def test_lagging_cache_does_not_duplicate_modifications_or_terminal_events(h):

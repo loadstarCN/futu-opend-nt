@@ -10,6 +10,7 @@ NASDAQ_VENUE = Venue("NASDAQ")
 SSE_VENUE = Venue("SSE")
 SZSE_VENUE = Venue("SZSE")
 SGX_VENUE = Venue("SGX")
+CME_VENUE = Venue("CME")
 
 # Venues the adapter registers for routing so that `00700.HKEX`, `AAPL.NYSE`
 # etc. reach the FUTU data/execution clients without extra configuration.
@@ -23,6 +24,10 @@ FUTU_ROUTING_VENUES: frozenset[str] = frozenset(
         SGX_VENUE.value,
     }
 )
+
+# Explicit instrument queries may also select CME. Never claim all CME
+# execution or data routing from an existing node's default client.
+FUTU_QUOTE_VENUES = FUTU_ROUTING_VENUES | {CME_VENUE.value}
 
 # Futu QotMarket values
 FUTU_QOT_MARKET_HK = 1
