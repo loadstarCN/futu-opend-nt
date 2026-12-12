@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Pass the market's settlement currency to OpenD when querying funds so multi-currency accounts can report balances (#2).
+- Send loaded instruments to the NautilusTrader DataEngine on connection so strategies can find them in the cache (#3).
+
 ## 0.6.0 (2026-12-12)
 
 - Renamed the repository, Python distribution and Rust crate from `nautilus-futu` to `futu-opend-nt`.

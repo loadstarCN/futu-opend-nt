@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
+from nautilus_trader.data.engine import DataEngine
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, OrderBookDeltas, QuoteTick, TradeTick
 from nautilus_trader.model.enums import AggregationSource, BarAggregation, BookAction, BookType, PriceType, RecordFlag
 from nautilus_trader.model.identifiers import TraderId
@@ -59,6 +60,28 @@ def h():
     harness = Harness()
     yield harness
     harness.loop.close()
+
+
+def test_connect_populates_empty_engine_cache(h):
+    cache = Cache()
+    engine = DataEngine(msgbus=h.msgbus, cache=cache, clock=h.clock)
+    provider = h.client._instrument_provider
+    us = parse_futu_instrument({"market": 11, "code": "AAPL", "lot_size": 1, "sec_type": 3})
+
+    async def initialize():
+        provider.add(HK)
+        provider.add(us)
+
+    provider.initialize = initialize
+    h.client._conn.acquire = AsyncMock(return_value=True)
+    h.client._run_push_loop = AsyncMock()
+    h.client._run_bar_flush_loop = AsyncMock()
+    del h.client._handle_data  # restore real MessageBus delivery
+    assert cache.instrument(HK.id) is None
+    h.run(h.client._connect())
+    assert cache.instrument(HK.id) == HK
+    assert cache.instrument(us.id) == us
+    engine.dispose()
 
 
 def book_push(bid=345.2, ask=345.4, bid_vol=1000, ask_vol=500, ts=1718400000.0, levels=1):

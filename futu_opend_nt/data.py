@@ -161,6 +161,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._restored_generation = self._conn.generation
 
             await self._instrument_provider.initialize()
+            for instrument in self._instrument_provider.list_all():
+                self._handle_data(instrument)
 
             self._push_task = self.create_task(self._run_push_loop())
             self._bar_flush_task = self.create_task(self._run_bar_flush_loop())
