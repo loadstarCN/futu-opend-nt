@@ -10,7 +10,9 @@ from futu_opend_nt.constants import (
     FUTU_NOTIFY_TYPE_GTW_EVENT,
     FUTU_NOTIFY_TYPE_PROGRAM_STATUS,
     FUTU_NOTIFY_TYPE_USED_QUOTA,
+    FUTU_QOT_MARKET_US,
     FUTU_VENUE,
+    NASDAQ_VENUE,
     VENUE_TO_FUTU_MARKET,
 )
 
@@ -62,6 +64,14 @@ def futu_security_to_instrument_id(market: int, code: str) -> InstrumentId:
     """
     venue = FUTU_MARKET_TO_VENUE.get(market, FUTU_VENUE)
     return InstrumentId(Symbol(code), venue)
+
+
+def security_ids(market: int, code: str) -> tuple[InstrumentId, ...]:
+    """OpenD identifies US shares by code alone. Preserve the requested venue."""
+    primary = futu_security_to_instrument_id(market, code)
+    if market == FUTU_QOT_MARKET_US:
+        return primary, InstrumentId(primary.symbol, NASDAQ_VENUE)
+    return (primary,)
 
 
 def instrument_id_to_futu_security(instrument_id: InstrumentId) -> tuple[int, str]:

@@ -25,6 +25,7 @@ from nautilus_trader.model.enums import (
 from nautilus_trader.model.identifiers import (
     AccountId,
     ClientOrderId,
+    InstrumentId,
     TradeId,
     VenueOrderId,
 )
@@ -369,6 +370,8 @@ def parse_futu_order_to_report(
     account_id: AccountId,
     instrument: Instrument | None = None,
     ts_init: int | None = None,
+    *,
+    instrument_id: InstrumentId | None = None,
 ) -> OrderStatusReport:
     """Parse a Futu order dict to NautilusTrader OrderStatusReport.
 
@@ -390,7 +393,7 @@ def parse_futu_order_to_report(
     code = order["code"]
     sec_market = order.get("sec_market")
     market = sec_market_to_qot_market(sec_market)
-    instrument_id = instrument.id if instrument is not None else futu_security_to_instrument_id(market, code)
+    instrument_id = instrument_id or (instrument.id if instrument is not None else futu_security_to_instrument_id(market, code))
 
     order_side = futu_trd_side_to_nautilus(order["trd_side"])
     order_type = futu_order_type_to_nautilus(order["order_type"])
@@ -439,12 +442,14 @@ def parse_futu_fill_to_report(
     instrument: Instrument | None = None,
     client_order_id: ClientOrderId | None = None,
     ts_init: int | None = None,
+    *,
+    instrument_id: InstrumentId | None = None,
 ) -> FillReport:
     """Parse a Futu order fill dict to NautilusTrader FillReport."""
     code = fill["code"]
     sec_market = fill.get("sec_market")
     market = sec_market_to_qot_market(sec_market)
-    instrument_id = instrument.id if instrument is not None else futu_security_to_instrument_id(market, code)
+    instrument_id = instrument_id or (instrument.id if instrument is not None else futu_security_to_instrument_id(market, code))
 
     order_side = futu_trd_side_to_nautilus(fill["trd_side"])
 
@@ -462,7 +467,7 @@ def parse_futu_fill_to_report(
         instrument_id=instrument_id,
         client_order_id=client_order_id,
         venue_order_id=VenueOrderId(str(fill.get("order_id") or 0)),
-        trade_id=TradeId(str(fill["fill_id"])),
+        trade_id=TradeId(str(fill.get("fill_id") or fill["fill_id_ex"])),
         order_side=order_side,
         last_qty=make_qty(fill["qty"], instrument),
         last_px=make_price(fill["price"], instrument),
@@ -479,12 +484,14 @@ def parse_futu_position_to_report(
     account_id: AccountId,
     instrument: Instrument | None = None,
     ts_init: int = 0,
+    *,
+    instrument_id: InstrumentId | None = None,
 ) -> PositionStatusReport:
     """Parse a Futu position dict to NautilusTrader PositionStatusReport."""
     code = position["code"]
     sec_market = position.get("sec_market")
     market = sec_market_to_qot_market(sec_market)
-    instrument_id = instrument.id if instrument is not None else futu_security_to_instrument_id(market, code)
+    instrument_id = instrument_id or (instrument.id if instrument is not None else futu_security_to_instrument_id(market, code))
 
     qty = position["qty"]
     position_side_int = position.get("position_side", FUTU_POSITION_SIDE_LONG)

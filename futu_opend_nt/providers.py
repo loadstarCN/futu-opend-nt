@@ -58,18 +58,26 @@ class FutuInstrumentProvider(InstrumentProvider):
             return
 
         markets: list[int] = list(filters.get("markets") or [])
+        venues: dict[int, set[Venue]] = {}
         for venue in filters.get("venues") or []:
             venue_obj = venue if isinstance(venue, Venue) else Venue(str(venue))
             market = VENUE_TO_FUTU_MARKET.get(venue_obj)
             if market is None:
                 self._log.warning(f"Unknown venue for Futu: {venue}")
-            elif market not in markets:
-                markets.append(market)
+            else:
+                venues.setdefault(market, set()).add(venue_obj)
+                if market not in markets:
+                    markets.append(market)
 
         for market in markets:
             securities = await self._enumerate_market(market)
             self._log.info(f"Market {market}: {len(securities)} securities found via stock filter")
-            await self.load_securities_async(securities)
+            if market in venues:
+                await self.load_ids_async([
+                    InstrumentId.from_str(f"{code}.{venue}") for _, code in securities for venue in venues[market]
+                ])
+            else:
+                await self.load_securities_async(securities)
 
         for plate in filters.get("plates") or []:
             plate_market, plate_code = plate
@@ -92,8 +100,10 @@ class FutuInstrumentProvider(InstrumentProvider):
         filters: dict | None = None,
     ) -> None:
         """Load instruments by their IDs (batched into single OpenD requests)."""
-        securities = [instrument_id_to_futu_security(i) for i in instrument_ids]
-        loaded = await self.load_securities_async(securities)
+        requested: dict[tuple[int, str], set[InstrumentId]] = {}
+        for iid in instrument_ids:
+            requested.setdefault(instrument_id_to_futu_security(iid), set()).add(iid)
+        loaded = await self.load_securities_async(list(requested), requested=requested)
         found = {inst.id for inst in loaded}
         for instrument_id in instrument_ids:
             if instrument_id not in found:
@@ -111,7 +121,10 @@ class FutuInstrumentProvider(InstrumentProvider):
     # Futu-specific helpers
     # ------------------------------------------------------------------
 
-    async def load_securities_async(self, securities: list[tuple[int, str]]) -> list[Instrument]:
+    async def load_securities_async(
+        self, securities: list[tuple[int, str]], *,
+        requested: dict[tuple[int, str], set[InstrumentId]] | None = None,
+    ) -> list[Instrument]:
         """Fetch static info for ``(market, code)`` pairs, add and return the instruments."""
         instruments: list[Instrument] = []
         for start in range(0, len(securities), STATIC_INFO_BATCH_SIZE):
@@ -122,12 +135,15 @@ class FutuInstrumentProvider(InstrumentProvider):
                 self._log.error(f"Failed to load static info for {len(batch)} securities: {e}")
                 continue
             for info in static_info or []:
-                instrument = parse_futu_instrument(info)
-                if instrument is None:
-                    self._log.warning(f"Failed to parse instrument {info.get('market')}:{info.get('code')}")
-                    continue
-                self.add(instrument)
-                instruments.append(instrument)
+                key = (info.get("market"), info.get("code"))
+                targets = requested.get(key, ()) if requested is not None else (None,)
+                for iid in targets:
+                    instrument = parse_futu_instrument(info, requested_id=iid)
+                    if instrument is None:
+                        self._log.warning(f"Failed to parse instrument {key}")
+                        continue
+                    self.add(instrument)
+                    instruments.append(instrument)
         return instruments
 
     async def load_plate_async(self, plate_market: int, plate_code: str) -> list[Instrument]:

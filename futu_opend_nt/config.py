@@ -47,6 +47,8 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
     routing : RoutingConfig
         Venue routing; defaults to all Futu venues so ``00700.HKEX`` etc.
         are routed to this client without extra configuration.
+    allow_synthetic_quotes : bool, default False
+        Allow last price, spread and daily volume to stand in for a missing order book.
     handle_revised_bars : bool, default False
         When True, every K-line push for the *current* (unfinished) bar is
         forwarded with ``is_revision=True``.  When False only completed bars
@@ -64,6 +66,7 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
     reconnect: bool = True
     reconnect_interval: float = 5.0
     order_book_depth: int = 10
+    allow_synthetic_quotes: bool = False
     routing: RoutingConfig = FUTU_DEFAULT_ROUTING
 
 
@@ -99,8 +102,7 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
         Futu security firm for unlock: 1=FutuSecurities (HK), 2=FutuInc (US),
         3=FutuSG, 4=FutuAU.
     account_type : str, default "CASH"
-        "CASH" or "MARGIN".  Must match the Futu account type (a warning is
-        logged on mismatch).  Margin accounts also publish margin balances.
+        "CASH" or "MARGIN".  Must match the reported Futu account type.  Margin accounts also publish margin balances.
     fill_outside_rth : bool, default False
         Default for US limit orders: allow fills in pre/after market.  Can be
         overridden per order with the tag ``FUTU_RTH:1`` / ``FUTU_RTH:0``.

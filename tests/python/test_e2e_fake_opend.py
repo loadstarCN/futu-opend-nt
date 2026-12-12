@@ -105,6 +105,17 @@ class TestConnectionLifecycle:
         finally:
             srv.stop()
 
+    def test_place_order_lost_response_is_a_transport_error(self, server):
+        server.ignore_protos.add(2202)
+        client = PyFutuClient()
+        _connect(client, server, timeout=1)
+        try:
+            with pytest.raises(ConnectionError, match="timed out"):
+                client.place_order(0, 12345, 1, 1, 1, "00700", 100.0, 300.0)
+            assert sum(proto == 2202 for proto, _ in server.received) == 1
+        finally:
+            client.disconnect()
+
     def test_poll_push_async(self, server):
         client = PyFutuClient()
         _connect(client, server)

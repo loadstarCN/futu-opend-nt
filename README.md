@@ -93,9 +93,11 @@ node.build()
 node.run()
 ```
 
-品种 ID 使用交易所作为 venue（`00700.HKEX`、`AAPL.NYSE`、`600519.SSE`），
+品种 ID 使用交易所作为 venue（`00700.HKEX`、`AAPL.NASDAQ`、`600519.SSE`），
 适配器默认把这些 venue 路由到 FUTU 客户端，并把 FUTU 账户注册为所有 venue 的账户，
 无需额外配置 `routing`。
+
+OpenD 使用同一个美股市场代码。显式加载和订阅 `AAPL.NASDAQ` 会保留该 ID，兼容旧策略的 `AAPL.NYSE` 仍然可用。没有指定交易所时默认使用 `NYSE`。同一账户中建议对同一标的始终使用同一个 ID，避免持仓对账时产生歧义。
 
 ### 策略中可用的操作
 
@@ -145,6 +147,8 @@ client.disconnect()
 | `reconnect` / `reconnect_interval` | 断线自动重连及间隔 |
 | `handle_revised_bars` | 为 True 时把未完成 K 线的每次更新以 `is_revision=True` 推送 |
 | `order_book_depth` | 盘口档位上限（港股/美股 10，A 股 5） |
+| `allow_synthetic_quotes` | 默认 `False`。仅在明确接受估算报价时设为 `True`，允许用最新价、价差和当日累计成交量构造报价。估算量不代表一档可成交数量。 |
+| `acc_id` | 默认为 0，仅自动选择唯一匹配交易环境及市场的活跃账户。有多个匹配账户时必须显式指定。 |
 | `account_type` | `CASH` 或 `MARGIN`，需与富途账户类型一致 |
 | `set_specific_venue` | 把 FUTU 账户注册为所有 venue 的账户（同节点跑其它适配器时关闭） |
 | `account_refresh_interval` | 定时刷新资金秒数（0 关闭；订单/成交推送后总会刷新） |
@@ -153,9 +157,16 @@ client.disconnect()
 `{"venues": ["HKEX"]}`、`{"markets": [1, 11]}`、`{"plates": [(1, "HK.BK1001")]}`、
 `{"option_chains": [{"instrument_id": "00700.HKEX", "begin": "2026-10-01", "end": "2026-12-31"}]}`。
 
+## 订单与账户恢复
+
+- **模拟交易** 根据订单推送的累计成交数量和均价推算增量成交。同一数量的重复推送不会再次计入。两次更新之间的多笔成交会合并，无法还原每笔原始成交。富途的[成交推送](https://openapi.futunn.com/futu-api-doc/trade/update-order-fill.html)和[当日成交查询](https://openapi.futunn.com/futu-api-doc/trade/get-order-fill-list.html)仅支持实盘。
+- **实盘交易** 使用逐笔成交推送。成交先于订单 ID 映射时，客户端最多暂存 1,024 条，等待 60 秒。超出窗口时需通过对账确认。
+- **下单结果未知** 时，客户端按订单备注查询，未确认时依次等待 1、3、6 秒重查。不会自动重发。仍未确认时请先核对 OpenD 委托和成交，再决定是否重新下单。自定义客户端订单 ID 必须唯一、无空白字符，UTF-8 长度不超过 64 字节。
+- **资金与重连** 首次资金查询失败会中止连接；后续刷新失败保留上次余额。重连时重新校验账户、恢复交易推送、刷新余额并提交订单、成交和持仓对账报告，期间暂停新委托。行情按订阅项重试。
+
 ## 注意事项
 
-- 港股 tick 随价格档位变化，品种精度固定为 0.001；下单前可用 `futu_opend_nt.parsing.instruments.hk_tick_size(price)` 取当前档位 tick。
+- 港股普通股票可用 `futu_opend_nt.parsing.instruments.hk_tick_size(price)` 查询最小价位。默认采用 2026 年 8 月 3 日起的普通股票价位表。标准 ETF 传 `table="etp"`，结构性产品传 `table="structured"`。具体适用范围见[港交所交易所规则第二附表](https://www.hkex.com.hk/-/media/HKEX-Market/Services/Rules-and-Forms-and-Fees/Rules/SEHK/Whole_SEHK_e.pdf)。特殊价位表和历史回测需另行核对。
 - Futu 的人民币币种为 `CNH`，沪深品种与资金均使用 `CNH`。
 - 历史 K 线受富途 30 天额度限制，`request_bars` 无 `limit` 时按时间范围全部拉取。
 - 成交手续费不在成交推送中，`OrderFilled.commission` 为 0，可用 `PyFutuClient.get_order_fee` 查询。

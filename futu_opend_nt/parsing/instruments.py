@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime
+from math import isfinite
 from typing import Any
 
 from nautilus_trader.model.enums import AssetClass, OptionKind
@@ -11,7 +12,7 @@ from nautilus_trader.model.identifiers import InstrumentId, Symbol
 from nautilus_trader.model.instruments import Equity, FuturesContract, OptionContract
 from nautilus_trader.model.objects import Currency, Price, Quantity
 
-from futu_opend_nt.common import futu_security_to_instrument_id
+from futu_opend_nt.common import futu_security_to_instrument_id, security_ids
 from futu_opend_nt.constants import (
     FUTU_OPTION_TYPE_CALL,
     FUTU_QOT_MARKET_HK,
@@ -42,20 +43,23 @@ _MARKET_PRECISION: dict[int, int] = {
 }
 _DEFAULT_PRECISION = 3
 
-# HKEX spread table (price band lower bound -> tick size), HKD
-HK_TICK_TABLE: tuple[tuple[float, float], ...] = (
-    (0.01, 0.001),
-    (0.25, 0.005),
-    (0.50, 0.010),
-    (10.00, 0.020),
-    (20.00, 0.050),
-    (100.00, 0.100),
-    (200.00, 0.200),
-    (500.00, 0.500),
-    (1000.00, 1.000),
-    (2000.00, 2.000),
-    (5000.00, 5.000),
+# HKEX Second Schedule, parts A (phase 2, 2026-08-03), D and E.
+# Each price is the INCLUSIVE upper bound, in the security's quotation currency.
+HK_TICK_TABLE = (
+    (0.25, 0.001), (10, 0.005), (20, 0.01), (50, 0.02), (100, 0.05),
+    (200, 0.10), (500, 0.20), (1000, 0.50), (2000, 1.0), (5000, 2.0), (9995, 5.0),
 )
+_HK_TABLES = {
+    "equity": HK_TICK_TABLE,
+    "etp": (
+        (1, 0.001), (5, 0.002), (10, 0.005), (20, 0.01), (100, 0.02),
+        (200, 0.05), (500, 0.10), (1000, 0.20), (2000, 0.50), (9999, 1.0),
+    ),
+    "structured": (
+        (0.25, 0.001), (0.5, 0.005), (10, 0.01), (20, 0.02), (100, 0.05),
+        *HK_TICK_TABLE[5:],
+    ),
+}
 
 # Backwards-compatible aliases (sec_type constants used to live here)
 _SEC_TYPE_STOCK = FUTU_SEC_TYPE_STOCK
@@ -71,15 +75,15 @@ _SEC_TYPE_FUTURE = 8  # legacy adapter value
 _EQUITY_SEC_TYPES = frozenset({FUTU_SEC_TYPE_STOCK, FUTU_SEC_TYPE_ETF, FUTU_SEC_TYPE_WARRANT, _SEC_TYPE_CBBC, 2})
 
 
-def hk_tick_size(price: float) -> float:
-    """Return the HKEX tick size for the price band containing ``price``."""
-    tick = HK_TICK_TABLE[0][1]
-    for lower, size in HK_TICK_TABLE:
-        if price >= lower:
-            tick = size
-        else:
-            break
-    return tick
+def hk_tick_size(price: float, *, table: str = "equity") -> float:
+    """Current HKEX spread for ordinary shares, standard ETPs or structured products."""
+    if table not in _HK_TABLES:
+        raise ValueError(f"Unknown HKEX spread table: {table}")
+    if isfinite(price) and price >= 0.01:
+        for upper, spread in _HK_TABLES[table]:
+            if price <= upper:
+                return spread
+    raise ValueError(f"Price outside HKEX {table} spread table: {price}")
 
 
 def _precision_from_spread(spread: float | None, market: int = 0) -> tuple[int, str]:
@@ -118,6 +122,8 @@ def _instrument_family(static_info: dict[str, Any]) -> str:
 def parse_futu_instrument(
     static_info: dict[str, Any],
     ts_init: int = 0,
+    *,
+    requested_id: InstrumentId | None = None,
 ) -> Equity | OptionContract | FuturesContract | None:
     """Parse Futu static info dict to NautilusTrader instrument.
 
@@ -128,7 +134,9 @@ def parse_futu_instrument(
     try:
         market = static_info.get("market", 0)
         code = static_info.get("code", "")
-        instrument_id = futu_security_to_instrument_id(market, code)
+        if requested_id is not None and requested_id not in security_ids(market, code):
+            return None
+        instrument_id = requested_id or futu_security_to_instrument_id(market, code)
         currency = _determine_currency(market)
 
         family = _instrument_family(static_info)

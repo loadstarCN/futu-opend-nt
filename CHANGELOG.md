@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Derive simulated executions from cumulative order updates. Buffer early real fills and deduplicate only after successful emission.
+- Check uncertain submissions against OpenD without resending. Reject ambiguous accounts, unauthorized routes and client IDs that cannot round-trip through the broker remark.
+- Require confirmed initial balances, preserve the reported margin currency and release shared connections on setup failure.
+- Retry failed market data subscriptions and reconcile execution state before resuming new submissions after reconnect.
+- Filter order and fill reports by instrument and time. Preserve explicit NASDAQ instrument IDs across loading, subscriptions and reports.
+- **Behavior change** — synthetic quotes require `allow_synthetic_quotes=True`. Updated HKEX minimum spreads and added separate standard ETP and structured product tables.
 - Pass the market's settlement currency to OpenD when querying funds so multi-currency accounts can report balances (#2).
 - Send loaded instruments to the NautilusTrader DataEngine on connection so strategies can find them in the cache (#3).
 

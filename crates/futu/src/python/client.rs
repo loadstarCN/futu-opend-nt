@@ -612,8 +612,15 @@ impl PyFutuClient {
                     adjust_limit, sec_market, remark, time_in_force, fill_outside_rth,
                     aux_price, trail_type, trail_value, trail_spread,
                 ).await
-            }).map_err(|e| e.to_string())
-        }).map_err(|e| PyRuntimeError::new_err(format!("Place order failed: {}", e)))?;
+            })
+        }).map_err(|e| {
+            let message = format!("Place order failed: {}", e);
+            match e {
+                crate::trade::TradeError::Server { .. } => PyRuntimeError::new_err(message),
+                // The request may have arrived even when no usable reply did.
+                _ => PyConnectionError::new_err(message),
+            }
+        })?;
 
         let dict = pyo3::types::PyDict::new_bound(py);
         if let Some(s2c) = response.s2c {

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from decimal import Decimal
+from math import isfinite
+from time import monotonic
 from typing import Any
 
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.common.providers import InstrumentProvider
+from nautilus_trader.core.datetime import dt_to_unix_nanos
 from nautilus_trader.execution.reports import (
     FillReport,
     OrderStatusReport,
@@ -33,9 +37,9 @@ from nautilus_trader.model.objects import AccountBalance, Currency, MarginBalanc
 from nautilus_trader.model.orders import Order
 
 from futu_opend_nt.common import (
-    futu_security_to_instrument_id,
     instrument_id_to_futu_security,
     log_futu_notify,
+    security_ids,
 )
 from futu_opend_nt.config import FutuExecClientConfig
 from futu_opend_nt.connection import FutuConnectionManager
@@ -51,6 +55,8 @@ from futu_opend_nt.constants import (
     FUTU_PROTO_NOTIFY,
     FUTU_PROTO_TRD_FILL,
     FUTU_PROTO_TRD_ORDER,
+    FUTU_TRD_ENV_REAL,
+    FUTU_TRD_ENV_SIMULATE,
     FUTU_TRD_MARKET_CN,
     FUTU_TRD_MARKET_HKCC,
     FUTU_TRD_MARKET_TO_CURRENCY,
@@ -80,6 +86,8 @@ _ACCOUNT_REFRESH_DEBOUNCE_SECS = 1.0
 
 # Remember this many recent fill IDs to drop duplicate fill pushes
 _SEEN_FILLS_MAX = 10_000
+_EARLY_FILL_TTL = 60.0
+_EARLY_FILL_LIMIT = 1024
 
 # Backwards-compatible aliases
 _TRD_MARKET_CURRENCY = FUTU_TRD_MARKET_TO_CURRENCY
@@ -119,7 +127,7 @@ def parse_funds_to_balances(funds: dict, default_currency: Currency) -> list[Acc
     seen: set[str] = set()
     for info in funds.get("cash_info_list") or []:
         code = FUTU_CURRENCY_TO_STR.get(info.get("currency"))
-        if code is None or code in seen:
+        if code is None or code in seen or info.get("cash") is None:
             continue
         cash = float(info.get("cash") or 0.0)
         available = info.get("available_balance")
@@ -137,7 +145,7 @@ def parse_funds_to_balances(funds: dict, default_currency: Currency) -> list[Acc
         )
         seen.add(code)
 
-    if not balances:
+    if not balances and funds.get("cash") is not None:
         code = FUTU_CURRENCY_TO_STR.get(int(funds.get("currency") or 0)) or default_currency.code
         balances.append(parse_funds_to_balance(funds, Currency.from_str(code)))
     return balances
@@ -192,6 +200,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         connect_lock: asyncio.Lock | None = None,
         connection: FutuConnectionManager | None = None,
     ) -> None:
+        if str(config.account_type).upper() not in ("CASH", "MARGIN"):
+            raise ValueError("account_type must be CASH or MARGIN")
         account_type = AccountType.MARGIN if str(config.account_type).upper() == "MARGIN" else AccountType.CASH
         super().__init__(
             loop=loop,
@@ -217,11 +227,19 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             rsa_key_path=config.rsa_key_path,
             request_timeout=config.request_timeout,
         )
+        self._acquired = False
+        self._recovering = False
+        self._refresh_task: asyncio.Task | None = None
+        self._submitting: set[str] = set()
+        self._lookup_tasks: dict[str, asyncio.Task] = {}
+        self._accepted: OrderedDict[str, None] = OrderedDict()
+        self._early_fills: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
+        self._sim_totals: OrderedDict[str, tuple[Decimal, Decimal]] = OrderedDict()
         self._connect_lock = connect_lock or asyncio.Lock()  # backwards compat
         self._acc_id = config.acc_id
         self._trd_env = config.trd_env
         self._trd_market = config.trd_market
-        self._trd_market_auth_list: list[int] = [config.trd_market]
+        self._trd_market_auth_list: list[int] = []
 
         self._push_task: asyncio.Task | None = None
         self._account_refresh_task: asyncio.Task | None = None
@@ -241,12 +259,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     def _trd_market_for(self, instrument_id: InstrumentId) -> int:
         """Trading market to route an instrument's orders through."""
-        market = VENUE_TO_FUTU_TRD_MARKET.get(instrument_id.venue, self._trd_market)
+        market = VENUE_TO_FUTU_TRD_MARKET.get(instrument_id.venue)
         if market in self._trd_market_auth_list:
             return market
         if market == FUTU_TRD_MARKET_CN and FUTU_TRD_MARKET_HKCC in self._trd_market_auth_list:
             return FUTU_TRD_MARKET_HKCC  # A-shares via Stock Connect
-        return self._trd_market
+        raise ValueError(f"No authorized trading market for {instrument_id} on {self.account_id_str}")
 
     def _instrument_for(self, instrument_id: InstrumentId):
         return self._cache.instrument(instrument_id)
@@ -254,14 +272,23 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     def _ts_or_now(self, seconds: float | None) -> int:
         return seconds_to_ns(seconds, self._clock.timestamp_ns())
 
-    def _remember_fill(self, fill_id: str) -> bool:
-        """Return False if the fill was already processed."""
-        if fill_id in self._seen_fill_ids:
-            return False
-        self._seen_fill_ids[fill_id] = None
-        while len(self._seen_fill_ids) > _SEEN_FILLS_MAX:
-            self._seen_fill_ids.popitem(last=False)
-        return True
+    def _accept_once(self, order: Order, venue_id: VenueOrderId, ts_event: int) -> None:
+        # LiveExecEngine processes events asynchronously. A second push can
+        # arrive before the cache reflects our first OrderAccepted.
+        if order.status not in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
+            return
+        if venue_id.value in self._accepted:
+            return
+        self.generate_order_accepted(
+            strategy_id=order.strategy_id,
+            instrument_id=order.instrument_id,
+            client_order_id=order.client_order_id,
+            venue_order_id=venue_id,
+            ts_event=ts_event,
+        )
+        self._accepted[venue_id.value] = None
+        if len(self._accepted) > _SEEN_FILLS_MAX:
+            self._accepted.popitem(last=False)
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -270,15 +297,14 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     async def _connect(self) -> None:
         """Connect to Futu OpenD for trading."""
         self._log.info("Connecting execution client to Futu OpenD...")
+        if self._acquired:
+            return
         try:
             created = await self._conn.acquire()
+            self._acquired = True
             self._log.info("Connected to Futu OpenD" if created else "Reusing existing Futu OpenD connection")
 
-            if self._config.set_specific_venue:
-                # Portfolio resolves accounts by instrument venue (HKEX/NYSE/...);
-                # point every venue at the single FUTU account.
-                self._cache.set_specific_venue(FUTU_VENUE)
-
+            generation = self._conn.generation
             await self._discover_account()
             self._set_account_id(self.account_id_str)
 
@@ -291,16 +317,22 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 protos = _EXEC_PUSH_PROTOS + ([FUTU_PROTO_NOTIFY] if created else [])
                 self._push_channel_id = await asyncio.to_thread(self._client.start_push, protos)
             await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id])
-            self._restored_generation = self._conn.generation
             self._log.info(f"Subscribed to trade push for acc_id={self._acc_id}")
 
             await self._update_account_state(initial=True)
+            if generation != self._conn.generation or not self._conn.is_connected:
+                raise ConnectionError("OpenD connection changed during initialization")
+            self._restored_generation = generation
+            if self._config.set_specific_venue:
+                self._cache.set_specific_venue(FUTU_VENUE)
 
             self._push_task = self.create_task(self._run_push_loop())
             if self._config.account_refresh_interval > 0:
                 self._account_refresh_task = self.create_task(self._run_account_refresh_loop())
             self._log.info(f"Execution push loop started (channel_id={self._push_channel_id})")
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
+            if self._acquired:
+                await self._disconnect()
             self._log.error(f"Failed to connect execution client: {e}")
             raise
 
@@ -311,33 +343,29 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             True,  # need_general_sec_account
         )
 
-        if self._acc_id == 0:
-            for acc in accounts:
-                if acc["trd_env"] == self._trd_env and (acc.get("acc_status") or 0) == 0:
-                    if self._trd_market in acc.get("trd_market_auth_list", []):
-                        self._acc_id = acc["acc_id"]
-                        self._log.info(f"Auto-selected account: {self._acc_id}")
-                        break
-            if self._acc_id == 0 and accounts:
-                self._acc_id = accounts[0]["acc_id"]
-                self._log.warning(
-                    f"No matching account for trd_env={self._trd_env} market={self._trd_market}, "
-                    f"falling back to first account: {self._acc_id}",
-                )
-            elif self._acc_id == 0:
-                self._log.error("No accounts found from Futu OpenD, trading will not work")
-
-        for acc in accounts:
-            if acc["acc_id"] == self._acc_id:
-                self._trd_market_auth_list = list(acc.get("trd_market_auth_list") or [self._trd_market])
-                futu_acc_type = acc.get("acc_type")
-                if futu_acc_type == FUTU_ACC_TYPE_MARGIN and self.account_type != AccountType.MARGIN:
-                    self._log.warning("Futu reports a MARGIN account but config.account_type is CASH")
-                elif futu_acc_type == FUTU_ACC_TYPE_CASH and self.account_type != AccountType.CASH:
-                    self._log.warning("Futu reports a CASH account but config.account_type is MARGIN")
-                break
-        else:
-            self._trd_market_auth_list = [self._trd_market]
+        if self._trd_env not in (FUTU_TRD_ENV_REAL, FUTU_TRD_ENV_SIMULATE):
+            raise ValueError(f"Unknown trading environment {self._trd_env}")
+        matches = [
+            acc for acc in accounts
+            if acc.get("acc_id")
+            and (not self._acc_id or acc["acc_id"] == self._acc_id)
+            and acc.get("trd_env") == self._trd_env
+            and acc.get("acc_status") in (None, 0)
+            and self._trd_market in (acc.get("trd_market_auth_list") or [])
+        ]
+        if not matches:
+            raise RuntimeError(
+                f"No active account matching acc_id={self._acc_id}, "
+                f"trd_env={self._trd_env}, market={self._trd_market}",
+            )
+        if len(matches) > 1:
+            raise RuntimeError("Multiple matching trading accounts, configure acc_id explicitly")
+        acc = matches[0]
+        expected = FUTU_ACC_TYPE_MARGIN if self.account_type == AccountType.MARGIN else FUTU_ACC_TYPE_CASH
+        if acc.get("acc_type") in (FUTU_ACC_TYPE_CASH, FUTU_ACC_TYPE_MARGIN) and acc["acc_type"] != expected:
+            raise RuntimeError(f"Account type mismatch for {self.account_id_str}, check account_type")
+        self._acc_id = acc["acc_id"]
+        self._trd_market_auth_list = list(acc["trd_market_auth_list"])
         self._log.info(f"Authorized markets: {self._trd_market_auth_list}")
 
     async def _unlock_if_configured(self) -> None:
@@ -354,7 +382,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     async def _disconnect(self) -> None:
         """Disconnect from Futu OpenD."""
         self._log.info("Disconnecting execution client...")
-        for attr in ("_push_task", "_account_refresh_task"):
+        for task in list(self._lookup_tasks.values()):
+            task.cancel()
+        if self._lookup_tasks:
+            await asyncio.gather(*self._lookup_tasks.values(), return_exceptions=True)
+            self._lookup_tasks.clear()
+        for attr in ("_push_task", "_account_refresh_task", "_refresh_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
@@ -363,6 +396,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 except (asyncio.CancelledError, Exception):
                     pass
                 setattr(self, attr, None)
+        self._refresh_scheduled = False
+        self._recovering = False
+        self._restored_generation = -1
+        self._trd_market_auth_list = []
+        if not self._acquired:
+            return
+        self._acquired = False
         try:
             await self._conn.release()
         except Exception as e:
@@ -379,12 +419,20 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         try:
             while True:
                 try:
-                    if self._conn.generation != self._restored_generation:
-                        await self._restore_session()
+                    if not self._conn.is_connected:
+                        raise ConnectionError("Disconnected from OpenD")
+                    if self._recovering or self._conn.generation != self._restored_generation:
+                        try:
+                            await self._restore_session()
+                        except Exception as exc:
+                            self._log.error(f"Session restore failed, retrying: {exc}")
+                            await asyncio.sleep(max(0.5, self._config.reconnect_interval))
+                            continue
                     msg = await self._poll_push()
                 except asyncio.CancelledError:
                     raise
                 except ConnectionError as e:
+                    self._recovering = True
                     self._log.warning(f"Futu OpenD connection lost: {e}")
                     await self._reconnect()
                     continue
@@ -423,41 +471,37 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._log.error(f"Execution reconnection failed: {e}")
 
     async def _restore_session(self) -> None:
-        """Re-unlock, re-subscribe pushes and refresh balances after a reconnect."""
+        """Do not permit new orders until subscriptions and reconciliation succeed."""
         generation = self._conn.generation
+        self._recovering = True
         self._log.info(f"Restoring trading session (connection generation {generation})")
+        await self._discover_account()
+        await self._unlock_if_configured()
+        await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id])
+        await self._update_account_state(initial=True)
         try:
-            await self._unlock_if_configured()
-            await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id])
-        except Exception as e:
-            self._log.error(f"Failed to restore trading session: {e}")
+            report = await self.generate_mass_status()
+        finally:
+            self.reconciliation_active = False
+        if report is None or generation != self._conn.generation or not self._conn.is_connected:
+            raise RuntimeError("Incomplete reconciliation, trading session not restored")
+        self._send_mass_status_report(report)
         self._restored_generation = generation
-        await self._update_account_state()
+        self._recovering = False
 
     # ------------------------------------------------------------------
     # Account state
     # ------------------------------------------------------------------
 
     async def _update_account_state(self, initial: bool = False) -> None:
-        """Query Futu account funds and generate AccountState.
-
-        A failed query on a *refresh* keeps the last published state (publishing
-        zeros would make the risk engine deny every order).  On the initial
-        connect a zero state is still published so the account gets registered.
-        """
+        """Only publish observed balances. Missing funds must never look like a zero account."""
         result = await self._get_account_balances()
-        if result is None:
-            if not initial:
-                self._log.warning("Account refresh failed; keeping last known balances")
-                return
-            currency = Currency.from_str(FUTU_TRD_MARKET_TO_CURRENCY.get(self._trd_market, "USD"))
-            zero = Money(0, currency)
-            self._log.error("Initial funds query failed; registering account with zero balance")
-            result = ([AccountBalance(total=zero, locked=zero, free=zero)], [])
-        balances, margins = result
-        if not balances:
-            self._log.warning("No account balances obtained")
+        if result is None or not result[0]:
+            if initial:
+                raise RuntimeError("Cannot initialize account without confirmed balances")
+            self._log.warning("Account refresh failed; keeping last known balances")
             return
+        balances, margins = result
 
         self.generate_account_state(
             balances=balances,
@@ -488,10 +532,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._log.warning(f"Failed to get funds: {e}")
             return None
 
+        if not funds or (funds.get("cash") is None and not funds.get("cash_info_list")):
+            return None
         balances = parse_funds_to_balances(funds, currency)
         margins: list[MarginBalance] = []
         if self.account_type == AccountType.MARGIN:
-            margin_currency = balances[0].currency if balances else currency
+            code = FUTU_CURRENCY_TO_STR.get(funds.get("currency"))
+            margin_currency = Currency.from_str(code) if code else currency
             margins = parse_funds_to_margins(funds, margin_currency)
         return balances, margins
 
@@ -512,7 +559,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             finally:
                 self._refresh_scheduled = False
 
-        self.create_task(_refresh())
+        self._refresh_task = self.create_task(_refresh())
 
     async def _run_account_refresh_loop(self) -> None:
         try:
@@ -529,21 +576,32 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     # Push handlers
     # ------------------------------------------------------------------
 
-    def _resolve_order(self, order_id: Any, remark: str | None) -> Order | None:
-        """Find the cached Nautilus order for a Futu order id (via cache index or remark)."""
-        venue_order_id = VenueOrderId(str(order_id))
-        client_order_id = self._cache.client_order_id(venue_order_id)
-        if client_order_id is None:
-            client_order_id = client_order_id_from_remark(remark)
-            if client_order_id is None:
+    @staticmethod
+    def _matches_order(order: Order, row: dict) -> bool:
+        """Never bind a remark from another symbol, market or side to a local order."""
+        market = row.get("sec_market")
+        return (
+            row.get("code") == order.instrument_id.symbol.value
+            and (market is None or market == VENUE_TO_FUTU_TRD_SEC_MARKET.get(order.instrument_id.venue))
+            and futu_trd_side_to_nautilus(row.get("trd_side")) == order.side
+        )
+
+    def _resolve_order(self, order_id: Any, row: dict) -> Order | None:
+        venue_id = VenueOrderId(str(order_id))
+        indexed = self._cache.client_order_id(venue_id)
+        client_id = indexed or client_order_id_from_remark(row.get("remark"))
+        if client_id is None:
+            return None
+        order = self._cache.order(client_id)
+        if order is None or not self._matches_order(order, row):
+            return None
+        if indexed is None:
+            existing = self._cache.venue_order_id(client_id)
+            if existing is not None and existing != venue_id:
+                self._log.error(f"Conflicting venue IDs for {client_id}: {existing} and {venue_id}")
                 return None
-            if self._cache.order(client_order_id) is None:
-                return None
-            try:
-                self._cache.add_venue_order_id(client_order_id, venue_order_id)
-            except Exception as e:
-                self._log.debug(f"add_venue_order_id({client_order_id}, {venue_order_id}): {e}")
-        return self._cache.order(client_order_id)
+            self._cache.add_venue_order_id(client_id, venue_id)
+        return order
 
     def _handle_push_order(self, data: dict) -> None:
         """Handle order update push (proto 2208)."""
@@ -564,7 +622,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 self._log.warning("Push order missing 'order_id'")
                 return
 
-            order = self._resolve_order(order_id, order_data.get("remark"))
+            order = self._resolve_order(order_id, order_data)
             if order is None:
                 self._log.debug(f"Order push for unknown/external order_id={order_id} ignored")
                 return
@@ -576,18 +634,14 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             ts_event = self._ts_or_now(order_data.get("update_timestamp"))
             reason = order_data.get("last_err_msg") or f"Futu order status {order_status_int}"
 
+            self._replay_early_fills(order_id)
+            if self._trd_env == FUTU_TRD_ENV_SIMULATE and order_data.get("fill_qty"):
+                self._apply_simulated_fill(order, venue_order_id, order_data, ts_event)
+
             if nt_status == OrderStatus.ACCEPTED:
                 self._on_venue_accepted(order, order_data, venue_order_id, instrument, ts_event)
             elif nt_status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED):
-                # Fills arrive via 2218; make sure the order is ACCEPTED first
-                if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
-                    self.generate_order_accepted(
-                        strategy_id=order.strategy_id,
-                        instrument_id=instrument_id,
-                        client_order_id=order.client_order_id,
-                        venue_order_id=venue_order_id,
-                        ts_event=ts_event,
-                    )
+                self._accept_once(order, venue_order_id, ts_event)
             elif nt_status == OrderStatus.REJECTED:
                 if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
                     self.generate_order_rejected(
@@ -625,13 +679,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     def _on_venue_accepted(self, order: Order, order_data: dict, venue_order_id: VenueOrderId, instrument, ts_event: int) -> None:
         """A SUBMITTED status from Futu: initial acceptance or post-modify acknowledgement."""
         if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
-            self.generate_order_accepted(
-                strategy_id=order.strategy_id,
-                instrument_id=order.instrument_id,
-                client_order_id=order.client_order_id,
-                venue_order_id=venue_order_id,
-                ts_event=ts_event,
-            )
+            self._accept_once(order, venue_order_id, ts_event)
             return
 
         if order.status == OrderStatus.PENDING_UPDATE:
@@ -662,65 +710,114 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 ts_event=ts_event,
             )
 
+    def _apply_simulated_fill(self, order: Order, venue_id: VenueOrderId, update: dict, ts: int) -> None:
+        """OpenD sends cumulative executions, but no deal stream for simulated accounts."""
+        if order.is_closed:
+            return
+        qty = Decimal(str(update["fill_qty"]))
+        avg = Decimal(str(update.get("fill_avg_price") or 0))
+        key = venue_id.value
+        prev_qty, prev_value = self._sim_totals.get(key, (Decimal(0), Decimal(0)))
+        # Reconciliation may have populated the cache while disconnected.
+        cached_qty = order.filled_qty.as_decimal()
+        if cached_qty > prev_qty:
+            prev_qty = cached_qty
+            prev_value = cached_qty * Decimal(str(order.avg_px))
+        if qty <= prev_qty:
+            return
+        if qty > order.quantity.as_decimal() or avg <= 0:
+            self._log.warning(f"Unusable cumulative execution for {key}: qty={qty}, avg={avg}")
+            return
+        delta = qty - prev_qty
+        value = qty * avg
+        price = (value - prev_value) / delta
+        if price <= 0:
+            self._log.warning(f"Invalid incremental execution price for {key}")
+            return
+        self._emit_fill(order, venue_id, f"SIM-{key}-{qty.normalize():f}", float(delta), float(price), ts)
+        self._sim_totals[key] = (qty, value)
+        self._sim_totals.move_to_end(key)
+        if len(self._sim_totals) > _SEEN_FILLS_MAX:
+            self._sim_totals.popitem(last=False)
+
+    def _emit_fill(
+        self, order: Order, venue_id: VenueOrderId, fill_id: str, qty: float, price: float, ts: int,
+    ) -> None:
+        instrument = self._instrument_for(order.instrument_id)
+        currency = instrument.quote_currency if instrument else qot_market_to_currency(
+            instrument_id_to_futu_security(order.instrument_id)[0],
+        )
+        last_qty = make_qty(qty, instrument)
+        last_px = make_price(price, instrument)
+        if last_qty <= 0 or last_px <= 0:
+            raise ValueError(f"Invalid quantity or price in fill {fill_id}")
+        self._accept_once(order, venue_id, ts)
+        self.generate_order_filled(
+            strategy_id=order.strategy_id,
+            instrument_id=order.instrument_id,
+            client_order_id=order.client_order_id,
+            venue_order_id=venue_id,
+            venue_position_id=None,
+            trade_id=TradeId(fill_id),
+            order_side=order.side,
+            order_type=order.order_type,
+            last_qty=last_qty,
+            last_px=last_px,
+            quote_currency=currency,
+            commission=Money(0, currency),
+            liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
+            ts_event=ts,
+        )
+        # Never suppress a corrected replay if validation or event generation failed.
+        self._seen_fill_ids[fill_id] = None
+        if len(self._seen_fill_ids) > _SEEN_FILLS_MAX:
+            self._seen_fill_ids.popitem(last=False)
+
+    def _replay_early_fills(self, order_id: Any) -> None:
+        now = monotonic()
+        for key, (expires, data) in list(self._early_fills.items()):
+            if expires <= now:
+                del self._early_fills[key]
+            elif key[0] == str(order_id):
+                del self._early_fills[key]
+                self._handle_push_fill(data)
+
     def _handle_push_fill(self, data: dict) -> None:
-        """Handle fill update push (proto 2218)."""
+        """Handle a deal (2218), which can precede both the reply and order push."""
         try:
             if data.get("trd_env") != self._trd_env or data.get("acc_id") != self._acc_id:
                 return
-
-            fill_data = data.get("fill")
-            if fill_data is None:
-                self._log.warning("Push fill missing 'fill' key")
+            fill = data.get("fill") or {}
+            order_id = fill.get("order_id")
+            fill_id = str(fill.get("fill_id") or fill.get("fill_id_ex") or "")
+            if not order_id or not fill_id:
                 return
-            order_id = fill_data.get("order_id")
-            if order_id is None:
+            key = (str(order_id), fill_id)
+            if fill.get("status") == FUTU_FILL_STATUS_CANCELLED:
+                self._early_fills.pop(key, None)
+                self._log.warning(f"Fill {fill_id} for order {order_id} was cancelled by the venue")
                 return
-            if fill_data.get("status") == FUTU_FILL_STATUS_CANCELLED:
-                self._log.warning(f"Fill {fill_data.get('fill_id')} for order {order_id} was cancelled by the venue")
+            if fill_id in self._seen_fill_ids or str(order_id) in self._sim_totals:
                 return
-
-            order = self._resolve_order(order_id, None)
+            qty, price = float(fill["qty"]), float(fill["price"])
+            if not (isfinite(qty) and isfinite(price) and qty > 0 and price > 0):
+                self._log.warning(f"Invalid quantity or price in fill {fill_id}")
+                return
+            client_id = self._cache.client_order_id(VenueOrderId(str(order_id)))
+            order = self._cache.order(client_id) if client_id is not None else None
             if order is None:
-                self._log.debug(f"Fill push for unknown/external order_id={order_id} ignored")
+                self._early_fills[key] = (monotonic() + _EARLY_FILL_TTL, data)
+                self._early_fills.move_to_end(key)
+                if len(self._early_fills) > _EARLY_FILL_LIMIT:
+                    self._early_fills.popitem(last=False)
                 return
-
-            fill_id = str(fill_data.get("fill_id") or fill_data.get("fill_id_ex") or "")
-            if not fill_id or not self._remember_fill(fill_id):
+            if not self._matches_order(order, fill):
+                self._log.error(f"Fill {fill_id} does not match order {order_id}")
                 return
-
-            venue_order_id = VenueOrderId(str(order_id))
-            instrument_id = order.instrument_id
-            instrument = self._instrument_for(instrument_id)
-            ts_event = self._ts_or_now(fill_data.get("create_timestamp"))
-            if instrument is not None:
-                currency = instrument.quote_currency
-            else:
-                currency = qot_market_to_currency(sec_market_to_qot_market(fill_data.get("sec_market")))
-
-            if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
-                self.generate_order_accepted(
-                    strategy_id=order.strategy_id,
-                    instrument_id=instrument_id,
-                    client_order_id=order.client_order_id,
-                    venue_order_id=venue_order_id,
-                    ts_event=ts_event,
-                )
-
-            self.generate_order_filled(
-                strategy_id=order.strategy_id,
-                instrument_id=instrument_id,
-                client_order_id=order.client_order_id,
-                venue_order_id=venue_order_id,
-                venue_position_id=None,
-                trade_id=TradeId(fill_id),
-                order_side=futu_trd_side_to_nautilus(fill_data.get("trd_side", 0)),
-                order_type=order.order_type,
-                last_qty=make_qty(fill_data.get("qty", 0), instrument),
-                last_px=make_price(fill_data.get("price", 0), instrument),
-                quote_currency=currency,
-                commission=Money(0, currency),
-                liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
-                ts_event=ts_event,
+            if TradeId(fill_id) in order.trade_ids:
+                return
+            self._emit_fill(
+                order, VenueOrderId(str(order_id)), fill_id, qty, price, self._ts_or_now(fill.get("create_timestamp")),
             )
             self._schedule_account_refresh()
         except Exception as e:
@@ -733,10 +830,22 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     async def _submit_order(self, command: Any) -> None:
         """Submit a new order."""
         order: Order = command.order
+        key = order.client_order_id.value
+        if key in self._submitting or key in self._lookup_tasks or order.status not in (
+            OrderStatus.INITIALIZED, OrderStatus.RELEASED,
+        ):
+            self._log.warning(f"Ignoring repeated submission of {key}")
+            return
+        self._submitting.add(key)
+        try:
+            await self._place_order(order)
+        finally:
+            self._submitting.discard(key)
+
+    async def _place_order(self, order: Order) -> None:
         instrument_id = order.instrument_id
-        market, code = instrument_id_to_futu_security(instrument_id)
+        _, code = instrument_id_to_futu_security(instrument_id)
         sec_market = VENUE_TO_FUTU_TRD_SEC_MARKET.get(instrument_id.venue)
-        trd_market = self._trd_market_for(instrument_id)
 
         self.generate_order_submitted(
             strategy_id=order.strategy_id,
@@ -746,7 +855,14 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         )
 
         try:
+            trd_market = self._trd_market_for(instrument_id)
+            if self._recovering or (
+                self._acquired and (not self._conn.is_connected or self._conn.generation != self._restored_generation)
+            ):
+                raise ValueError("Trading session is recovering; new submissions are disabled")
             params = build_futu_order_params(order, self._config.fill_outside_rth)
+            if client_order_id_from_remark(params["remark"]) != order.client_order_id:
+                raise ValueError("Client order ID must fit the 64-byte remark and contain no whitespace")
         except ValueError as e:
             self._log.error(f"Cannot submit {order.client_order_id}: {e}")
             self.generate_order_rejected(
@@ -779,6 +895,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 params["trail_spread"],
             )
         except Exception as e:
+            # Older wheels wrap transport failures in RuntimeError.
+            if isinstance(e, (ConnectionError, TimeoutError)) or any(
+                hint in str(e).lower() for hint in ("timed out", "timeout", "connection error:", "decode error:")
+            ):
+                await self._resolve_uncertain_submit(order, trd_market, str(e))
+                return
             self._log.error(f"Failed to submit order {order.client_order_id}: {e}")
             self.generate_order_rejected(
                 strategy_id=order.strategy_id,
@@ -790,15 +912,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             return
 
         order_id = (result or {}).get("order_id")
-        if order_id is None:
-            self._log.error(f"place_order returned no order_id for {order.client_order_id}: {result}")
-            self.generate_order_rejected(
-                strategy_id=order.strategy_id,
-                instrument_id=instrument_id,
-                client_order_id=order.client_order_id,
-                reason="Futu returned no order_id",
-                ts_event=self._clock.timestamp_ns(),
-            )
+        if not order_id:
+            await self._resolve_uncertain_submit(order, trd_market, "Missing venue order ID")
             return
 
         venue_order_id = VenueOrderId(str(order_id))
@@ -810,7 +925,57 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 self._cache.add_venue_order_id(order.client_order_id, venue_order_id)
             except Exception as e:
                 self._log.debug(f"add_venue_order_id after submit: {e}")
+        self._replay_early_fills(order_id)
         self._log.info(f"Order submitted: {order.client_order_id} -> {venue_order_id}")
+
+    async def _resolve_uncertain_submit(self, order: Order, market: int, reason: str) -> None:
+        """Only query. The venue might already have accepted the original request."""
+        key = order.client_order_id.value
+        self._log.warning(f"Submission outcome unknown for {key}: {reason}. Checking OpenD without resending.")
+
+        async def lookup() -> bool:
+            if order.is_closed or self._cache.venue_order_id(order.client_order_id) is not None:
+                return True
+            try:
+                rows = await self._fetch_orders([market])
+            except Exception as exc:
+                self._log.warning(f"Cannot verify {key}: {exc}")
+                return False
+            matches = [
+                row for row in rows
+                if row.get("remark") == key and row.get("order_id") and self._matches_order(order, row)
+            ]
+            if len(matches) != 1:
+                return False
+            row = matches[0]
+            if self._trd_env == FUTU_TRD_ENV_REAL and row.get("fill_qty"):
+                # Deals may have arrived during the outage. Buffer them until
+                # the order snapshot binds the venue ID, before any cancellation.
+                try:
+                    deals = await asyncio.to_thread(
+                        self._client.get_order_fill_list, self._trd_env, self._acc_id, market,
+                    )
+                except Exception as exc:
+                    self._log.warning(f"Cannot verify deals for {key}: {exc}")
+                    return False
+                for deal in deals:
+                    if deal.get("order_id") == row["order_id"]:
+                        self._handle_push_fill({"acc_id": self._acc_id, "trd_env": self._trd_env, "fill": deal})
+            self._handle_push_order({"acc_id": self._acc_id, "trd_env": self._trd_env, "order": row})
+            return self._cache.venue_order_id(order.client_order_id) is not None
+
+        async def retry() -> None:
+            try:
+                for delay in (1, 3, 6):
+                    await asyncio.sleep(delay)
+                    if await lookup():
+                        return
+                self._log.error(f"Unresolved submission {key}; reconcile with OpenD before placing another order")
+            finally:
+                self._lookup_tasks.pop(key, None)
+
+        if not await lookup():
+            self._lookup_tasks[key] = self.create_task(retry())
 
     async def _modify_order(self, command: Any) -> None:
         """Modify an existing order."""
@@ -961,13 +1126,34 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                         seen.add(key)
                         orders.append(order_dict)
             except Exception as e:
-                self._log.warning(f"Failed to query market {market} orders: {e}")
+                raise RuntimeError(f"Failed to query market {market} orders") from e
         return orders
 
-    def _report_instrument(self, order_dict: dict):
-        market = sec_market_to_qot_market(order_dict.get("sec_market"))
-        instrument_id = futu_security_to_instrument_id(market, order_dict.get("code", ""))
-        return self._instrument_for(instrument_id)
+    def _report_id(self, row: dict, requested: InstrumentId | None) -> InstrumentId | None:
+        """Resolve the actual security before attaching price/quantity precision."""
+        ids = security_ids(sec_market_to_qot_market(row.get("sec_market")), row["code"])
+        if requested is not None and requested not in ids:
+            return None
+        if row.get("order_id"):
+            cid = self._cache.client_order_id(VenueOrderId(str(row["order_id"])))
+            cid = cid or client_order_id_from_remark(row.get("remark"))
+            order = self._cache.order(cid) if cid is not None else None
+            if order is not None:
+                if order.instrument_id not in ids or (requested is not None and requested != order.instrument_id):
+                    return None
+                return order.instrument_id
+        if requested is not None:
+            return requested
+        return next((iid for iid in ids if self._instrument_for(iid) is not None), ids[0])
+
+    @staticmethod
+    def _in_window(command, timestamp_ns: int) -> bool:
+        start = getattr(command, "start", None)
+        end = getattr(command, "end", None)
+        return (
+            (start is None or timestamp_ns >= dt_to_unix_nanos(start))
+            and (end is None or 0 < timestamp_ns <= dt_to_unix_nanos(end))
+        )
 
     async def generate_order_status_report(self, command) -> OrderStatusReport | None:
         """Generate an order status report for a specific order."""
@@ -984,10 +1170,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 client_order_id is not None
                 and client_order_id_from_remark(order_dict.get("remark")) == client_order_id
             )
-            if matches_venue or matches_client:
-                return parse_futu_order_to_report(
-                    order_dict, self.account_id_str, self._report_instrument(order_dict), ts_init,
-                )
+            if matches_venue or (venue_order_id is None and matches_client):
+                iid = self._report_id(order_dict, command.instrument_id)
+                if iid is not None:
+                    return parse_futu_order_to_report(
+                        order_dict, self.account_id_str, self._instrument_for(iid), ts_init, instrument_id=iid,
+                    )
         return None
 
     async def generate_order_status_reports(self, command) -> list[OrderStatusReport]:
@@ -999,53 +1187,47 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         for order_dict in orders:
             if open_only and order_dict.get("order_status") not in FUTU_ORDER_STATUS_ACTIVE:
                 continue
-            try:
-                reports.append(
-                    parse_futu_order_to_report(
-                        order_dict, self.account_id_str, self._report_instrument(order_dict), ts_init,
-                    )
-                )
-            except Exception as e:
-                self._log.warning(f"Failed to parse order {order_dict.get('order_id')}: {e}")
+            iid = self._report_id(order_dict, command.instrument_id)
+            if iid is None:
+                continue
+            report = parse_futu_order_to_report(
+                order_dict, self.account_id_str, self._instrument_for(iid), ts_init, instrument_id=iid,
+            )
+            if self._in_window(command, report.ts_last):
+                reports.append(report)
         self._log.info(f"Generated {len(reports)} order status reports")
         return reports
 
     async def generate_fill_reports(self, command) -> list[FillReport]:
         """Generate fill reports across the authorized markets."""
+        if self._trd_env == FUTU_TRD_ENV_SIMULATE:
+            # OpenD exposes only order totals in simulation. Nautilus reconciles
+            # any missing quantity from the status report, never from fake deals.
+            return []
         venue_order_id = command.venue_order_id
         ts_init = self._clock.timestamp_ns()
         reports: list[FillReport] = []
         seen: set[str] = set()
-
         for market in self._markets_for(command.instrument_id):
-            try:
-                fills = await asyncio.to_thread(
-                    self._client.get_order_fill_list, self._trd_env, self._acc_id, market,
+            fills = await asyncio.to_thread(
+                self._client.get_order_fill_list, self._trd_env, self._acc_id, market,
+            )
+            for row in fills:
+                if row.get("status") == FUTU_FILL_STATUS_CANCELLED:
+                    continue
+                if venue_order_id is not None and str(row.get("order_id")) != venue_order_id.value:
+                    continue
+                iid = self._report_id(row, command.instrument_id)
+                if iid is None:
+                    continue
+                order_vid = VenueOrderId(str(row["order_id"]))
+                report = parse_futu_fill_to_report(
+                    row, self.account_id_str, self._instrument_for(iid),
+                    client_order_id=self._cache.client_order_id(order_vid), ts_init=ts_init, instrument_id=iid,
                 )
-            except Exception as e:
-                self._log.warning(f"Failed to query market {market} fills: {e}")
-                continue
-            for fill_dict in fills:
-                try:
-                    if venue_order_id is not None and str(fill_dict.get("order_id")) != venue_order_id.value:
-                        continue
-                    fill_id = str(fill_dict.get("fill_id"))
-                    if fill_id in seen:
-                        continue
-                    seen.add(fill_id)
-                    order_vid = VenueOrderId(str(fill_dict.get("order_id") or 0))
-                    reports.append(
-                        parse_futu_fill_to_report(
-                            fill_dict,
-                            self.account_id_str,
-                            self._report_instrument(fill_dict),
-                            client_order_id=self._cache.client_order_id(order_vid),
-                            ts_init=ts_init,
-                        )
-                    )
-                except Exception as e:
-                    self._log.warning(f"Failed to parse fill {fill_dict.get('fill_id')}: {e}")
-
+                if report.trade_id.value not in seen and self._in_window(command, report.ts_event):
+                    seen.add(report.trade_id.value)
+                    reports.append(report)
         self._log.info(f"Generated {len(reports)} fill reports")
         return reports
 
@@ -1056,42 +1238,33 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         seen: set[str] = set()
 
         for market in self._markets_for(command.instrument_id):
-            try:
-                positions = await asyncio.to_thread(
-                    self._client.get_position_list, self._trd_env, self._acc_id, market,
-                )
-            except Exception as e:
-                self._log.warning(f"Failed to query market {market} positions: {e}")
-                continue
+            positions = await asyncio.to_thread(
+                self._client.get_position_list, self._trd_env, self._acc_id, market,
+            )
             for pos_dict in positions:
-                try:
-                    instrument = await self._ensure_instrument(pos_dict)
-                    report = parse_futu_position_to_report(pos_dict, self.account_id_str, instrument, ts_init)
-                    if command.instrument_id is not None and report.instrument_id != command.instrument_id:
-                        continue
-                    key = str(report.instrument_id)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    reports.append(report)
-                except Exception as e:
-                    self._log.warning(f"Failed to parse position {pos_dict.get('code')}: {e}")
-
+                iid = self._report_id(pos_dict, command.instrument_id)
+                if iid is None or str(iid) in seen:
+                    continue
+                instrument = await self._ensure_instrument(pos_dict, iid)
+                report = parse_futu_position_to_report(
+                    pos_dict, self.account_id_str, instrument, ts_init, instrument_id=iid,
+                )
+                seen.add(str(iid))
+                reports.append(report)
         self._log.info(f"Generated {len(reports)} position reports")
         return reports
 
-    async def _ensure_instrument(self, pos_dict: dict):
+    async def _ensure_instrument(self, pos_dict: dict, instrument_id: InstrumentId):
         """Load a position's instrument into the cache when missing (needed for reconciliation)."""
         qot_market = sec_market_to_qot_market(pos_dict.get("sec_market"))
         code = pos_dict["code"]
-        instrument_id = futu_security_to_instrument_id(qot_market, code)
         instrument = self._instrument_for(instrument_id)
         if instrument is not None:
             return instrument
         try:
             static_info = await asyncio.to_thread(self._client.get_static_info, [(qot_market, code)])
             for info in static_info or []:
-                inst = parse_futu_instrument(info, self._clock.timestamp_ns())
+                inst = parse_futu_instrument(info, self._clock.timestamp_ns(), requested_id=instrument_id)
                 if inst is not None:
                     self._cache.add_instrument(inst)
                     return inst

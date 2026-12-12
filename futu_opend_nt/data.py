@@ -16,9 +16,9 @@ from nautilus_trader.model.enums import BarAggregation, BookType
 from nautilus_trader.model.identifiers import ClientId, InstrumentId, Venue
 
 from futu_opend_nt.common import (
-    futu_security_to_instrument_id,
     instrument_id_to_futu_security,
     log_futu_notify,
+    security_ids,
 )
 from futu_opend_nt.config import FutuDataClientConfig
 from futu_opend_nt.connection import FutuConnectionManager
@@ -139,6 +139,11 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._last_emitted_bar_ts: dict[BarType, int] = {}
         self._book_sequence: dict[InstrumentId, int] = {}
 
+        self._acquired = False
+        self._restore_task: asyncio.Task | None = None
+        self._stream_generation = -1
+        self._active_streams: set[tuple[int, str, int]] = set()
+        self._stream_lock = asyncio.Lock()
         self._push_task: asyncio.Task | None = None
         self._bar_flush_task: asyncio.Task | None = None
         self._push_channel_id: int | None = None
@@ -152,29 +157,33 @@ class FutuLiveDataClient(LiveMarketDataClient):
     async def _connect(self) -> None:
         """Connect to Futu OpenD."""
         self._log.info("Connecting to Futu OpenD...")
+        if self._acquired:
+            return
         try:
             created = await self._conn.acquire()
+            self._acquired = True
             self._log.info("Connected to Futu OpenD" if created else "Reusing existing Futu OpenD connection")
-
-            if self._push_channel_id is None:
-                self._push_channel_id = await asyncio.to_thread(self._client.start_push, _DATA_PUSH_PROTOS)
-            self._restored_generation = self._conn.generation
 
             await self._instrument_provider.initialize()
             for instrument in self._instrument_provider.list_all():
                 self._handle_data(instrument)
 
+            if self._push_channel_id is None:
+                self._push_channel_id = await asyncio.to_thread(self._client.start_push, _DATA_PUSH_PROTOS)
+            await self._restore_subscriptions()
             self._push_task = self.create_task(self._run_push_loop())
             self._bar_flush_task = self.create_task(self._run_bar_flush_loop())
             self._log.info(f"Push loop started (channel_id={self._push_channel_id})")
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
+            if self._acquired:
+                await self._disconnect()
             self._log.error(f"Failed to connect to Futu OpenD: {e}")
             raise
 
     async def _disconnect(self) -> None:
         """Disconnect from Futu OpenD."""
         self._log.info("Disconnecting from Futu OpenD...")
-        for attr in ("_push_task", "_bar_flush_task"):
+        for attr in ("_push_task", "_bar_flush_task", "_restore_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
@@ -183,6 +192,10 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 except (asyncio.CancelledError, Exception):
                     pass
                 setattr(self, attr, None)
+        if not self._acquired:
+            return
+        self._acquired = False
+        self._restored_generation = -1
         try:
             await self._conn.release()
             self._log.info("Released Futu OpenD connection")
@@ -200,8 +213,10 @@ class FutuLiveDataClient(LiveMarketDataClient):
         try:
             while True:
                 try:
-                    if self._conn.generation != self._restored_generation:
-                        await self._restore_subscriptions()
+                    if self._conn.generation != self._restored_generation and (
+                        self._restore_task is None or self._restore_task.done()
+                    ):
+                        self._restore_task = self.create_task(self._retry_subscriptions())
                     msg = await self._poll_push()
                 except asyncio.CancelledError:
                     raise
@@ -251,29 +266,41 @@ class FutuLiveDataClient(LiveMarketDataClient):
         except Exception as e:
             self._log.error(f"Reconnection failed: {e}")
 
+    def _desired_streams(self) -> dict[tuple[int, str, int], InstrumentId]:
+        """One physical stream can feed multiple aliases and consumers."""
+        streams = {}
+
+        def add(iid: InstrumentId, sub_type: int) -> None:
+            streams[(*instrument_id_to_futu_security(iid), sub_type)] = iid
+
+        for iid in self._subscribed_quote_ticks:
+            add(iid, FUTU_SUB_TYPE_BASIC if iid in self._quote_fallback_basic else FUTU_SUB_TYPE_ORDER_BOOK)
+        for iid in self._subscribed_order_books:
+            add(iid, FUTU_SUB_TYPE_ORDER_BOOK)
+        for iid in self._subscribed_trade_ticks:
+            add(iid, FUTU_SUB_TYPE_TICKER)
+        for iid, kl_type in self._subscribed_bars:
+            add(iid, FUTU_KL_TYPE_TO_SUB_TYPE[kl_type])
+        return streams
+
+    async def _retry_subscriptions(self) -> None:
+        # Keep polling successful streams while failed ones back off.
+        while self._conn.is_connected and self._restored_generation != self._conn.generation:
+            await self._restore_subscriptions()
+            if self._restored_generation != self._conn.generation:
+                await asyncio.sleep(max(0.5, self._config.reconnect_interval))
+
     async def _restore_subscriptions(self) -> None:
-        """Re-subscribe every stream after a (possibly external) reconnect."""
         generation = self._conn.generation
-        self._log.info(f"Restoring subscriptions (connection generation {generation})")
-        books = (set(self._subscribed_quote_ticks) - self._quote_fallback_basic) | set(self._subscribed_order_books)
-        total = 0
-        for instrument_id in books:
-            if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_ORDER_BOOK, True):
-                total += 1
-        for instrument_id in list(self._quote_fallback_basic):
-            if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_BASIC, True):
-                total += 1
-        for instrument_id in list(self._subscribed_trade_ticks):
-            if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_TICKER, True):
-                total += 1
-        for (instrument_id, kl_type), _bar_type in list(self._subscribed_bars.items()):
-            sub_type = FUTU_KL_TYPE_TO_SUB_TYPE.get(kl_type)
-            if sub_type is not None and await self._futu_subscribe(instrument_id, sub_type, True):
-                total += 1
-        self._partial_bars.clear()
-        self._restored_generation = generation
-        if total:
-            self._log.info(f"Restored {total} subscriptions after reconnection")
+        if generation != self._stream_generation:
+            self._partial_bars.clear()
+        for key, iid in self._desired_streams().items():
+            if generation != self._conn.generation:
+                return
+            await self._futu_subscribe(iid, key[2], True, restoring=True)
+        if generation == self._conn.generation and self._desired_streams().keys() <= self._active_streams:
+            self._restored_generation = generation
+            self._log.info(f"Restored subscriptions for generation {generation}")
 
     # ------------------------------------------------------------------
     # Push handlers
@@ -288,15 +315,16 @@ class FutuLiveDataClient(LiveMarketDataClient):
             return
         ts_init = self._clock.timestamp_ns()
         for data in data_list:
-            instrument_id = futu_security_to_instrument_id(data["market"], data["code"])
-            if instrument_id not in self._quote_fallback_basic or instrument_id not in self._subscribed_quote_ticks:
-                continue
-            tick = parse_futu_quote_tick(data, instrument_id, ts_init, self._instrument_for(instrument_id))
-            self._handle_data(tick)
+            for instrument_id in security_ids(data["market"], data["code"]):
+                if instrument_id in self._quote_fallback_basic and instrument_id in self._subscribed_quote_ticks:
+                    self._handle_data(parse_futu_quote_tick(data, instrument_id, ts_init, self._instrument_for(instrument_id)))
 
     def _handle_push_ticker(self, data: dict) -> None:
         """Handle ticker push (proto 3011)."""
-        instrument_id = futu_security_to_instrument_id(data["market"], data["code"])
+        for iid in security_ids(data["market"], data["code"]):
+            self._publish_ticker(data, iid)
+
+    def _publish_ticker(self, data: dict, instrument_id: InstrumentId) -> None:
         if instrument_id not in self._subscribed_trade_ticks:
             return
         instrument = self._instrument_for(instrument_id)
@@ -308,7 +336,12 @@ class FutuLiveDataClient(LiveMarketDataClient):
 
     def _handle_push_order_book(self, data: dict) -> None:
         """Handle order book push (proto 3013): L2 deltas and/or level-1 quote tick."""
-        instrument_id = futu_security_to_instrument_id(data["market"], data["code"])
+        for iid in security_ids(data["market"], data["code"]):
+            self._publish_order_book(data, iid)
+
+    def _publish_order_book(self, data: dict, instrument_id: InstrumentId) -> None:
+        if instrument_id not in self._subscribed_quote_ticks and instrument_id not in self._subscribed_order_books:
+            return
         instrument = self._instrument_for(instrument_id)
         ts_init = self._clock.timestamp_ns()
 
@@ -334,7 +367,10 @@ class FutuLiveDataClient(LiveMarketDataClient):
         has closed); intermediate updates are emitted with ``is_revision``
         when ``handle_revised_bars`` is enabled.
         """
-        instrument_id = futu_security_to_instrument_id(data["market"], data["code"])
+        for iid in security_ids(data["market"], data["code"]):
+            self._publish_kl(data, iid)
+
+    def _publish_kl(self, data: dict, instrument_id: InstrumentId) -> None:
         kl_type = data["kl_type"]
         bar_type = self._subscribed_bars.get((instrument_id, kl_type))
         if bar_type is None:
@@ -389,15 +425,51 @@ class FutuLiveDataClient(LiveMarketDataClient):
     # Subscriptions
     # ------------------------------------------------------------------
 
-    async def _futu_subscribe(self, instrument_id: InstrumentId, sub_type: int, is_sub: bool) -> bool:
+    async def _futu_subscribe(
+        self, instrument_id: InstrumentId, sub_type: int, is_sub: bool, *, restoring: bool = False,
+    ) -> bool:
         market, code = instrument_id_to_futu_security(instrument_id)
-        try:
-            await asyncio.to_thread(self._client.subscribe, [(market, code)], [sub_type], is_sub)
+        key = (market, code, sub_type)
+        async with self._stream_lock:
+            generation = self._conn.generation
+            if self._stream_generation != generation:
+                self._active_streams.clear()
+                self._stream_generation = generation
+            if restoring and not self._wants_stream(market, code, sub_type):
+                return True  # unsubscribed while waiting
+            if not is_sub and self._wants_stream(market, code, sub_type):
+                return True  # still in use via another alias
+            if is_sub and key in self._active_streams:
+                return True
+            try:
+                await asyncio.to_thread(self._client.subscribe, [(market, code)], [sub_type], is_sub)
+            except Exception as e:
+                action = "subscribe" if is_sub else "unsubscribe"
+                self._log.error(f"Failed to {action} sub_type={sub_type} for {instrument_id}: {e}")
+                return False
+            if is_sub:
+                self._active_streams.add(key)
+            else:
+                self._active_streams.discard(key)
             return True
-        except Exception as e:
-            action = "subscribe" if is_sub else "unsubscribe"
-            self._log.error(f"Failed to {action} sub_type={sub_type} for {instrument_id}: {e}")
-            return False
+
+    def _wants_stream(self, market: int, code: str, sub_type: int) -> bool:
+        for iid in security_ids(market, code):
+            if sub_type == FUTU_SUB_TYPE_ORDER_BOOK:
+                if self._book_needed(iid):
+                    return True
+            elif sub_type == FUTU_SUB_TYPE_BASIC:
+                if iid in self._quote_fallback_basic:
+                    return True
+            elif sub_type == FUTU_SUB_TYPE_TICKER:
+                if iid in self._subscribed_trade_ticks:
+                    return True
+            elif any(
+                (iid, kl_type) in self._subscribed_bars
+                for kl_type, sub in FUTU_KL_TYPE_TO_SUB_TYPE.items() if sub == sub_type
+            ):
+                return True
+        return False
 
     def _book_needed(self, instrument_id: InstrumentId) -> bool:
         wants_book_quotes = (
@@ -409,7 +481,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         """Subscribe to quote tick updates (level-1 of the order book stream).
 
         When the order book stream cannot be subscribed (no depth quota for
-        the market), fall back to BasicQot and synthesise bid/ask from the
+        the market), optionally fall back to BasicQot and synthesise bid/ask from the
         last price and spread, with a warning.
         """
         instrument_id = getattr(command, "instrument_id", command)
@@ -417,6 +489,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._quote_fallback_basic.discard(instrument_id)
             self._subscribed_quote_ticks.add(instrument_id)
             self._log.info(f"Subscribed to quote ticks for {instrument_id}")
+            return
+        if not self._config.allow_synthetic_quotes:
+            self._log.warning(f"No order book for {instrument_id}; synthetic quotes disabled")
             return
         if await self._futu_subscribe(instrument_id, FUTU_SUB_TYPE_BASIC, True):
             self._quote_fallback_basic.add(instrument_id)
@@ -523,7 +598,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             if not static_info_list:
                 self._log.warning(f"No static info returned for {instrument_id}")
                 return
-            instrument = parse_futu_instrument(static_info_list[0], self._clock.timestamp_ns())
+            instrument = parse_futu_instrument(static_info_list[0], self._clock.timestamp_ns(), requested_id=instrument_id)
             if instrument is None:
                 self._log.warning(f"Failed to parse instrument for {instrument_id}")
                 return
@@ -549,7 +624,10 @@ class FutuLiveDataClient(LiveMarketDataClient):
             result = await asyncio.to_thread(self._client.get_security_snapshot, [(market, code)])
             ts_init = self._clock.timestamp_ns()
             instrument = self._instrument_for(instrument_id)
-            ticks = [parse_futu_quote_tick(data, instrument_id, ts_init, instrument) for data in result]
+            ticks = [
+                parse_futu_quote_tick(data, instrument_id, ts_init, instrument) for data in result
+                if (data.get("bid_price") and data.get("ask_price")) or self._config.allow_synthetic_quotes
+            ]
             self._handle_quote_ticks(instrument_id, ticks, request.id, request.start, request.end, request.params)
         except Exception as e:
             self._log.error(f"Failed to request quote ticks for {instrument_id}: {e}")

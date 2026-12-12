@@ -252,24 +252,18 @@ def demo_rust_client():
         client.disconnect()
         return
 
-    # 选择模拟盘账户（trd_env=0），优先支持港股（trd_market=1）
-    sim_acc = None
-    for acc in accounts:
-        markets = acc.get("trd_market_auth_list", [])
-        if acc["trd_env"] == 0 and 1 in markets:
-            sim_acc = acc
-            break
-    if not sim_acc:
-        for acc in accounts:
-            if acc["trd_env"] == 0:
-                sim_acc = acc
-                break
-    if not sim_acc:
-        print("  无模拟盘账户，跳过交易演示")
+    # 只允许唯一匹配的港股模拟账户。
+    matches = [
+        acc for acc in accounts
+        if acc["trd_env"] == 0 and acc.get("acc_status") in (None, 0)
+        and 1 in (acc.get("trd_market_auth_list") or [])
+    ]
+    if len(matches) != 1:
+        print("  无法唯一确定港股模拟账户，跳过交易演示")
         client.disconnect()
         return
 
-    acc_id = sim_acc["acc_id"]
+    acc_id = matches[0]["acc_id"]
     trd_env = 0       # 0=模拟盘（安全！）
     trd_market = 1    # 1=港股, 2=美股, 3=A股
 
@@ -289,7 +283,7 @@ def demo_rust_client():
     print(f"  已订阅账户 {acc_id} 的交易推送")
 
     # 查询资金 (TrdGetFunds, Proto 2101)
-    funds = client.get_funds(trd_env=trd_env, acc_id=acc_id, trd_market=trd_market)
+    funds = client.get_funds(trd_env=trd_env, acc_id=acc_id, trd_market=trd_market, currency=1)
     print(f"\n  === 资金 ===")
     print(f"  总资产:   {funds.get('total_assets')}")
     print(f"  现金:     {funds.get('cash')}")
@@ -321,18 +315,10 @@ def demo_rust_client():
         # order_status: 0=未提交, 1=等待提交, 2=正在提交, 3=提交失败,
         #   5=已提交, 10=部分成交, 11=全部成交, 14=部分撤单, 15=全部撤单
 
-    # 查询成交 (TrdGetOrderFillList, Proto 2211)
-    # 注意：模拟盘可能不支持成交查询
-    try:
-        fills = client.get_order_fill_list(
-            trd_env=trd_env, acc_id=acc_id, trd_market=trd_market,
-        )
-        print(f"\n  === 成交 ({len(fills)} 条) ===")
-        for fill in fills[:5]:
-            print(f"  fill_id={fill['fill_id']}, {fill['code']}: "
-                  f"side={fill['trd_side']}, qty={fill['qty']}, price={fill['price']}")
-    except Exception as e:
-        print(f"\n  === 成交: {e} ===")
+    # 模拟账户只能从订单查询累计成交量和均价。
+    for order in orders[:5]:
+        print(f"  order_id={order['order_id']}, fill_qty={order.get('fill_qty')}, "
+              f"fill_avg_price={order.get('fill_avg_price')}")
 
     # 下单 (TrdPlaceOrder, Proto 2202)
     # [注意] 以下使用模拟盘！请勿在真实盘中无确认地运行。
@@ -463,8 +449,8 @@ def demo_nautilus_config():
 
         # === 交易环境 ===
         trd_env=0,              # 0=模拟盘, 1=真实盘
-        acc_id=0,               # 账户 ID。0=自动选择第一个账户
-        trd_market=1,           # 交易市场: 1=港股, 2=美股, 3=A股, 4=港股期权
+        acc_id=0,               # 0=仅自动选择唯一匹配的账户
+        trd_market=1,           # 交易市场: 1=港股, 2=美股, 3=A股, 4=沪深港通
 
         # === 交易解锁 ===
         # 真实盘必须提供交易密码的 MD5 哈希

@@ -114,9 +114,15 @@ class TestParseFutuInstrument:
 
         assert hk_tick_size(0.1) == 0.001
         assert hk_tick_size(0.3) == 0.005
-        assert hk_tick_size(5.0) == 0.01
-        assert hk_tick_size(15.0) == 0.02
-        assert hk_tick_size(50.0) == 0.05
+        assert hk_tick_size(5.0) == 0.005
+        assert hk_tick_size(10.0) == 0.005
+        assert hk_tick_size(15.0) == 0.01
+        assert hk_tick_size(20.0) == 0.01
+        assert hk_tick_size(30.0) == 0.02
+        assert hk_tick_size(50.0) == 0.02
+        assert hk_tick_size(50.05) == 0.05
+        assert hk_tick_size(5.0, table="etp") == 0.002
+        assert hk_tick_size(15.0, table="structured") == 0.02
         assert hk_tick_size(150.0) == 0.1
         assert hk_tick_size(345.0) == 0.2
         assert hk_tick_size(750.0) == 0.5

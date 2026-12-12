@@ -12,7 +12,7 @@ from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.data.engine import DataEngine
 from nautilus_trader.model.data import Bar, BarSpecification, BarType, OrderBookDeltas, QuoteTick, TradeTick
 from nautilus_trader.model.enums import AggregationSource, BarAggregation, BookAction, BookType, PriceType, RecordFlag
-from nautilus_trader.model.identifiers import TraderId
+from nautilus_trader.model.identifiers import InstrumentId, TraderId
 
 from futu_opend_nt.config import FutuDataClientConfig
 from futu_opend_nt.constants import (
@@ -56,8 +56,8 @@ class Harness:
 
 
 @pytest.fixture
-def h():
-    harness = Harness()
+def h(request):
+    harness = Harness(**getattr(request, "param", {}))
     yield harness
     harness.loop.close()
 
@@ -117,6 +117,14 @@ class TestSubscriptions:
         assert h.rust.subscribe.call_count == 2
         assert h.rust.subscribe.call_args.args[2] is False
 
+    def test_no_synthetic_quotes_by_default(self, h):
+        h.rust.subscribe.side_effect = RuntimeError("no depth permission")
+        h.run(h.client._subscribe_quote_ticks(IID))
+        h.rust.subscribe.assert_called_once_with([(1, "00700")], [FUTU_SUB_TYPE_ORDER_BOOK], True)
+        assert not h.client._quote_fallback_basic
+        assert IID not in h.client._subscribed_quote_ticks
+
+    @pytest.mark.parametrize("h", [{"allow_synthetic_quotes": True}], indirect=True)
     def test_quote_ticks_fall_back_to_basic_qot_when_book_unavailable(self, h):
         calls = []
 
@@ -358,3 +366,59 @@ def test_format_futu_time_daily_and_intraday():
     assert _format_futu_time(dt, 1, intraday=False) == "2024-06-15"  # already next day in HK
     assert _format_futu_time(dt, 11, intraday=True) == "2024-06-14 19:30:00"  # New York (EDT)
     assert _format_futu_time(dt, 999, intraday=True) == "2024-06-14 23:30:00"  # unknown market -> UTC
+
+
+def test_provider_failure_releases_only_own_reference(h):
+    h.rust.is_connected.return_value = True
+    h.run(h.client._conn.acquire())
+    h.client._instrument_provider.initialize = AsyncMock(side_effect=RuntimeError("bad initialization"))
+    with pytest.raises(RuntimeError, match="bad initialization"):
+        h.run(h.client._connect())
+    h.run(h.client._disconnect())
+    assert h.client._conn.refcount == 1
+    h.rust.disconnect.assert_not_called()
+    h.run(h.client._conn.release())
+    h.rust.disconnect.assert_called_once()
+
+
+def test_failed_stream_retries_without_resubscribing_healthy_stream(h):
+    h.run(h.client._subscribe_quote_ticks(IID))
+    h.run(h.client._subscribe_trade_ticks(IID))
+    h.rust.connection_generation.return_value = 7
+    h.rust.subscribe.reset_mock()
+    h.rust.subscribe.side_effect = [None, RuntimeError("throttled"), None]
+    h.run(h.client._restore_subscriptions())
+    assert h.client._restored_generation != 7
+    h.run(h.client._restore_subscriptions())
+    assert h.client._restored_generation == 7
+    assert [c.args[1][0] for c in h.rust.subscribe.call_args_list] == [
+        FUTU_SUB_TYPE_ORDER_BOOK, FUTU_SUB_TYPE_TICKER, FUTU_SUB_TYPE_TICKER,
+    ]
+
+
+def test_us_aliases_share_subscription_and_keep_requested_id(h):
+    nasdaq = InstrumentId.from_str("AAPL.NASDAQ")
+    nyse = InstrumentId.from_str("AAPL.NYSE")
+    h.rust.get_static_info.return_value = [dict(market=11, code="AAPL", sec_type=3, lot_size=1)]
+    provider = h.client._instrument_provider
+    h.run(provider.load_ids_async([nasdaq, nyse]))
+    assert {i.id for i in provider.list_all()} == {nasdaq, nyse}
+    for iid in (nasdaq, nyse):
+        h.run(h.client._subscribe_quote_ticks(iid))
+    h.run(h.client._unsubscribe_quote_ticks(nyse))
+    h.rust.subscribe.assert_called_once_with([(11, "AAPL")], [FUTU_SUB_TYPE_ORDER_BOOK], True)
+    h.client._handle_push_order_book(dict(book_push(), market=11, code="AAPL"))
+    assert [tick.instrument_id for tick in h.data] == [nasdaq]
+    h.run(h.client._unsubscribe_quote_ticks(nasdaq))
+    assert h.rust.subscribe.call_args.args[2] is False
+
+
+def test_empty_snapshot_is_not_synthesized_by_default(h):
+    h.rust.get_security_snapshot.return_value = [
+        dict(cur_price=300, price_spread=0.20, volume=100000),
+        dict(cur_price=300, bid_price=299, ask_price=301, bid_vol=1, ask_vol=2),
+    ]
+    h.client._handle_quote_ticks = MagicMock()
+    h.run(h.client._request_quote_ticks(MagicMock(instrument_id=IID)))
+    ticks = h.client._handle_quote_ticks.call_args.args[1]
+    assert [(float(t.bid_price), float(t.ask_price)) for t in ticks] == [(299, 301)]

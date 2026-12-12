@@ -8,6 +8,8 @@ to the cached order, mimicking the execution engine) and a mocked Rust client.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -36,8 +38,10 @@ from futu_opend_nt.constants import (
     FUTU_MODIFY_ORDER_OP_CANCEL,
     FUTU_MODIFY_ORDER_OP_NORMAL,
     FUTU_ORDER_STATUS_CANCELLED_ALL,
+    FUTU_ORDER_STATUS_CANCELLED_PART,
     FUTU_ORDER_STATUS_FAILED,
     FUTU_ORDER_STATUS_FILLED_ALL,
+    FUTU_ORDER_STATUS_FILLED_PART,
     FUTU_ORDER_STATUS_SUBMIT_FAILED,
     FUTU_ORDER_STATUS_SUBMITTED,
     FUTU_ORDER_TYPE_NORMAL,
@@ -448,7 +452,7 @@ class TestOrderPush:
         h.cache.add_venue_order_id(order.client_order_id, VenueOrderId("555"))
         h.client._handle_push_order(h.order_push(status=FUTU_ORDER_STATUS_FILLED_ALL, fill_qty=100.0))
         assert len(h.events_of(OrderAccepted)) == 1
-        assert len(h.events_of(OrderFilled)) == 0  # fills only come from 2218
+        assert len(h.events_of(OrderFilled)) == 0  # cumulative average missing
 
 
 class TestFillPush:
@@ -596,8 +600,14 @@ class TestAccountRefresh:
         h.run(h.client._update_account_state())
         assert len(h.account_states) == 1  # no zero-balance state pushed on a transient failure
 
-    def test_initial_failure_registers_zero_balance(self, h):
+    def test_initial_failure_does_not_report_a_fabricated_balance(self, h):
         h.rust.get_funds.side_effect = RuntimeError("Get funds failed: timeout")
+        with pytest.raises(RuntimeError, match="confirmed balances"):
+            h.run(h.client._update_account_state(initial=True))
+        assert not h.account_states
+
+    def test_confirmed_zero_balance_is_reported(self, h):
+        h.rust.get_funds.return_value = {"cash": 0.0, "currency": 1}
         h.run(h.client._update_account_state(initial=True))
         assert len(h.account_states) == 1
         assert float(h.account_states[0].balances[0].total) == 0.0
@@ -645,3 +655,227 @@ class TestPushDefensive:
     def test_fill_missing_order_id(self, h):
         h.client._handle_push_fill({"trd_env": 0, "acc_id": ACC_ID, "fill": {"fill_id": 1}})
         assert h.events == []
+
+
+def _submit(h):
+    order = h.add_limit_order(submitted=False)
+    h.run(h.client._submit_order(SimpleNamespace(order=order)))
+    return order
+
+
+class TestOrderRecovery:
+    def test_simulated_cumulative_fills_use_incremental_notional(self, h):
+        order = _submit(h)
+        for qty, avg in [(40, 299.5), (40, 299.5), (10, 299.0), (100, 299.8), (100, 299.8)]:
+            status = FUTU_ORDER_STATUS_FILLED_ALL if qty == 100 else FUTU_ORDER_STATUS_FILLED_PART
+            h.client._handle_push_order(h.order_push(status=status, fill_qty=qty, fill_avg_price=avg))
+        fills = h.events_of(OrderFilled)
+        assert [(int(e.last_qty), float(e.last_px)) for e in fills] == [(40, 299.5), (60, 300.0)]
+        assert len({e.trade_id for e in fills}) == 2
+        assert order.status == OrderStatus.FILLED
+
+    def test_cancel_reports_final_partial_execution_first(self, h):
+        order = _submit(h)
+        h.client._handle_push_order(h.order_push(
+            status=FUTU_ORDER_STATUS_CANCELLED_PART, fill_qty=35, fill_avg_price=299.0,
+        ))
+        assert [type(e) for e in h.events] == [OrderSubmitted, OrderAccepted, OrderFilled, OrderCanceled]
+        assert int(order.filled_qty) == 35
+        assert order.status == OrderStatus.CANCELED
+
+    def test_live_order_totals_do_not_invent_fills(self, h):
+        h.client._trd_env = 1
+        order = _submit(h)
+        data = h.order_push(status=FUTU_ORDER_STATUS_FILLED_ALL, fill_qty=100, fill_avg_price=299.8)
+        h.client._handle_push_order(dict(data, trd_env=1))
+        assert order.status == OrderStatus.ACCEPTED
+        h.client._handle_push_fill(dict(h.fill_push(), trd_env=1))
+        assert [e.trade_id.value for e in h.events_of(OrderFilled)] == ["9001"]
+
+    @pytest.mark.parametrize("via_push", [True, False])
+    def test_live_fill_before_mapping_replayed_once(self, h, via_push):
+        h.client._trd_env = 1
+        data = dict(h.fill_push(), trd_env=1)
+        h.client._handle_push_fill(data)
+        h.client._handle_push_fill(data)
+        if via_push:
+            order = h.add_limit_order()
+            h.client._handle_push_order(dict(h.order_push(remark=order.client_order_id.value), trd_env=1))
+        else:
+            order = _submit(h)
+        h.client._handle_push_fill(data)
+        assert len(h.events_of(OrderFilled)) == 1
+        assert int(order.filled_qty) == 100
+
+    def test_invalid_fill_does_not_suppress_corrected_replay(self, h):
+        order = _submit(h)
+        h.client._handle_push_fill(h.fill_push(qty=0))
+        assert not h.events_of(OrderFilled)
+        h.client._handle_push_fill(h.fill_push())
+        assert order.status == OrderStatus.FILLED
+
+    def test_wrong_symbol_cannot_bind_matching_remark(self, h):
+        order = h.add_limit_order()
+        h.client._handle_push_order(h.order_push(remark=order.client_order_id.value, code="00941"))
+        assert h.cache.venue_order_id(order.client_order_id) is None
+        assert order.status == OrderStatus.SUBMITTED
+
+    def test_order_id_must_round_trip(self, h):
+        order = h.add_limit_order(client_order_id="A" * 65, submitted=False)
+        h.run(h.client._submit_order(SimpleNamespace(order=order)))
+        assert order.status == OrderStatus.REJECTED
+        h.rust.place_order.assert_not_called()
+
+    def test_live_timeout_recovers_execution_from_deal_list(self, h):
+        h.client._trd_env = 1
+        h.rust.place_order.side_effect = ConnectionError("lost reply")
+        h.rust.get_order_list.return_value = [h.order_push(
+            remark="O-1", status=FUTU_ORDER_STATUS_FILLED_ALL, fill_qty=100, fill_avg_price=299.8,
+        )["order"]]
+        h.rust.get_order_fill_list.return_value = [h.fill_push()["fill"], h.fill_push(order_id=999)["fill"]]
+        order = _submit(h)
+        h.client._handle_push_fill(dict(h.fill_push(), trd_env=1))
+        assert order.status == OrderStatus.FILLED
+        assert len(h.events_of(OrderFilled)) == 1
+        h.rust.place_order.assert_called_once()
+
+    def test_timeout_then_delayed_confirmation(self, h):
+        h.rust.place_order.side_effect = RuntimeError("Place order failed: request timed out")
+        h.rust.get_order_list.return_value = []
+        order = _submit(h)
+        assert order.status == OrderStatus.SUBMITTED
+        h.client._handle_push_order(h.order_push(remark=order.client_order_id.value))
+        h.run(h.client._submit_order(SimpleNamespace(order=order)))
+        assert order.status == OrderStatus.ACCEPTED
+        h.rust.place_order.assert_called_once()
+
+    @pytest.mark.parametrize("missing_id", [True, False])
+    def test_unknown_submission_resolved_by_query(self, h, missing_id):
+        if missing_id:
+            h.rust.place_order.return_value = {}
+        else:
+            h.rust.place_order.side_effect = ConnectionError("lost response")
+        h.rust.get_order_list.return_value = [h.order_push(remark="O-1")["order"]]
+        order = _submit(h)
+        assert order.status == OrderStatus.ACCEPTED
+        h.rust.place_order.assert_called_once()
+        h.rust.get_order_list.assert_called_once_with(0, ACC_ID, FUTU_TRD_MARKET_HK)
+
+
+def _account(**kwargs):
+    fields = dict(acc_id=ACC_ID, trd_env=0, acc_status=0, trd_market_auth_list=[1], acc_type=1)
+    fields.update(kwargs)
+    return fields
+
+
+class TestSessionSafety:
+    @pytest.mark.parametrize("accounts", [
+        [], [_account(trd_env=1)], [_account(acc_status=1)], [_account(trd_market_auth_list=[2])],
+        [_account(acc_id=321)], [_account(acc_type=2)],
+    ])
+    def test_bad_account_aborts_connect_without_leaking(self, h, accounts):
+        h.rust.get_acc_list.return_value = accounts
+        with pytest.raises(RuntimeError):
+            h.run(h.client._connect())
+        assert h.client._conn.refcount == 0
+        h.rust.sub_acc_push.assert_not_called()
+
+    def test_auto_selection_rejects_wrong_environment_and_ambiguity(self, h):
+        h.client._acc_id = 0
+        for accounts in [[_account(trd_env=1)], [_account(), _account(acc_id=222)]]:
+            h.rust.get_acc_list.return_value = accounts
+            with pytest.raises(RuntimeError):
+                h.run(h.client._discover_account())
+            assert h.client._acc_id == 0
+
+    def test_unauthorized_market_is_rejected_before_submit(self, h):
+        h.client._trd_market_auth_list = [1]
+        order = h.add_limit_order(instrument=US_INSTRUMENT, submitted=False)
+        h.run(h.client._submit_order(SimpleNamespace(order=order)))
+        h.rust.place_order.assert_not_called()
+        assert order.status == OrderStatus.REJECTED
+
+    def test_reconnect_requires_subscription_and_full_snapshot(self, h):
+        h.rust.connection_generation.return_value = 7
+        h.rust.get_acc_list.return_value = [_account()]
+        h.rust.get_funds.return_value = {"cash": 100.0}
+        h.rust.sub_acc_push.side_effect = [RuntimeError("unavailable"), None, None]
+        h.rust.get_order_list.return_value = []
+        h.rust.get_position_list.side_effect = [RuntimeError("offline"), []]
+        reports = []
+        h.msgbus.register(endpoint="ExecEngine.reconcile_execution_mass_status", handler=reports.append)
+        for _ in range(2):
+            with pytest.raises(RuntimeError):
+                h.run(h.client._restore_session())
+            assert h.client._restored_generation != 7
+            assert not reports
+            assert h.client._recovering
+        h.run(h.client._restore_session())
+        assert h.client._restored_generation == 7
+        assert not h.client._recovering
+        assert len(reports) == 1
+        h.rust.get_order_fill_list.assert_not_called()
+
+    def test_margin_currency_does_not_depend_on_cash_order(self):
+        h = Harness(account_type="MARGIN")
+        try:
+            h.client._trd_market = FUTU_TRD_MARKET_US
+            h.rust.get_funds.return_value = dict(
+                currency=2, initial_margin=120, maintenance_margin=60,
+                cash_info_list=[dict(currency=1, cash=10), dict(currency=2, cash=20)],
+            )
+            _, margins = h.run(h.client._get_account_balances())
+            assert margins[0].initial.currency == USD
+            assert margins[0].maintenance.currency == USD
+        finally:
+            h.loop.close()
+
+
+def test_report_filters_by_instrument_time_and_fill_status(h):
+    h.client._trd_env = 1
+    cmd = SimpleNamespace(
+        instrument_id=HK_INSTRUMENT.id, venue_order_id=None,
+        start=datetime.fromtimestamp(1718400001, UTC), end=datetime.fromtimestamp(1718400002, UTC),
+    )
+    h.rust.get_order_list.return_value = [
+        h.order_push(order_id=11, code="00941")["order"],
+        h.order_push(order_id=12, update_timestamp=1718400000.0)["order"],
+        h.order_push(order_id=13)["order"],
+    ]
+    h.rust.get_order_fill_list.return_value = [
+        dict(h.fill_push(fill_id=1)["fill"], code="00941"),
+        dict(h.fill_push(fill_id=2)["fill"], create_timestamp=1718400003.0),
+        h.fill_push(fill_id=3)["fill"],
+        dict(h.fill_push(fill_id=4)["fill"], status=1),
+    ]
+    orders = h.run(h.client.generate_order_status_reports(cmd))
+    fills = h.run(h.client.generate_fill_reports(cmd))
+    assert [r.venue_order_id.value for r in orders] == ["13"]
+    assert [r.trade_id.value for r in fills] == ["3"]
+
+
+def test_explicit_disconnect_cannot_trade_through_a_shared_data_connection(h):
+    h.run(h.client._disconnect())
+    order = _submit(h)
+    assert order.status == OrderStatus.REJECTED
+    h.rust.place_order.assert_not_called()
+
+
+def test_account_refresh_failure_during_connect_releases_connection(h):
+    h.rust.get_acc_list.return_value = [_account()]
+    h.rust.get_funds.return_value = {}
+    with pytest.raises(RuntimeError, match="confirmed balances"):
+        h.run(h.client._connect())
+    assert h.client._conn.refcount == 0
+    assert not h.account_states
+    h.rust.disconnect.assert_called_once()
+
+
+def test_reconciliation_preserves_explicit_nasdaq_alias(h):
+    from nautilus_trader.model.identifiers import InstrumentId
+
+    iid = InstrumentId.from_str("AAPL.NASDAQ")
+    cmd = SimpleNamespace(instrument_id=iid, venue_order_id=None)
+    h.rust.get_order_list.return_value = [h.order_push(code="AAPL", sec_market=2)["order"]]
+    reports = h.run(h.client.generate_order_status_reports(cmd))
+    assert [r.instrument_id for r in reports] == [iid]
