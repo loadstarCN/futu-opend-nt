@@ -190,8 +190,8 @@ impl PyFutuClient {
             port,
             client_id: client_id.to_string(),
             client_ver,
+            enable_encryption: rsa_key_path.is_some(),
             rsa_key_path: rsa_key_path.map(std::path::PathBuf::from),
-            enable_encryption: false,
             request_timeout_secs,
             ..Default::default()
         };
@@ -205,6 +205,12 @@ impl PyFutuClient {
 
             if let Some(existing) = self.client.lock().as_ref() {
                 if existing.is_connected() {
+                    let active = existing.connection().config();
+                    if active.host != config.host || active.port != config.port
+                        || active.rsa_key_path != config.rsa_key_path
+                    {
+                        return Err("Active OpenD connection uses a different endpoint or key".to_string());
+                    }
                     return Ok(());
                 }
             }

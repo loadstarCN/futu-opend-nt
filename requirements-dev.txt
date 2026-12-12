@@ -1,5 +1,6 @@
 maturin>=1.0,<2.0
+pycryptodome>=3.20
 pytest>=7.0
-nautilus_trader>=1.222
+nautilus_trader>=1.222,<2
 ruff>=0.5
 mypy>=1.10

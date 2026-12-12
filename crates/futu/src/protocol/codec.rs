@@ -1,6 +1,8 @@
-use bytes::BytesMut;
+use std::sync::Arc;
+use bytes::{Buf, BytesMut};
 use tokio_util::codec::{Decoder, Encoder};
 
+use super::encryption::{AesCbcCipher, EncryptionError, RsaCipher};
 use super::header::{HeaderError, PacketHeader, HEADER_SIZE};
 
 /// A framed message consisting of header + body.
@@ -14,7 +16,7 @@ pub struct FutuMessage {
 /// Maximum allowed body size (100 MB) to prevent OOM from malicious/corrupted data.
 const MAX_BODY_SIZE: u32 = 100_000_000;
 
-/// Tokio codec for the Futu OpenD binary protocol.
+/// Plaintext codec retained for callers using unencrypted OpenD frames.
 pub struct FutuCodec;
 
 impl Decoder for FutuCodec {
@@ -22,48 +24,59 @@ impl Decoder for FutuCodec {
     type Error = CodecError;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
-        // Need at least header size
+        FrameCodec::Plain.decode(src)
+    }
+}
+
+impl Encoder<FutuMessage> for FutuCodec {
+    type Error = CodecError;
+
+    fn encode(&mut self, item: FutuMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
+        FrameCodec::Plain.encode(item, dst)
+    }
+}
+
+/// OpenD hashes the plaintext protobuf, but counts the bytes transmitted on
+/// the wire. Encryption and checksum verification must be in the same layer.
+#[derive(Clone)]
+pub(crate) enum FrameCodec {
+    Plain,
+    Handshake(Arc<RsaCipher>),
+    Aes(AesCbcCipher),
+}
+
+impl Decoder for FrameCodec {
+    type Item = FutuMessage;
+    type Error = CodecError;
+
+    fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         if src.len() < HEADER_SIZE {
             return Ok(None);
         }
 
-        // Peek at the header to get body length without consuming
-        let body_len = {
-            let mut peek = src.clone();
-            match PacketHeader::decode(&mut peek) {
-                Ok(header) => {
-                    if header.body_len > MAX_BODY_SIZE {
-                        return Err(CodecError::BodyTooLarge(header.body_len));
-                    }
-                    header.body_len as usize
-                }
-                Err(HeaderError::InsufficientData) => return Ok(None),
-                Err(e) => return Err(CodecError::Header(e)),
-            }
-        };
-
-        // Check if we have the full packet
-        let total_len = HEADER_SIZE + body_len;
+        let header = PacketHeader::decode(&mut BytesMut::from(&src[..HEADER_SIZE]))?;
+        if header.body_len > MAX_BODY_SIZE {
+            return Err(CodecError::BodyTooLarge(header.body_len));
+        }
+        let total_len = HEADER_SIZE + header.body_len as usize;
         if src.len() < total_len {
-            // Reserve space for the rest of the packet
             src.reserve(total_len - src.len());
             return Ok(None);
         }
 
-        // Now consume the header
-        let header = PacketHeader::decode(src).map_err(CodecError::Header)?;
-
-        // Extract body
-        let body = src.split_to(body_len).to_vec();
-
-        // Verify body SHA1 checksum
+        src.advance(HEADER_SIZE);
+        let wire = src.split_to(header.body_len as usize);
+        let body = match self {
+            Self::Plain => wire.to_vec(),
+            Self::Handshake(rsa) => rsa.decrypt(&wire)?,
+            Self::Aes(aes) => aes.decrypt(&wire)?,
+        };
         if !header.verify_body(&body) {
             return Err(CodecError::ChecksumMismatch {
                 proto_id: header.proto_id,
                 serial_no: header.serial_no,
             });
         }
-
         Ok(Some(FutuMessage {
             proto_id: header.proto_id,
             serial_no: header.serial_no,
@@ -72,20 +85,31 @@ impl Decoder for FutuCodec {
     }
 }
 
-impl Encoder<FutuMessage> for FutuCodec {
+impl Encoder<FutuMessage> for FrameCodec {
     type Error = CodecError;
 
     fn encode(&mut self, item: FutuMessage, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        let header = PacketHeader::new(item.proto_id, item.serial_no, &item.body);
-        dst.reserve(HEADER_SIZE + item.body.len());
+        let mut header = PacketHeader::new(item.proto_id, item.serial_no, &item.body);
+        let wire = match self {
+            Self::Plain => item.body,
+            Self::Handshake(rsa) => rsa.encrypt(&item.body)?,
+            Self::Aes(aes) => aes.encrypt(&item.body),
+        };
+        if wire.len() > MAX_BODY_SIZE as usize {
+            return Err(CodecError::BodyTooLarge(u32::try_from(wire.len()).unwrap_or(u32::MAX)));
+        }
+        header.body_len = wire.len() as u32;
+        dst.reserve(HEADER_SIZE + wire.len());
         header.encode(dst);
-        dst.extend_from_slice(&item.body);
+        dst.extend_from_slice(&wire);
         Ok(())
     }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
+    #[error("OpenD encryption error: {0}")]
+    Encryption(#[from] EncryptionError),
     #[error("header error: {0}")]
     Header(#[from] HeaderError),
     #[error("IO error: {0}")]

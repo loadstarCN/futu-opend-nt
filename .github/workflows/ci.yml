@@ -44,6 +44,8 @@ jobs:
         python-version: ["3.12", "3.13", "3.14"]
         nautilus: [">=1.222,<2"]
         include:
+          - python-version: "3.12"
+            nautilus: "==1.222.0"
           - python-version: "3.13"
             nautilus: "==1.222.0"
     steps:
@@ -56,7 +58,7 @@ jobs:
       - run: |
           python -m venv .venv
           source .venv/bin/activate
-          pip install maturin pytest 'nautilus_trader${{ matrix.nautilus }}'
+          pip install maturin pytest 'pycryptodome>=3.20' 'nautilus_trader${{ matrix.nautilus }}'
           maturin develop
           pytest tests/python -v
           futu-opend-nt doctor --help

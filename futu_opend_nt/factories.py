@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
@@ -15,12 +17,13 @@ from futu_opend_nt.data import FutuLiveDataClient
 from futu_opend_nt.execution import FutuLiveExecutionClient
 from futu_opend_nt.providers import FutuInstrumentProvider
 
-# Module-level cache for shared PyFutuClient instances, keyed by (host, port).
-# Data + Exec clients connecting to the same OpenD share one TCP connection.
+# Preserve the endpoint-only cache for users of the legacy helper.
 _shared_clients: dict[tuple[str, int], Any] = {}
 
-# Module-level connection managers (one per shared client).
-_shared_managers: dict[tuple[str, int], FutuConnectionManager] = {}
+# A node owns its connection. Do not retain a retired node's push channels or
+# share asyncio locks, encryption settings or request timeouts across nodes.
+_ManagerKey = tuple[asyncio.AbstractEventLoop, str, int, str, int, str | None, float]
+_shared_managers: WeakValueDictionary[_ManagerKey, FutuConnectionManager] = WeakValueDictionary()
 
 # Kept for backwards compatibility with callers that used the raw lock.
 _shared_locks: dict[tuple[str, int], asyncio.Lock] = {}
@@ -44,25 +47,29 @@ def _get_shared_lock(host: str, port: int) -> asyncio.Lock:
     return _shared_locks[key]
 
 
-def _get_shared_manager(config: FutuDataClientConfig | FutuExecClientConfig) -> FutuConnectionManager:
-    """Get or create the connection manager for the config's host:port."""
-    key = (config.host, config.port)
+def _get_shared_manager(
+    config: FutuDataClientConfig | FutuExecClientConfig,
+    loop: asyncio.AbstractEventLoop,
+) -> FutuConnectionManager:
+    """Only identical transport configurations on the same loop share a connection."""
+    key_path = str(Path(config.rsa_key_path).resolve()) if config.rsa_key_path is not None else None
+    key = (loop, config.host, config.port, config.client_id, config.client_ver, key_path, config.request_timeout)
     manager = _shared_managers.get(key)
     if manager is None:
         try:
-            client = _get_shared_client(config.host, config.port)
+            from futu_opend_nt._rust import PyFutuClient
         except ImportError:
             raise ImportError(
                 "Failed to import futu_opend_nt._rust. "
                 "Make sure the Rust extension is built with 'maturin develop'."
             )
         manager = FutuConnectionManager(
-            client=client,
+            client=PyFutuClient(),
             host=config.host,
             port=config.port,
             client_id=config.client_id,
             client_ver=config.client_ver,
-            rsa_key_path=config.rsa_key_path,
+            rsa_key_path=key_path,
             request_timeout=config.request_timeout,
         )
         _shared_managers[key] = manager
@@ -82,7 +89,7 @@ class FutuLiveDataClientFactory(LiveDataClientFactory):
         clock: LiveClock,
     ) -> FutuLiveDataClient:
         """Create a new Futu live data client."""
-        manager = _get_shared_manager(config)
+        manager = _get_shared_manager(config, loop)
 
         provider = FutuInstrumentProvider(
             client=manager.client,
@@ -114,7 +121,7 @@ class FutuLiveExecClientFactory(LiveExecClientFactory):
         clock: LiveClock,
     ) -> FutuLiveExecutionClient:
         """Create a new Futu live execution client."""
-        manager = _get_shared_manager(config)
+        manager = _get_shared_manager(config, loop)
 
         provider = FutuInstrumentProvider(
             client=manager.client,

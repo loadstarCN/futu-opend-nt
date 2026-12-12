@@ -275,7 +275,7 @@ self.subscribe_option_chain(series, strike_range=strikes)
 
 | 配置项 | 说明 |
 |--------|------|
-| `rsa_key_path` | 与 OpenD 共用的 RSA 私钥（PEM），设置后握手 RSA 加密、后续 AES 加密 |
+| `rsa_key_path` | 与 OpenD 共用的 RSA 私钥（PEM）。配置后要求 RSA 握手和 AES-CBC 加密，协商失败时断开连接 |
 | `request_timeout` | TCP 连接、握手及单个请求各自等待的秒数，默认 15 |
 | `reconnect` / `reconnect_interval` | 断线自动重连及间隔 |
 | `handle_revised_bars` | 为 True 时把未完成 K 线的每次更新以 `is_revision=True` 推送 |
@@ -289,6 +289,8 @@ self.subscribe_option_chain(series, strike_range=strikes)
 品种加载：`InstrumentProviderConfig(load_all=True, filters={...})` 支持
 `{"venues": ["HKEX"]}`、`{"markets": [1, 11]}`、`{"plates": [(1, "HK.BK1001")]}`、
 `{"option_chains": [{"instrument_id": "00700.HKEX", "begin": "2026-10-01", "end": "2026-12-31"}]}`。
+
+当前源码在同一事件循环中复用连接。行情和交易配置的主机、端口、客户端 ID、版本、密钥路径和超时均相同时共享一条连接。不同配置会分别建连。使用 [OpenD 加密通信](https://openapi.futunn.com/futu-api-doc/ftapi/protocol.html) 时，请在两个配置中都指定相同的 `rsa_key_path`。不指定密钥时沿用明文模式。
 
 ## 订单与账户恢复
 

@@ -68,6 +68,10 @@ class FutuConnectionManager:
         except Exception:
             return 0
 
+    def _check_encryption(self) -> None:
+        if self.rsa_key_path is not None and self.client.is_encrypted() is not True:
+            raise ConnectionError("OpenD encryption was requested but not established")
+
     def _connect_blocking(self) -> None:
         kwargs: dict[str, Any] = {}
         # Older/mocked clients may not accept the optional keyword arguments.
@@ -77,13 +81,23 @@ class FutuConnectionManager:
             kwargs["request_timeout_secs"] = max(1, int(round(self.request_timeout)))
         try:
             self.client.connect(self.host, self.port, self.client_id, self.client_ver, **kwargs)
-        except TypeError:
+        except TypeError as exc:
+            # Legacy clients without optional timeout support may be retried
+            # only if the caller requested a plaintext connection.
+            if self.rsa_key_path is not None or "unexpected keyword" not in str(exc):
+                raise
             self.client.connect(self.host, self.port, self.client_id, self.client_ver)
+        try:
+            self._check_encryption()
+        except Exception:
+            self.client.disconnect()
+            raise
 
     async def ensure_connected(self) -> bool:
         """Connect if the link is down.  Returns True when a new connection was made."""
         async with self._lock:
             if self.is_connected:
+                self._check_encryption()
                 return False
             await asyncio.to_thread(self._connect_blocking)
             return True
@@ -96,6 +110,7 @@ class FutuConnectionManager:
         """
         async with self._lock:
             if self.is_connected:
+                self._check_encryption()
                 self._refcount += 1
                 return False
             await asyncio.to_thread(self._connect_blocking)

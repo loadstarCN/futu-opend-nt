@@ -375,12 +375,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rsa_key_with_plaintext_opend_stays_plaintext() {
+    async fn test_requested_encryption_never_falls_back_to_plaintext() {
         use rsa::pkcs1::EncodeRsaPrivateKey;
 
-        // Client has an RSA key but the (fake) OpenD has none: the handshake
-        // response is plaintext, so AES must NOT be enabled and later requests
-        // must still work.
+        // This fake gateway understands only plaintext frames.
         let mut rng = rand::thread_rng();
         let private = rsa::RsaPrivateKey::new(&mut rng, 1024).expect("keygen");
         let pem = private.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).unwrap();
@@ -396,13 +394,11 @@ mod tests {
             ..Default::default()
         };
         let mut client = FutuClient::connect(config).await.expect("tcp connect");
-        let init = client.init().await.expect("init falls back to plaintext").clone();
+        let result = client.init().await;
         let _ = std::fs::remove_file(&key_path);
-
-        assert!(!init.encrypted);
+        assert!(result.is_err());
+        assert!(client.init_response().is_none());
         assert!(!client.connection().is_encrypted().await);
-        let resp = client.request(3001, &[]).await.expect("plaintext request after fallback");
-        assert_eq!(resp.proto_id, 3001);
     }
 
     #[tokio::test]

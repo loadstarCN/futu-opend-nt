@@ -1,13 +1,11 @@
 use prost::Message;
 use crate::client::connection::{FutuConnection, ConnectionError};
-use crate::protocol::encryption::RsaCipher;
+use crate::protocol::codec::FrameCodec;
+use crate::protocol::encryption::{AesCbcCipher, RsaCipher};
+use crate::generated::common::PacketEncAlgo;
 
 /// ProtoID for InitConnect
 pub(super) const PROTO_ID_INIT_CONNECT: u32 = 1001;
-
-/// `Common.PacketEncAlgo` values.
-const PACKET_ENC_ALGO_FTAES_ECB: i32 = 0;
-const PACKET_ENC_ALGO_NONE: i32 = -1;
 
 /// InitConnect response data
 #[derive(Debug, Clone)]
@@ -28,12 +26,12 @@ fn load_rsa(conn: &FutuConnection) -> Result<Option<RsaCipher>, InitError> {
         Some(path) => {
             let cipher = RsaCipher::from_pem_file(path)
                 .map_err(|e| InitError::Encryption(e.to_string()))?;
-            tracing::info!("Loaded RSA key ({} bytes) from {}", cipher.key_size(), path.display());
+            tracing::info!("Loaded OpenD RSA key ({} bytes)", cipher.key_size());
             Ok(Some(cipher))
         }
         None => {
             if config.enable_encryption {
-                tracing::warn!("enable_encryption=true but no rsa_key_path configured; connecting in plaintext");
+                return Err(InitError::Encryption("Missing OpenD RSA key path".into()));
             }
             Ok(None)
         }
@@ -44,7 +42,7 @@ fn load_rsa(conn: &FutuConnection) -> Result<Option<RsaCipher>, InitError> {
 ///
 /// When an RSA private key is configured the request body is RSA-encrypted,
 /// the response body is RSA-decrypted, and the returned `connAESKey` is
-/// installed as the AES-ECB cipher for every subsequent packet.  This is the
+/// installed as the AES-CBC cipher for every subsequent packet.  This is the
 /// same scheme the official `futu-api` client uses.
 pub async fn init_connect(conn: &FutuConnection) -> Result<InitConnectResponse, InitError> {
     let rsa = load_rsa(conn)?;
@@ -54,7 +52,7 @@ pub async fn init_connect(conn: &FutuConnection) -> Result<InitConnectResponse, 
         client_ver: conn.config().client_ver,
         client_id: conn.config().client_id.clone(),
         recv_notify: Some(true),
-        packet_enc_algo: Some(if want_encryption { PACKET_ENC_ALGO_FTAES_ECB } else { PACKET_ENC_ALGO_NONE }),
+        packet_enc_algo: Some(if want_encryption { PacketEncAlgo::AesCbc } else { PacketEncAlgo::None } as i32),
         push_proto_fmt: Some(0), // Protobuf
         programming_language: Some("Rust".to_string()),
     };
@@ -62,46 +60,19 @@ pub async fn init_connect(conn: &FutuConnection) -> Result<InitConnectResponse, 
     let request = crate::generated::init_connect::Request { c2s };
     let body = request.encode_to_vec();
 
-    let serial_no = conn.next_serial();
-    match &rsa {
-        Some(cipher) => {
-            let encrypted = cipher.encrypt(&body).map_err(|e| InitError::Encryption(e.to_string()))?;
-            conn.send_raw(PROTO_ID_INIT_CONNECT, encrypted, serial_no, true).await
-                .map_err(InitError::Connection)?;
-        }
-        None => {
-            conn.send_raw(PROTO_ID_INIT_CONNECT, body, serial_no, false).await
-                .map_err(InitError::Connection)?;
-        }
+    if let Some(cipher) = rsa {
+        conn.set_codec(FrameCodec::Handshake(std::sync::Arc::new(cipher))).await;
     }
-
-    // Receive response (the AES cipher is not installed yet, so this is the raw body)
-    let msg = conn.recv().await.map_err(InitError::Connection)?;
+    let serial_no = conn.send(PROTO_ID_INIT_CONNECT, &body).await?;
+    let msg = conn.recv().await?;
     if msg.proto_id != PROTO_ID_INIT_CONNECT {
         return Err(InitError::UnexpectedProto(msg.proto_id));
     }
+    if msg.serial_no != serial_no {
+        return Err(InitError::Decode("InitConnect serial number mismatch".into()));
+    }
 
-    // `rsa_ok` records whether OpenD actually took part in the RSA handshake.
-    // Only then will it AES-encrypt the rest of the session, so AES must not
-    // be enabled after a plaintext fallback (OpenD without RSA configured).
-    let mut rsa_ok = false;
-    let body = match &rsa {
-        Some(cipher) => match cipher.decrypt(&msg.body) {
-            Ok(plain) => {
-                rsa_ok = true;
-                plain
-            }
-            Err(e) => {
-                // OpenD without RSA configured answers in plaintext; fall back
-                // gracefully rather than failing the whole connection.
-                tracing::warn!("InitConnect response is not RSA-encrypted ({e}); falling back to plaintext");
-                msg.body.clone()
-            }
-        },
-        None => msg.body.clone(),
-    };
-
-    let response = crate::generated::init_connect::Response::decode(body.as_slice())
+    let response = crate::generated::init_connect::Response::decode(msg.body.as_slice())
         .map_err(|e| InitError::Decode(e.to_string()))?;
 
     if response.ret_type != 0 {
@@ -113,29 +84,21 @@ pub async fn init_connect(conn: &FutuConnection) -> Result<InitConnectResponse, 
 
     let s2c = response.s2c.ok_or(InitError::MissingS2C)?;
 
-    let mut result = InitConnectResponse {
+    if want_encryption {
+        let cipher = AesCbcCipher::new(
+            s2c.conn_aes_key.as_bytes(),
+            s2c.aes_cb_civ.as_deref().unwrap_or_default().as_bytes(),
+        ).map_err(|e| InitError::Encryption(e.to_string()))?;
+        conn.set_codec(FrameCodec::Aes(cipher)).await;
+    }
+    let result = InitConnectResponse {
         server_ver: s2c.server_ver,
         login_user_id: s2c.login_user_id,
         conn_id: s2c.conn_id,
-        conn_aes_key: s2c.conn_aes_key.clone(),
+        conn_aes_key: s2c.conn_aes_key,
         keep_alive_interval: s2c.keep_alive_interval,
-        encrypted: false,
+        encrypted: want_encryption,
     };
-
-    // Install AES only when the RSA handshake really happened and OpenD
-    // handed us a 16-byte key.
-    let key_bytes = result.conn_aes_key.as_bytes();
-    if rsa_ok && key_bytes.len() == 16 {
-        let mut key = [0u8; 16];
-        key.copy_from_slice(key_bytes);
-        conn.set_cipher(&key).await;
-        result.encrypted = true;
-        tracing::info!("AES-ECB encryption enabled");
-    } else if rsa_ok {
-        tracing::warn!("Encryption requested but connAESKey is {} bytes (expected 16); continuing in plaintext", key_bytes.len());
-    } else if want_encryption {
-        tracing::warn!("RSA key configured but OpenD did not encrypt the handshake; session stays in plaintext");
-    }
 
     // Store connection ID
     conn.set_conn_id(result.conn_id).await;
@@ -200,8 +163,8 @@ mod tests {
     #[test]
     fn test_proto_id_constant() {
         assert_eq!(PROTO_ID_INIT_CONNECT, 1001);
-        assert_eq!(PACKET_ENC_ALGO_FTAES_ECB, 0);
-        assert_eq!(PACKET_ENC_ALGO_NONE, -1);
+        assert_eq!(PacketEncAlgo::AesCbc as i32, 2);
+        assert_eq!(PacketEncAlgo::None as i32, -1);
     }
 
     #[test]

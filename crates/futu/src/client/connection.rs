@@ -8,11 +8,11 @@ use futures::stream::StreamExt;
 use futures::sink::SinkExt;
 
 use crate::config::FutuConfig;
-use crate::protocol::{FutuCodec, FutuMessage};
-use crate::protocol::encryption::AesEcbCipher;
+use crate::protocol::FutuMessage;
+use crate::protocol::codec::FrameCodec;
 
-type Writer = FramedWrite<OwnedWriteHalf, FutuCodec>;
-type Reader = FramedRead<OwnedReadHalf, FutuCodec>;
+type Writer = FramedWrite<OwnedWriteHalf, FrameCodec>;
+type Reader = FramedRead<OwnedReadHalf, FrameCodec>;
 
 fn now_millis() -> u64 {
     SystemTime::now()
@@ -28,7 +28,6 @@ pub struct FutuConnection {
     writer: Mutex<Writer>,
     reader: Mutex<Reader>,
     serial_counter: AtomicU32,
-    cipher: Mutex<Option<AesEcbCipher>>,
     conn_id: Mutex<u64>,
     /// Unix time (ms) of the last frame received from OpenD.  Used by the
     /// keepalive loop to detect half-open connections where sends still
@@ -45,15 +44,14 @@ impl FutuConnection {
         stream.set_nodelay(true)?;
         // Split TCP stream into independent read/write halves (no shared lock)
         let (read_half, write_half) = stream.into_split();
-        let reader = FramedRead::new(read_half, FutuCodec);
-        let writer = FramedWrite::new(write_half, FutuCodec);
+        let reader = FramedRead::new(read_half, FrameCodec::Plain);
+        let writer = FramedWrite::new(write_half, FrameCodec::Plain);
 
         Ok(Self {
             config,
             writer: Mutex::new(writer),
             reader: Mutex::new(reader),
             serial_counter: AtomicU32::new(1),
-            cipher: Mutex::new(None),
             conn_id: Mutex::new(0),
             last_recv_ms: AtomicU64::new(now_millis()),
         })
@@ -73,29 +71,8 @@ impl FutuConnection {
 
     /// Send a message with a specific serial number (with optional encryption).
     pub async fn send_with_serial(&self, proto_id: u32, body: &[u8], serial_no: u32) -> Result<(), ConnectionError> {
-        let cipher = self.cipher.lock().await;
-        let encrypted = cipher.is_some();
-        let body_to_send = if let Some(ref aes) = *cipher {
-            aes.encrypt(body)
-        } else {
-            body.to_vec()
-        };
-        drop(cipher);
-
-        self.send_raw(proto_id, body_to_send, serial_no, encrypted).await
-    }
-
-    /// Send a message body exactly as given (no AES).  Used for the RSA-encrypted
-    /// `InitConnect` handshake, which happens before the AES key is known.
-    pub async fn send_raw(&self, proto_id: u32, body: Vec<u8>, serial_no: u32, encrypted: bool) -> Result<(), ConnectionError> {
-        tracing::debug!("SEND proto_id={}, serial_no={}, body_len={}, encrypted={}", proto_id, serial_no, body.len(), encrypted);
-
-        let msg = FutuMessage {
-            proto_id,
-            serial_no,
-            body,
-        };
-
+        tracing::debug!("SEND proto_id={}, serial_no={}, body_len={}", proto_id, serial_no, body.len());
+        let msg = FutuMessage { proto_id, serial_no, body: body.to_vec() };
         let mut writer = self.writer.lock().await;
         writer.send(msg).await.map_err(|e| ConnectionError::Send(e.to_string()))?;
         Ok(())
@@ -105,25 +82,9 @@ impl FutuConnection {
     pub async fn recv(&self) -> Result<FutuMessage, ConnectionError> {
         let mut reader = self.reader.lock().await;
         match reader.next().await {
-            Some(Ok(mut msg)) => {
+            Some(Ok(msg)) => {
                 tracing::debug!("RECV proto_id={}, serial_no={}, body_len={}", msg.proto_id, msg.serial_no, msg.body.len());
-                drop(reader); // Release reader lock before acquiring cipher lock
                 self.last_recv_ms.store(now_millis(), Ordering::Relaxed);
-                let mut cipher = self.cipher.lock().await;
-                if let Some(ref aes) = *cipher {
-                    if !msg.body.is_empty() {
-                        if msg.body.len().is_multiple_of(16) {
-                            msg.body = aes.decrypt(&msg.body)
-                                .map_err(|e| ConnectionError::Decryption(e.to_string()))?;
-                        } else {
-                            // Body length is not a multiple of 16 — server is NOT encrypting.
-                            // This happens when FutuOpenD has no RSA keys configured.
-                            // Disable encryption for all subsequent communication.
-                            tracing::warn!("Server response not encrypted (body_len={}), disabling cipher", msg.body.len());
-                            *cipher = None;
-                        }
-                    }
-                }
                 Ok(msg)
             }
             Some(Err(e)) => {
@@ -142,15 +103,14 @@ impl FutuConnection {
         now_millis().saturating_sub(self.last_recv_ms.load(Ordering::Relaxed))
     }
 
-    /// Set the AES encryption key (after InitConnect).
-    pub async fn set_cipher(&self, key: &[u8; 16]) {
-        let mut cipher = self.cipher.lock().await;
-        *cipher = Some(AesEcbCipher::new(key));
+    /// Only performed by InitConnect, before starting keepalive and receive tasks.
+    pub(super) async fn set_codec(&self, codec: FrameCodec) {
+        *self.reader.lock().await.decoder_mut() = codec.clone();
+        *self.writer.lock().await.encoder_mut() = codec;
     }
 
-    /// Whether AES encryption is currently active.
     pub async fn is_encrypted(&self) -> bool {
-        self.cipher.lock().await.is_some()
+        matches!(self.writer.lock().await.encoder(), FrameCodec::Aes(_))
     }
 
     /// Set the connection ID.

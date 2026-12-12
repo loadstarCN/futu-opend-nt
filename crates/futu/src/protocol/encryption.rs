@@ -1,12 +1,39 @@
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes128;
+use cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Encrypt, RsaPrivateKey, RsaPublicKey};
 
-/// AES-128-ECB encryption (used after InitConnect key exchange).
-/// Futu uses standard AES-ECB with PKCS7 padding.
+/// OpenD's PacketEncAlgo_AES_CBC uses the handshake IV for each independent frame.
+#[derive(Clone)]
+pub(crate) struct AesCbcCipher {
+    key: [u8; 16],
+    iv: [u8; 16],
+}
+
+impl AesCbcCipher {
+    pub(crate) fn new(key: &[u8], iv: &[u8]) -> Result<Self, EncryptionError> {
+        Ok(Self {
+            key: key.try_into().map_err(|_| EncryptionError::InvalidSession)?,
+            iv: iv.try_into().map_err(|_| EncryptionError::InvalidSession)?,
+        })
+    }
+
+    pub(crate) fn encrypt(&self, body: &[u8]) -> Vec<u8> {
+        cbc::Encryptor::<Aes128>::new((&self.key).into(), (&self.iv).into())
+            .encrypt_padded_vec_mut::<Pkcs7>(body)
+    }
+
+    pub(crate) fn decrypt(&self, body: &[u8]) -> Result<Vec<u8>, EncryptionError> {
+        cbc::Decryptor::<Aes128>::new((&self.key).into(), (&self.iv).into())
+            .decrypt_padded_vec_mut::<Pkcs7>(body)
+            .map_err(|_| EncryptionError::InvalidCiphertext)
+    }
+}
+
+/// Standard AES-128-ECB with PKCS7 padding, distinct from Futu's custom FTAES_ECB.
 pub struct AesEcbCipher {
     cipher: Aes128,
 }
@@ -137,6 +164,8 @@ impl RsaCipher {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncryptionError {
+    #[error("OpenD AES-CBC requires a 16-byte key and IV")]
+    InvalidSession,
     #[error("invalid ciphertext length")]
     InvalidCiphertext,
     #[error("invalid PKCS7 padding")]

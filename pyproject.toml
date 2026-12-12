@@ -31,6 +31,7 @@ futu-opend-nt = "futu_opend_nt.cli:main"
 [project.optional-dependencies]
 dev = [
     "maturin>=1.0,<2.0",
+    "pycryptodome>=3.20",
     "pytest>=7.0",
     "ruff>=0.5",
     "mypy>=1.10",
