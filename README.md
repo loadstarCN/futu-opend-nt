@@ -18,11 +18,13 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 - **Rust 协议层** — 用 Rust 实现 Futu OpenD TCP 二进制协议（含 RSA/AES 加密），高性能低延迟
 - **无 protobuf 冲突** — 不依赖 `futu-api` Python 包，Rust 侧用 prost 处理 protobuf
 - **完整交易生命周期** — 下单 / 改单 / 撤单 / 条件单，订单与成交推送映射为 Nautilus 事件，支持对账
-- **美股期权组合（仅模拟）** — 用一张 `OptionSpread` 订单提交 2 到 4 条腿
+- **美股期权组合（实验性，仅模拟）** — 用一张 `OptionSpread` 订单提交 2 到 4 条腿
 - **行情** — 真实买卖一档报价（来自盘口）、逐笔成交、L2 盘口、K 线推送（完成 K 线 / 可选修订）、分页历史 K 线
 - **连接管理** — 行情与交易共用一条 TCP 连接，断线检测、自动重连并恢复订阅，请求超时保护
 
 ## 支持市场
+
+下表列出适配器已实现的接口和路由。实际可用范围取决于 OpenD 版本、行情权限、账户和交易环境。稳定版的核心验收与可选能力范围见[验收清单](https://github.com/loadstarCN/futu-opend-nt/blob/main/docs/1.0-readiness.md)。实盘独有的逐笔成交和费用字段仍待用脱敏样本核实。
 
 | 市场 | 行情 | 交易 | 备注 |
 |------|------|------|------|
