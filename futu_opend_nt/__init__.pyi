@@ -18,6 +18,7 @@ from .markets import FutuDataRequestFailure as FutuDataRequestFailure
 from .markets import FutuMarketState as FutuMarketState
 from .markets import FutuTradingDay as FutuTradingDay
 from .providers import FutuInstrumentProvider as FutuInstrumentProvider
+from .session import FutuSessionStatus as FutuSessionStatus
 
 __all__: list[str]
 __version__: str

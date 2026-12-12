@@ -22,6 +22,7 @@ _EXPORTS = {
     "FutuOrderCommandIssue": "futu_opend_nt.commands",
     "FutuOrderFeeItem": "futu_opend_nt.fees",
     "FutuOrderFeeReport": "futu_opend_nt.fees",
+    "FutuSessionStatus": "futu_opend_nt.session",
     "FutuTradingDay": "futu_opend_nt.markets",
 }
 __all__ = sorted(_EXPORTS)

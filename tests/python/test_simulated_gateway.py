@@ -59,22 +59,8 @@ def _position(qty, average):
     )
 
 
-@asynccontextmanager
-async def _paper():
-    server = FakeOpenD().start()
-    loop = asyncio.get_running_loop()
-    clock = LiveClock()
-    bus = MessageBus(trader_id=TRADER_ID, clock=clock)
-    cache = Cache()
-    cache.add_instrument(HK_INSTRUMENT)
-    portfolio = Portfolio(msgbus=bus, cache=cache, clock=clock)
-    engine = LiveExecutionEngine(
-        loop=loop, msgbus=bus, cache=cache, clock=clock,
-        config=LiveExecEngineConfig(inflight_check_interval_ms=0),
-    )
-    events, issues, calls, orders, positions = [], [], [], [], []
-    bus.subscribe(topic="events.order.*", handler=events.append)
-    bus.subscribe(topic=FutuOrderCommandIssue.TOPIC, handler=issues.append)
+def _install_paper_handlers(server):
+    calls, orders, positions = [], [], []
     account = PAPER + f_varint(4, 1) + f_varint(7, 1) + f_varint(9, 0)
     funds = b"".join(f_double(i, x) for i, x in enumerate([90000, 100000, 100000, 0, 10000, 0, 90000], 1))
     server.handlers[2001] = lambda _: _ok(f_bytes(1, account))
@@ -92,6 +78,26 @@ async def _paper():
 
     server.handlers[2202] = lambda body: record(2202, body)
     server.handlers[2205] = lambda body: record(2205, body)
+    return SimpleNamespace(calls=calls, orders=orders, positions=positions, reads=reads)
+
+
+@asynccontextmanager
+async def _paper():
+    server = FakeOpenD().start()
+    loop = asyncio.get_running_loop()
+    clock = LiveClock()
+    bus = MessageBus(trader_id=TRADER_ID, clock=clock)
+    cache = Cache()
+    cache.add_instrument(HK_INSTRUMENT)
+    portfolio = Portfolio(msgbus=bus, cache=cache, clock=clock)
+    engine = LiveExecutionEngine(
+        loop=loop, msgbus=bus, cache=cache, clock=clock,
+        config=LiveExecEngineConfig(inflight_check_interval_ms=0),
+    )
+    events, issues = [], []
+    bus.subscribe(topic="events.order.*", handler=events.append)
+    bus.subscribe(topic=FutuOrderCommandIssue.TOPIC, handler=issues.append)
+    gateway = _install_paper_handlers(server)
     config = FutuExecClientConfig(
         host="127.0.0.1", port=server.port, trd_env=0, acc_id=ACC_ID, trd_market=1,
         request_timeout=2.0, reconnect_interval=0.05, unlock_pwd_md5="a" * 32,
@@ -106,8 +112,8 @@ async def _paper():
         await _until(lambda: client.is_connected)
         assert float(cache.account(ACCOUNT_ID).balance_free(HK_INSTRUMENT.quote_currency)) == 90000
         yield SimpleNamespace(
-            server=server, cache=cache, clock=clock, client=client, engine=engine, events=events, calls=calls,
-            issues=issues, orders=orders, positions=positions, bus=bus, portfolio=portfolio, reads=reads,
+            server=server, cache=cache, clock=clock, client=client, engine=engine, events=events,
+            issues=issues, bus=bus, portfolio=portfolio, **vars(gateway),
         )
     finally:
         try:

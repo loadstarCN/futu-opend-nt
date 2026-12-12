@@ -117,6 +117,7 @@ from futu_opend_nt.parsing.orders import (
     venue_id_value,
     wire_order_values,
 )
+from futu_opend_nt.session import FutuSessionStatus, SessionMonitor
 from futu_opend_nt.trade_queries import (
     TradeQueryLimit,
     fill_revision,
@@ -254,6 +255,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             config=config,
         )
         self._client = client
+        self._session_monitor = SessionMonitor(msgbus, clock, self.id, "execution")
         self._config = config
         self._conn = connection or FutuConnectionManager(
             client=client,
@@ -301,6 +303,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @property
+    def session_status(self) -> FutuSessionStatus | None:
+        """Latest session transition, or None before the first connection attempt."""
+        return self._session_monitor.last
 
     @property
     def account_id_str(self) -> AccountId:
@@ -414,6 +421,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._log.info("Connecting execution client to Futu OpenD...")
         if self._acquired:
             return
+        self._session_monitor.update("CONNECTING")
         try:
             created = await self._conn.acquire()
             self._acquired = True
@@ -445,9 +453,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if self._config.account_refresh_interval > 0:
                 self._account_refresh_task = self.create_task(self._run_account_refresh_loop())
             self._log.info(f"Execution push loop started (channel_id={self._push_channel_id})")
+            self._session_monitor.update("READY", generation)
         except (Exception, asyncio.CancelledError) as e:
             if self._acquired:
                 await self._disconnect()
+            self._session_monitor.update("OFFLINE")
             self._log.error(f"Failed to connect execution client: {e}")
             raise
 
@@ -553,6 +563,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._restored_generation = -1
         self._trd_market_auth_list = []
         self._sim_acc_type = None
+        self._session_monitor.update("OFFLINE")
         if not self._acquired:
             return
         self._acquired = False
@@ -586,6 +597,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     raise
                 except ConnectionError as e:
                     self._recovering = True
+                    self._session_monitor.update("RECOVERING" if self._config.reconnect else "OFFLINE")
                     self._log.warning(f"Futu OpenD connection lost: {e}")
                     await self._reconnect()
                     continue
@@ -594,7 +606,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     await asyncio.sleep(0.5)
                     continue
 
-                if msg is None:
+                # A peer can replace a shared socket after poll returns but
+                # before this task resumes. Reconcile before consuming pushes.
+                if msg is None or self._restored_generation != self._conn.generation:
                     continue
                 proto_id = msg["proto_id"]
                 data = msg["data"]
@@ -627,6 +641,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         """Do not permit new orders until subscriptions and reconciliation succeed."""
         generation = self._conn.generation
         self._recovering = True
+        self._session_monitor.update("RECOVERING")
         self._log.info(f"Restoring trading session (connection generation {generation})")
         await self._discover_account()
         await self._unlock_if_configured(generation)
@@ -641,6 +656,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._send_mass_status_report(report)
         self._restored_generation = generation
         self._recovering = False
+        self._session_monitor.update("READY", generation)
 
     # ------------------------------------------------------------------
     # Account state

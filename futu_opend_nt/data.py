@@ -79,6 +79,7 @@ from futu_opend_nt.parsing.market_data import (
     parse_push_order_book,
 )
 from futu_opend_nt.providers import FutuInstrumentProvider
+from futu_opend_nt.session import FutuSessionStatus, SessionMonitor
 
 # Push protocols this client consumes
 _DATA_PUSH_PROTOS = [FUTU_PROTO_ORDER_BOOK, FUTU_PROTO_TICKER, FUTU_PROTO_KL, FUTU_PROTO_BASIC_QOT, FUTU_PROTO_NOTIFY]
@@ -164,6 +165,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             config=config,
         )
         self._client = client
+        self._session_monitor = SessionMonitor(msgbus, clock, self.id, "data")
         self._instrument_provider: FutuInstrumentProvider = instrument_provider
         self._config = config
         self._conn = connection or FutuConnectionManager(
@@ -213,11 +215,17 @@ class FutuLiveDataClient(LiveMarketDataClient):
     # Connection lifecycle
     # ------------------------------------------------------------------
 
+    @property
+    def session_status(self) -> FutuSessionStatus | None:
+        """Latest session transition, or None before the first connection attempt."""
+        return self._session_monitor.last
+
     async def _connect(self) -> None:
         """Connect to Futu OpenD."""
         self._log.info("Connecting to Futu OpenD...")
         if self._acquired:
             return
+        self._session_monitor.update("CONNECTING")
         try:
             created = await self._conn.acquire()
             self._acquired = True
@@ -225,7 +233,10 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 self._quote_owner = object()
             self._log.info("Connected to Futu OpenD" if created else "Reusing existing Futu OpenD connection")
 
+            generation = self._conn.generation
             await self._instrument_provider.initialize()
+            if generation != self._conn.generation or not self._conn.is_connected:
+                raise ConnectionError("OpenD connection changed while loading instruments")
             refreshing = set(self._instrument_watches)
             for iid in self._instrument_watches:
                 if is_spread_id(iid):
@@ -237,12 +248,15 @@ class FutuLiveDataClient(LiveMarketDataClient):
             if self._push_channel_id is None:
                 self._push_channel_id = await self._conn.start_push(_DATA_PUSH_PROTOS)
             await self._restore_subscriptions()
+            if generation != self._conn.generation or not self._conn.is_connected:
+                raise ConnectionError("OpenD connection changed while initializing data streams")
             self._push_task = self.create_task(self._run_push_loop())
             self._bar_flush_task = self.create_task(self._run_bar_flush_loop())
             self._log.info(f"Push loop started (channel_id={self._push_channel_id})")
         except (Exception, asyncio.CancelledError) as e:
             if self._acquired:
                 await self._disconnect()
+            self._session_monitor.update("OFFLINE")
             self._log.error(f"Failed to connect to Futu OpenD: {e}")
             raise
 
@@ -265,6 +279,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         for watch in self._instrument_watches.values():
             if watch.generation is not None:
                 watch.generation = -1
+        self._session_monitor.update("OFFLINE")
         if not self._acquired:
             return
         self._acquired = False
@@ -292,15 +307,19 @@ class FutuLiveDataClient(LiveMarketDataClient):
         try:
             while True:
                 try:
+                    if not self._conn.is_connected:
+                        raise ConnectionError("Disconnected from OpenD")
                     if self._conn.generation != self._restored_generation and (
                         self._restore_task is None or self._restore_task.done()
                     ):
+                        self._session_monitor.update("RECOVERING")
                         self._restore_task = self.create_task(self._retry_subscriptions())
                     msg = await self._poll_push()
                 except asyncio.CancelledError:
                     raise
                 except ConnectionError as e:
                     self._partial_bars.clear()
+                    self._session_monitor.update("RECOVERING" if self._config.reconnect else "OFFLINE")
                     self._log.warning(f"Futu OpenD connection lost: {e}")
                     await self._reconnect()
                     continue
@@ -402,10 +421,23 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 await self._futu_subscribe(iid, key[2], True, restoring=True)
         if self._instrument_watches and generation == self._conn.generation:
             await self._refresh_instrument_watches()
-        pending = self._desired_streams().keys() - self._active_streams - self._incompatible_streams
-        if generation == self._conn.generation and not pending:
+        if generation != self._conn.generation:
+            return
+        wanted = self._desired_streams().keys()
+        self._incompatible_streams.intersection_update(wanted)
+        if not (wanted - self._active_streams - self._incompatible_streams):
             self._restored_generation = generation
+            self._publish_stream_status(generation)
             self._log.info(f"Restored compatible subscriptions for generation {generation}")
+
+    def _publish_stream_status(self, generation: int) -> None:
+        if (
+            not self._acquired or self._restored_generation != generation
+            or self._conn.generation != generation or not self._conn.is_connected
+        ):
+            return
+        unavailable = len(self._incompatible_streams)
+        self._session_monitor.update("DEGRADED" if unavailable else "READY", generation, unavailable)
 
     def _sync_stream_generation(self, generation: int) -> None:
         if generation != self._stream_generation:
@@ -673,6 +705,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._sync_stream_generation(generation)
             if restoring and not self._wants_stream(market, code, sub_type):
                 return True  # unsubscribed while waiting
+            if not is_sub and key in self._incompatible_streams and not self._wants_stream(market, code, sub_type):
+                self._incompatible_streams.discard(key)
+                self._publish_stream_status(generation)
             if not is_sub and (key not in self._active_streams or self._wants_stream(market, code, sub_type)):
                 return True  # already released or still shared by another consumer
             if is_sub and key in self._active_streams:

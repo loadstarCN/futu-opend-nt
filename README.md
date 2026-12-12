@@ -477,6 +477,33 @@ self.subscribe_option_chain(series, strike_range=strikes)
 
 行情和交易各自按 OpenD 送达顺序接收推送。停止一个客户端不会停止另一个。每个推送通道最多缓存 4096 帧，超过上限会断开共享连接，避免无提示地漏掉成交。启用 `reconnect` 后会重新订阅并对账。重连会丢弃旧会话的积压消息，断线期间的逐笔行情不会自动补齐。
 
+### 观察会话恢复
+
+行情与交易可能共用同一条 TCP 连接，但需要分别恢复。可在节点启动前订阅本地事件，也可以读取客户端的 `session_status` 获取最近一次通知，首次连接前为 `None`。
+
+```python
+from futu_opend_nt import FutuSessionStatus
+
+
+def on_session(event: FutuSessionStatus) -> None:
+    print(event.kind, event.state, event.generation, event.incompatible_streams)
+
+
+node.kernel.msgbus.subscribe(topic=FutuSessionStatus.TOPIC, handler=on_session)
+```
+
+`events.futu.session_status` 只在进程内发布。`kind` 为 `data` 或 `execution`。相同状态的重试不会重复通知。`generation` 是本次连接的序号，连接或恢复尚未完成时为 `None`。
+
+| 状态 | 含义 |
+|---|---|
+| `CONNECTING` | 正在初始化客户端 |
+| `RECOVERING` | 已发现断线或连接被替换，尚未恢复 |
+| `READY` | 行情端已恢复订阅。交易端首次连接时已订阅账户并取得余额，重连后还需把完整对账报告交给引擎才通知就绪 |
+| `DEGRADED` | 行情端已恢复兼容的订阅，`incompatible_streams` 表示当前网关版本无法恢复的行情流数量 |
+| `OFFLINE` | 客户端已停止、初始化失败或断线且没有启用自动重连 |
+
+交易端的 `READY` 不保证引擎已完成全部事件处理，也不代表任何具体委托已获券商确认。是否提交委托仍由上层决定。
+
 ## 订单与账户恢复
 
 下单、改单和撤单优先依据 [OpenD 返回码](https://openapi.futunn.com/futu-api-doc/ftapi/common.html)判断结果。`-100`（超时）、`-200`（断线）、`-400`（未知）及未识别的返回码都需要核实。错误消息的语言不影响判断。直接使用 Rust 扩展时，结果未知会抛出 `ConnectionError`，明确的网关拒绝会抛出 `RuntimeError`。调用方不要因超时自动重发。
@@ -618,6 +645,7 @@ futu-opend-nt/
 │       └── python/        # PyO3 绑定（含 poll_push_async）
 ├── futu_opend_nt/         # Python NautilusTrader 适配器
 │   ├── connection.py      # 共享连接管理（引用计数、重连代数）
+│   ├── session.py         # 行情与交易的本地会话状态通知
 │   ├── data.py            # FutuLiveDataClient
 │   ├── execution.py       # FutuLiveExecutionClient
 │   ├── providers.py       # FutuInstrumentProvider

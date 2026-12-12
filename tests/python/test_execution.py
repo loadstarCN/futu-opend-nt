@@ -864,6 +864,10 @@ class TestSessionSafety:
         assert order.status == OrderStatus.REJECTED
 
     def test_reconnect_requires_subscription_and_full_snapshot(self, h):
+        from futu_opend_nt import FutuSessionStatus
+
+        transitions = []
+        h.msgbus.subscribe(topic=FutuSessionStatus.TOPIC, handler=transitions.append)
         h.rust.connection_generation.return_value = 7
         h.rust.get_acc_list.return_value = [_account()]
         h.rust.get_funds.return_value = {"cash": 100.0}
@@ -878,7 +882,9 @@ class TestSessionSafety:
             assert h.client._restored_generation != 7
             assert not reports
             assert h.client._recovering
+            assert h.client.session_status.state == "RECOVERING"
         h.run(h.client._restore_session())
+        assert [(s.state, s.generation) for s in transitions] == [("RECOVERING", None), ("READY", 7)]
         assert h.client._restored_generation == 7
         assert not h.client._recovering
         assert len(reports) == 1
