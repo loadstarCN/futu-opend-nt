@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from decimal import Decimal
+from hashlib import blake2s
 from typing import Any
 
 from nautilus_trader.core.uuid import UUID4
@@ -245,10 +246,12 @@ def client_order_id_to_remark(client_order_id: ClientOrderId) -> str:
 
 def client_order_id_from_remark(remark: str | None) -> ClientOrderId | None:
     """Recover a client order ID from a Futu ``remark`` (``None`` if empty/invalid)."""
-    if not remark:
-        return None
-    remark = remark.strip()
-    if not remark or any(ch.isspace() for ch in remark):
+    # Arbitrary human remarks need not satisfy Nautilus' native, ASCII-only
+    # ClientOrderId constructor. Check before crossing the C ABI.
+    if (
+        not isinstance(remark, str) or not remark or not remark.isascii() or not remark.isprintable()
+        or " " in remark or len(remark) > 64
+    ):
         return None
     try:
         return ClientOrderId(remark)
@@ -394,9 +397,11 @@ def _trigger_fields(order: dict[str, Any], instrument: Instrument | None) -> dic
 
 def venue_id_value(key: int | str | None) -> str | None:
     """Reject placeholders and IDs that cannot round-trip through modify/cancel."""
-    if not key or str(key) == "0" or any(c.isspace() for c in str(key)):
+    if type(key) is int:
+        return str(key) if 0 < key < 2**64 else None
+    if not isinstance(key, str) or not key or key == "0" or not key.isascii() or not key.isprintable() or " " in key:
         return None
-    return str(key)
+    return key
 
 
 def order_row_id(row: dict) -> str | None:
@@ -410,6 +415,15 @@ def fill_ids(row: dict) -> tuple[str | None, str | None]:
         venue_id_value(row.get("order_id")) or venue_id_value(row.get("order_id_ex")),
         venue_id_value(row.get("fill_id")) or venue_id_value(row.get("fill_id_ex")),
     )
+
+
+def fill_trade_id(value: str) -> TradeId:
+    """Use one stable encoding for push, revision and snapshot trade IDs."""
+    # Nautilus' fixed-size ID allows 36 characters. Extended broker IDs and
+    # the combination of order ID and cumulative quantity can exceed it.
+    if len(value) > 36:
+        value = "FT-" + blake2s(value.encode("ascii"), digest_size=16).hexdigest()
+    return TradeId(value)
 
 
 def parse_futu_order_to_report(
@@ -532,7 +546,7 @@ def parse_futu_fill_to_report(
         instrument_id=instrument_id,
         client_order_id=client_order_id,
         venue_order_id=VenueOrderId(order_id),
-        trade_id=TradeId(fill_id),
+        trade_id=fill_trade_id(fill_id),
         order_side=order_side,
         last_qty=last_qty,
         last_px=last_px,

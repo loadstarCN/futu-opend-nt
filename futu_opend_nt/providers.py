@@ -108,7 +108,13 @@ class FutuInstrumentProvider(InstrumentProvider):
 
         venues: dict[int, set[Venue]] = {market: set() for market in filters.get("markets") or []}
         for venue in filters.get("venues") or []:
-            venue_obj = venue if isinstance(venue, Venue) else Venue(str(venue))
+            if isinstance(venue, Venue):
+                venue_obj = venue
+            else:
+                value = str(venue)
+                if not value.isascii() or not value.isprintable() or not value.strip():
+                    raise ValueError("Invalid OpenD venue filter")
+                venue_obj = Venue(value)
             market = VENUE_TO_FUTU_MARKET.get(venue_obj)
             if market is None:
                 self._log.warning(f"Unknown venue for Futu: {venue}")
@@ -124,6 +130,12 @@ class FutuInstrumentProvider(InstrumentProvider):
         for chain in filters.get("option_chains") or []:
             instrument_id = chain["instrument_id"]
             if not isinstance(instrument_id, InstrumentId):
+                symbol, _, exchange = str(instrument_id).rpartition(".")
+                if (
+                    not symbol.strip() or not symbol.isprintable()
+                    or not exchange.strip() or not exchange.isascii() or not exchange.isprintable()
+                ):
+                    raise ValueError("Invalid OpenD option chain instrument ID")
                 instrument_id = InstrumentId.from_str(str(instrument_id))
             contracts = await self._fetch_option_chain(
                 instrument_id,

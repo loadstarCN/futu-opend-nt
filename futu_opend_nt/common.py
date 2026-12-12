@@ -62,6 +62,8 @@ def futu_security_to_instrument_id(market: int, code: str) -> InstrumentId:
     -------
     InstrumentId
     """
+    if not isinstance(code, str) or not code.strip() or not code.isprintable():
+        raise ValueError("Invalid OpenD security code")
     venue = FUTU_MARKET_TO_VENUE.get(market, FUTU_VENUE)
     return InstrumentId(Symbol(code), venue)
 

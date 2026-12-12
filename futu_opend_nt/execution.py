@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -39,7 +39,6 @@ from nautilus_trader.model.identifiers import (
     ClientId,
     ClientOrderId,
     InstrumentId,
-    TradeId,
     VenueOrderId,
 )
 from nautilus_trader.model.instruments import OptionSpread
@@ -103,6 +102,7 @@ from futu_opend_nt.parsing.orders import (
     build_futu_order_params,
     client_order_id_from_remark,
     fill_ids,
+    fill_trade_id,
     futu_order_status_to_nautilus,
     futu_trd_side_to_nautilus,
     order_row_id,
@@ -737,21 +737,30 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             ready.set()
         return True
 
-    def _resolve_order(self, order_id: Any, row: dict) -> Order | None:
-        venue_id = VenueOrderId(str(order_id))
+    def _bound_order(self, venue_id: VenueOrderId, row: dict) -> Order | None:
+        """Resolve local identity without changing the cache during a read."""
         indexed = self._cache.client_order_id(venue_id)
         client_id = indexed or client_order_id_from_remark(row.get("remark"))
         if client_id is None:
             return None
         order = self._cache.order(client_id)
-        if order is None or not self._matches_order(order, row):
+        if (
+            order is None or not self._matches_order(order, row)
+            or order.venue_order_id not in (None, venue_id)
+            or self._cache.venue_order_id(client_id) not in (None, venue_id)
+        ):
             return None
         if (
             indexed is None and order.status in (OrderStatus.INITIALIZED, OrderStatus.RELEASED)
             and client_id.value not in self._submitting and client_id.value not in self._lookup_tasks
         ):
             return None  # an external remark is not proof of local submission
-        return order if self._index_venue_id(order, venue_id) else None
+        return order
+
+    def _resolve_order(self, order_id: Any, row: dict) -> Order | None:
+        venue_id = VenueOrderId(str(order_id))
+        order = self._bound_order(venue_id, row)
+        return order if order is not None and self._index_venue_id(order, venue_id) else None
 
     def _handle_push_order(self, data: dict) -> None:
         """Handle order update push (proto 2208)."""
@@ -1064,7 +1073,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             client_order_id=order.client_order_id,
             venue_order_id=venue_id,
             venue_position_id=None,
-            trade_id=TradeId(fill_id),
+            trade_id=fill_trade_id(fill_id),
             order_side=order.side,
             order_type=order.order_type,
             last_qty=last_qty,
@@ -1159,7 +1168,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         previous = self._fill_versions.get(key)
         if previous is not None and version <= previous[0]:
             return
-        trade_id = TradeId(fill_id)
+        trade_id = fill_trade_id(fill_id)
         booked = (previous is not None and previous[1]) or trade_id in order.trade_ids
         cancelled = fill.get("status") == FUTU_FILL_STATUS_CANCELLED
         changed = fill.get("status") == FUTU_FILL_STATUS_CHANGED
@@ -1826,41 +1835,59 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     snapshots[key] = row
         return list(snapshots.values())
 
+    def _report_rows(
+        self, rows: list[dict], requested: ClientOrderId | None = None,
+    ) -> Iterator[dict]:
+        """Never assign two broker orders to the same client ID by remark.
+
+        The execution engine prefers the report's client ID over its own
+        venue index. Supply the bound ID even if a remark is absent or stale.
+        Unclaimed manual orders are external and keep only their venue ID.
+        """
+        remarks = Counter(client_order_id_from_remark(row.get("remark")) for row in rows)
+        for row in rows:
+            key = order_row_id(row)
+            if key is None:
+                continue
+            venue = VenueOrderId(key)
+            indexed = self._cache.client_order_id(venue)
+            hint = client_order_id_from_remark(row.get("remark"))
+            if indexed is not None:
+                yield dict(row, remark=indexed.value)
+            elif hint is None or remarks[hint] > 1:
+                yield dict(row, remark=None)
+            elif self._cache.order(hint) is not None:
+                if self._bound_order(venue, row) is not None:
+                    yield row
+            elif self._cache.venue_order_id(hint) in (None, venue):
+                yield row if hint == requested else dict(row, remark=None)
+
     def _report_id(self, row: dict, requested: InstrumentId | None) -> InstrumentId | None:
         """Resolve the actual security before attaching price/quantity precision."""
+        key = fill_ids(row)[0] if "fill_id" in row or "fill_id_ex" in row else order_row_id(row)
+        if key:
+            venue = VenueOrderId(key)
+            cid = self._cache.client_order_id(venue) or client_order_id_from_remark(row.get("remark"))
+            if cid is not None:
+                if self._cache.client_id(cid) not in (None, self.id):
+                    return None
+                if self._cache.order(cid) is not None:
+                    order = self._bound_order(venue, row)
+                    if order is None or requested not in (None, order.instrument_id):
+                        return None
+                    return order.instrument_id
         if is_combo_row(row):
-            key = order_row_id(row)
             if self._trd_env != FUTU_TRD_ENV_SIMULATE or not key:
                 return None
             candidates = combo_candidates(row)
-            cid = self._cache.client_order_id(VenueOrderId(key)) or client_order_id_from_remark(row.get("remark"))
-            order = self._cache.order(cid) if cid is not None else None
-            if order is not None:
-                if (
-                    candidates.get(order.instrument_id) != order.side
-                    or requested not in (None, order.instrument_id)
-                    or self._cache.venue_order_id(cid) not in (None, VenueOrderId(key))
-                ):
-                    return None
-                return order.instrument_id
             if requested is not None:
                 return requested if requested in candidates else None
             # No local order: do not guess a venue or invert an unknown spread.
             known = [iid for iid in candidates if isinstance(self._instrument_for(iid), OptionSpread)]
             return known[0] if len(known) == 1 else None
         ids = security_ids(sec_market_to_qot_market(row.get("sec_market")), row["code"])
-        if requested is not None and requested not in ids:
-            return None
-        if row.get("order_id"):
-            cid = self._cache.client_order_id(VenueOrderId(str(row["order_id"])))
-            cid = cid or client_order_id_from_remark(row.get("remark"))
-            order = self._cache.order(cid) if cid is not None else None
-            if order is not None:
-                if order.instrument_id not in ids or (requested is not None and requested != order.instrument_id):
-                    return None
-                return order.instrument_id
         if requested is not None:
-            return requested
+            return requested if requested in ids else None
         return next((iid for iid in ids if self._instrument_for(iid) is not None), ids[0])
 
     @staticmethod
@@ -1874,23 +1901,26 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         """Generate an order status report for a specific order."""
         client_order_id = command.client_order_id
         venue_order_id = command.venue_order_id
-        if venue_order_id is None and client_order_id is not None:
-            venue_order_id = self._cache.venue_order_id(client_order_id)
+        if client_order_id is not None:
+            bound = self._cache.venue_order_id(client_order_id)
+            if bound is not None and venue_order_id not in (None, bound):
+                return None
+            venue_order_id = venue_order_id or bound
+        elif venue_order_id is None:
+            return None
 
         orders = await self._fetch_orders(self._markets_for(command.instrument_id))
         ts_init = self._clock.timestamp_ns()
-        for order_dict in orders:
-            matches_venue = venue_order_id is not None and order_row_id(order_dict) == venue_order_id.value
-            matches_client = (
-                client_order_id is not None
-                and client_order_id_from_remark(order_dict.get("remark")) == client_order_id
-            )
-            if matches_venue or (venue_order_id is None and matches_client):
-                iid = self._report_id(order_dict, command.instrument_id)
-                if iid is not None:
-                    return parse_futu_order_to_report(
-                        order_dict, self.account_id_str, self._instrument_for(iid), ts_init, instrument_id=iid,
-                    )
+        for order_dict in self._report_rows(orders, client_order_id):
+            if venue_order_id is not None and order_row_id(order_dict) != venue_order_id.value:
+                continue
+            if client_order_id is not None and client_order_id_from_remark(order_dict.get("remark")) != client_order_id:
+                continue
+            iid = self._report_id(order_dict, command.instrument_id)
+            if iid is not None:
+                return parse_futu_order_to_report(
+                    order_dict, self.account_id_str, self._instrument_for(iid), ts_init, instrument_id=iid,
+                )
         return None
 
     async def generate_order_status_reports(self, command) -> list[OrderStatusReport]:
@@ -1907,7 +1937,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         )
         ts_init = self._clock.timestamp_ns()
         reports: list[OrderStatusReport] = []
-        for order_dict in orders:
+        for order_dict in self._report_rows(orders):
             if open_only and order_dict.get("order_status") not in FUTU_ORDER_STATUS_ACTIVE:
                 continue
             iid = self._report_id(order_dict, command.instrument_id)

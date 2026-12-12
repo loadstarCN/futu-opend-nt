@@ -424,6 +424,8 @@ def parse_futu_trade_tick(
 
     ts_event = event_time_ns(data, instrument_id, ts_init)
     sequence = data.get("sequence")
+    if sequence is not None and (type(sequence) is not int or not -(2**63) <= sequence < 2**63):
+        return None
     trade_id = str(sequence) if sequence else f"{ts_event}"
 
     return TradeTick(

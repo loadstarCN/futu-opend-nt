@@ -301,6 +301,8 @@ def parse_option_chain(
                 if not info or not info.get("code") or info.get("strike_price") is None:
                     continue
                 static = dict(info)
+                if not isinstance(static["code"], str) or not static["code"].strip() or not static["code"].isprintable():
+                    continue
                 static.setdefault("market", owner_market)
                 static["strike_time"] = static.get("strike_time") or strike_time
                 static["strike_timestamp"] = static.get("strike_timestamp") or strike_timestamp

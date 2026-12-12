@@ -150,6 +150,7 @@ def combo_ratios(row: dict) -> dict[str, int]:
             leg.get("market") != FUTU_QOT_MARKET_US
             or not isinstance(code, str)
             or not code
+            or not code.isprintable()
             or any(c.isspace() for c in code)
             or code in ratios
             or "___" in code

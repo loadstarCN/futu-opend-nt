@@ -37,7 +37,7 @@ def _instrument_id(value: str) -> Any:
     from futu_opend_nt.parsing.combo import is_spread_id
 
     symbol, _, venue = value.rpartition(".")
-    if not symbol or venue not in FUTU_ROUTING_VENUES or any(c.isspace() for c in symbol):
+    if not symbol or not symbol.isprintable() or venue not in FUTU_ROUTING_VENUES or any(c.isspace() for c in symbol):
         raise argparse.ArgumentTypeError("use a single CODE.VENUE, e.g. 00700.HKEX or AAPL.NASDAQ")
     instrument_id = InstrumentId.from_str(value)
     if is_spread_id(instrument_id):

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Align order and fill reports with the cached venue ID, account, instrument and side. Treat ambiguous or non-ASCII manual remarks as untrusted. Validate identifiers before calling native constructors and shorten oversized trade IDs consistently across pushes and reports.
 - Preserve the exact balance identity at each currency's precision, expose the basis for each free-cash amount in `AccountState.info`, and discard invalid cash or margin snapshots as a unit.
 - Recover missing fill details before closing an order. Report persistent discrepancies through `FutuFillGap` and process confirmed size amendments before larger executions. Verify simulated orders, portfolio updates and reconnects with a native loopback server and the live execution engine.
 - Pin trading commands to the original connection. Share placement and change limits per account in each event loop. Revalidate queued writes at worker startup and reject unsupported extended hours for US simulated orders.
