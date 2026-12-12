@@ -182,9 +182,9 @@ def futu_order_status_to_nautilus(status: int) -> OrderStatus:
     """Convert Futu OrderStatus to NautilusTrader OrderStatus."""
     if status in (FUTU_ORDER_STATUS_UNSUBMITTED, FUTU_ORDER_STATUS_UNKNOWN):
         return OrderStatus.INITIALIZED
-    elif status in (FUTU_ORDER_STATUS_WAITING_SUBMIT, FUTU_ORDER_STATUS_SUBMITTING):
+    elif status in (FUTU_ORDER_STATUS_WAITING_SUBMIT, FUTU_ORDER_STATUS_SUBMITTING, FUTU_ORDER_STATUS_TIMEOUT):
         return OrderStatus.SUBMITTED
-    elif status in (FUTU_ORDER_STATUS_SUBMIT_FAILED, FUTU_ORDER_STATUS_TIMEOUT):
+    elif status == FUTU_ORDER_STATUS_SUBMIT_FAILED:
         return OrderStatus.REJECTED
     elif status == FUTU_ORDER_STATUS_SUBMITTED:
         return OrderStatus.ACCEPTED
@@ -430,9 +430,10 @@ def parse_futu_order_to_report(
     time_in_force = futu_time_in_force_to_nautilus(order.get("time_in_force"))
 
     qty = make_qty(order["qty"], instrument)
-    filled_qty = make_qty(order.get("fill_qty") or 0.0, instrument)
+    busted = order["order_status"] == FUTU_ORDER_STATUS_FILL_CANCELLED
+    filled_qty = make_qty(0 if busted else order.get("fill_qty") or 0.0, instrument)
     limit = order.get("price")
-    avg = order.get("fill_avg_price")
+    avg = None if busted else order.get("fill_avg_price")
     price = make_price(limit, instrument) if limit or (combo and limit is not None) else None
     avg_px = Decimal(str(avg)) if avg or (combo and filled_qty > 0 and avg is not None) else None
 

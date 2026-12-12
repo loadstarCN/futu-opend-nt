@@ -295,13 +295,16 @@ FUTU_ORDER_STATUS_DISABLED = 22
 FUTU_ORDER_STATUS_DELETED = 23
 FUTU_ORDER_STATUS_FILL_CANCELLED = 24
 
-# Order statuses that are still working at the venue
+# Open or unresolved orders. A gateway timeout does not establish rejection.
 FUTU_ORDER_STATUS_ACTIVE: frozenset[int] = frozenset(
     {
         FUTU_ORDER_STATUS_WAITING_SUBMIT,
         FUTU_ORDER_STATUS_SUBMITTING,
+        FUTU_ORDER_STATUS_TIMEOUT,
         FUTU_ORDER_STATUS_SUBMITTED,
         FUTU_ORDER_STATUS_FILLED_PART,
+        FUTU_ORDER_STATUS_CANCELLING_PART,
+        FUTU_ORDER_STATUS_CANCELLING_ALL,
     }
 )
 

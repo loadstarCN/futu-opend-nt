@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from itertools import batched
@@ -39,7 +40,7 @@ from nautilus_trader.model.identifiers import (
     VenueOrderId,
 )
 from nautilus_trader.model.instruments import OptionSpread
-from nautilus_trader.model.objects import AccountBalance, Currency, MarginBalance, Money
+from nautilus_trader.model.objects import AccountBalance, Currency, MarginBalance, Money, Price, Quantity
 from nautilus_trader.model.orders import Order
 
 from futu_opend_nt.common import (
@@ -59,6 +60,8 @@ from futu_opend_nt.constants import (
     FUTU_MODIFY_ORDER_OP_CANCEL,
     FUTU_MODIFY_ORDER_OP_NORMAL,
     FUTU_ORDER_STATUS_ACTIVE,
+    FUTU_ORDER_STATUS_FILL_CANCELLED,
+    FUTU_ORDER_STATUS_TIMEOUT,
     FUTU_PROTO_NOTIFY,
     FUTU_PROTO_TRD_FILL,
     FUTU_PROTO_TRD_ORDER,
@@ -120,6 +123,7 @@ _ACCOUNT_REFRESH_DEBOUNCE_SECS = 1.0
 _SEEN_FILLS_MAX = 10_000
 _EARLY_FILL_TTL = 60.0
 _EARLY_FILL_LIMIT = 1024
+_CONFIRMATION_DELAYS = (1.0, 3.0, 6.0)
 
 # Backwards-compatible aliases
 _TRD_MARKET_CURRENCY = FUTU_TRD_MARKET_TO_CURRENCY
@@ -197,6 +201,19 @@ def parse_funds_to_margins(funds: dict, currency: Currency) -> list[MarginBalanc
     ]
 
 
+type _OrderTerms = tuple[Quantity, Price | None, Price | None]
+
+
+@dataclass(slots=True)
+class _OrderProgress:
+    """Last delivered state, including events queued ahead of the execution cache."""
+
+    updated: int = 0
+    filled: float = 0.0
+    terminal: OrderStatus | None = None
+    terms: _OrderTerms | None = None
+
+
 class FutuLiveExecutionClient(LiveExecutionClient):
     """Provides an execution client for Futu OpenD.
 
@@ -265,6 +282,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._submitting: set[str] = set()
         self._lookup_tasks: dict[str, asyncio.Task] = {}
         self._accepted: OrderedDict[str, None] = OrderedDict()
+        self._order_progress: OrderedDict[str, _OrderProgress] = OrderedDict()
         self._early_fills: OrderedDict[tuple[str, str, str, int | None, int], tuple[float, dict]] = OrderedDict()
         self._sim_totals: OrderedDict[str, tuple[Decimal, Decimal]] = OrderedDict()
         self._connect_lock = connect_lock or asyncio.Lock()  # backwards compat
@@ -281,7 +299,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._use_async_push = hasattr(client, "poll_push_async")
         self._refresh_scheduled = False
         # Latest revision and whether an OrderFilled has already been sent.
-        self._fill_versions: OrderedDict[tuple[str, str], tuple[tuple[float, int], bool]] = OrderedDict()
+        self._fill_versions: OrderedDict[tuple[str, str], tuple[tuple[int, int], bool]] = OrderedDict()
         self._query_limit = TradeQueryLimit()
 
     # ------------------------------------------------------------------
@@ -667,6 +685,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if order_data is None:
                 self._log.warning("Push order missing 'order' key")
                 return
+            for market in (data.get("trd_market"), order_data.get("trd_market")):
+                if market and market not in self._trd_market_auth_list:
+                    return
             order_status_int = order_data.get("order_status")
             if order_status_int is None:
                 self._log.warning("Push order missing 'order_status'")
@@ -690,19 +711,47 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             nt_status = futu_order_status_to_nautilus(order_status_int)
             instrument_id = order.instrument_id
             instrument = self._instrument_for(instrument_id)
-            ts_event = event_time_ns(order_data, instrument_id, self._clock.timestamp_ns(), "update_")
+            updated = event_time_ns(order_data, instrument_id, 0, "update_")
+            ts_event = updated or self._clock.timestamp_ns()
             reason = order_data.get("last_err_msg") or f"Futu order status {order_status_int}"
 
             self._replay_early_fills(order_id)
+            previous = self._order_progress.get(order_id) or _OrderProgress()
+            if order_status_int == FUTU_ORDER_STATUS_TIMEOUT:
+                if not self._submission_confirmed(order):
+                    self._schedule_confirmation(order, self._trd_market_for(order.instrument_id))
+                return
+            if order_status_int == FUTU_ORDER_STATUS_FILL_CANCELLED:
+                # The order's old cumulative quantity is no longer authoritative.
+                # Never book it as a new simulated trade on a bust.
+                self._log.warning(f"OpenD reversed executions for order {order_id}, reconcile with the broker")
+                order_data = dict(order_data, fill_qty=None)
+                self._schedule_account_refresh()
+            filled = order_data.get("fill_qty")
+            if filled is None:
+                filled = previous.filled
+            total = order_data.get("qty")
+            if (
+                not isfinite(filled) or filled < 0 or (is_combo and filled != int(filled))
+                or (total is not None and filled > total and order_data.get("fill_qty") is not None)
+            ):
+                raise ValueError("Invalid cumulative fill quantity")
+            # The delayed execution engine may not have applied our last event
+            # yet. Older terminal rows must not close a more advanced order.
+            if filled < previous.filled or (0 < updated < previous.updated and filled <= previous.filled):
+                return
+            if previous.terminal is not None and not (previous.terminal == nt_status == OrderStatus.FILLED):
+                return
             if self._trd_env == FUTU_TRD_ENV_SIMULATE and order_data.get("fill_qty"):
                 self._apply_simulated_fill(order, venue_order_id, order_data, ts_event)
 
+            terms = previous.terms
             if nt_status == OrderStatus.ACCEPTED:
-                self._on_venue_accepted(order, order_data, venue_order_id, instrument, ts_event)
+                terms = self._on_venue_accepted(order, order_data, venue_order_id, instrument, ts_event, terms)
             elif nt_status in (OrderStatus.PARTIALLY_FILLED, OrderStatus.FILLED):
                 self._accept_once(order, venue_order_id, ts_event)
             elif nt_status == OrderStatus.REJECTED:
-                if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
+                if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED) and order_id not in self._accepted:
                     self.generate_order_rejected(
                         strategy_id=order.strategy_id,
                         instrument_id=instrument_id,
@@ -731,44 +780,56 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     )
             # SUBMITTED / PENDING_CANCEL / INITIALIZED: transient, nothing to emit
 
+            terminal = nt_status if nt_status in (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED) else None
+            self._order_progress[order_id] = _OrderProgress(max(previous.updated, updated), filled, terminal, terms)
+            self._order_progress.move_to_end(order_id)
+            if len(self._order_progress) > _SEEN_FILLS_MAX:
+                self._order_progress.popitem(last=False)
             self._schedule_account_refresh()
         except Exception as e:
             self._log.error(f"Unexpected error in _handle_push_order: {e}")
 
-    def _on_venue_accepted(self, order: Order, order_data: dict, venue_order_id: VenueOrderId, instrument, ts_event: int) -> None:
+    def _on_venue_accepted(
+        self, order: Order, order_data: dict, venue_order_id: VenueOrderId, instrument,
+        ts_event: int, previous: _OrderTerms | None,
+    ) -> _OrderTerms | None:
         """A SUBMITTED status from Futu: initial acceptance or post-modify acknowledgement."""
-        if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
+        if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED) and venue_order_id.value not in self._accepted:
             self._accept_once(order, venue_order_id, ts_event)
-            return
+            return None
 
         if order.status == OrderStatus.PENDING_UPDATE:
             # Our own modify is in flight: `_modify_order` emits OrderUpdated
             # (or OrderModifyRejected) from the request result, so the venue's
             # acknowledgement push must not emit a second OrderUpdated.
-            return
+            return None
 
-        new_qty = make_qty(order_data.get("qty"), instrument)
+        new_qty = make_qty(order_data["qty"], instrument)
+        if new_qty <= 0:
+            raise ValueError("Invalid order quantity")
         price = order_data.get("price")
         new_price = make_price(price, instrument) if price or (is_combo_row(order_data) and price is not None) else None
         new_trigger = make_price(order_data["aux_price"], instrument) if order_data.get("aux_price") else None
-        current_price = order.price if order.has_price else None
-        current_trigger = order.trigger_price if order.has_trigger_price else None
-        changed = (
-            new_qty != order.quantity
-            or (new_price is not None and current_price is not None and new_price != current_price)
-            or (new_trigger is not None and current_trigger is not None and new_trigger != current_trigger)
+        current = previous or (
+            order.quantity, order.price if order.has_price else None, order.trigger_price if order.has_trigger_price else None,
         )
-        if changed and not order.is_closed:
+        terms = (
+            new_qty,
+            new_price if new_price is not None and current[1] is not None else current[1],
+            new_trigger if new_trigger is not None and current[2] is not None else current[2],
+        )
+        if terms != current and not order.is_closed:
             self.generate_order_updated(
                 strategy_id=order.strategy_id,
                 instrument_id=order.instrument_id,
                 client_order_id=order.client_order_id,
                 venue_order_id=venue_order_id,
                 quantity=new_qty,
-                price=new_price if new_price is not None else current_price,
-                trigger_price=new_trigger if new_trigger is not None else current_trigger,
+                price=terms[1],
+                trigger_price=terms[2],
                 ts_event=ts_event,
             )
+        return terms
 
     def _apply_simulated_fill(self, order: Order, venue_id: VenueOrderId, update: dict, ts: int) -> None:
         """OpenD sends cumulative executions, but no deal stream for simulated accounts."""
@@ -836,14 +897,35 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             ts_event=ts,
         )
 
-    def _replay_early_fills(self, order_id: Any) -> None:
+    def _replay_early_fills(self, order_id: str, snapshot: list[dict] | None = None) -> None:
+        """Merge buffered pushes with any confirmation snapshot before emitting a deal."""
+        if not self._early_fills and not snapshot:
+            return
+        client_id = self._cache.client_order_id(VenueOrderId(order_id))
+        order = self._cache.order(client_id) if client_id is not None else None
+        if order is None:
+            return
+        latest: dict[str, dict] = {}
+
+        def consider(fill: dict) -> None:
+            oid, fid = fill_ids(fill)
+            if oid != order_id or not fid or not self._matches_order(order, fill):
+                return
+            if fid not in latest or fill_revision(fill) > fill_revision(latest[fid]):
+                latest[fid] = fill
+
+        for row in snapshot or ():
+            consider(row)
         now = monotonic()
         for key, (expires, data) in list(self._early_fills.items()):
             if expires <= now:
                 del self._early_fills[key]
-            elif key[0] == str(order_id):
+            elif key[0] == order_id:
                 del self._early_fills[key]
-                self._handle_push_fill(data)
+                if data.get("acc_id") == self._acc_id and data.get("trd_env") == self._trd_env:
+                    consider(data["fill"])
+        for fill in latest.values():
+            self._handle_push_fill({"acc_id": self._acc_id, "trd_env": self._trd_env, "fill": fill})
 
     def _handle_push_fill(self, data: dict) -> None:
         """Handle a deal (2218), which can precede both the reply and order push."""
@@ -867,6 +949,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             venue_id = VenueOrderId(order_id)
             client_id = self._cache.client_order_id(venue_id)
             order = self._cache.order(client_id) if client_id is not None else None
+            if order is not None and not self._matches_order(order, fill):
+                self._log.error(f"Fill {fill_id} does not match order {order_id}")
+                return
             if order is None:
                 # An unrelated stock or side must not supersede a valid early
                 # fill before the client order ID becomes known.
@@ -880,15 +965,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 if len(self._early_fills) > _EARLY_FILL_LIMIT:
                     self._early_fills.popitem(last=False)
                 return
-            if not self._matches_order(order, fill):
-                self._log.error(f"Fill {fill_id} does not match order {order_id}")
-                return
             self._apply_live_fill(order, venue_id, fill_id, fill, version)
         except Exception as e:
             self._log.error(f"Unexpected error in _handle_push_fill: {e}")
 
     def _apply_live_fill(
-        self, order: Order, venue_id: VenueOrderId, fill_id: str, fill: dict, version: tuple[float, int],
+        self, order: Order, venue_id: VenueOrderId, fill_id: str, fill: dict, version: tuple[int, int],
     ) -> None:
         """A revision is never an additional trade, even while the cache lags."""
         key = venue_id.value, fill_id
@@ -1058,54 +1140,80 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._replay_early_fills(order_id)
         self._log.info(f"Order submitted: {order.client_order_id} -> {venue_order_id}")
 
-    async def _resolve_uncertain_submit(self, order: Order, market: int, reason: str) -> None:
-        """Only query. The venue might already have accepted the original request."""
-        key = order.client_order_id.value
-        self._log.warning(f"Submission outcome unknown for {key}: {reason}. Checking OpenD without resending.")
+    def _submission_confirmed(self, order: Order) -> bool:
+        """An assigned broker ID alone does not settle OpenD's TimeOut status."""
+        if order.is_closed or order.status in (
+            OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING_CANCEL, OrderStatus.PENDING_UPDATE,
+        ):
+            return True
+        venue = self._cache.venue_order_id(order.client_order_id)
+        if venue is None:
+            return False
+        progress = self._order_progress.get(venue.value)
+        return venue.value in self._accepted or (progress is not None and progress.terminal is not None)
 
-        async def lookup() -> bool:
-            if order.is_closed or self._cache.venue_order_id(order.client_order_id) is not None:
-                return True
-            try:
-                rows = await self._fetch_orders([market])
-            except Exception as exc:
-                self._log.warning(f"Cannot verify {key}: {exc}")
-                return False
+    async def _lookup_confirmation(self, order: Order, market: int) -> bool:
+        if self._submission_confirmed(order):
+            return True
+        key = order.client_order_id.value
+        env, account = self._trd_env, self._acc_id
+        try:
+            rows = await self._fetch_orders([market])
+            self._check_query_account(env, account, market)
+            if self._submission_confirmed(order):
+                return True  # a push settled the request while the snapshot was in flight
+            venue = self._cache.venue_order_id(order.client_order_id)
             matches = [
                 row for row in rows
-                if row.get("remark") == key and order_row_id(row) and self._matches_order(order, row)
+                if (order_row_id(row) == venue.value if venue is not None else row.get("remark") == key)
+                and self._matches_order(order, row)
             ]
             if len(matches) != 1:
                 return False
             row = matches[0]
-            if self._trd_env == FUTU_TRD_ENV_REAL and row.get("fill_qty"):
-                # Deals may have arrived during the outage. Buffer them until
-                # the order snapshot binds the venue ID, before any cancellation.
-                try:
-                    deals = await asyncio.to_thread(
-                        self._client.get_order_fill_list, self._trd_env, self._acc_id, market,
-                    )
-                except Exception as exc:
-                    self._log.warning(f"Cannot verify deals for {key}: {exc}")
-                    return False
-                for deal in deals:
-                    if deal.get("order_id") == row["order_id"]:
-                        self._handle_push_fill({"acc_id": self._acc_id, "trd_env": self._trd_env, "fill": deal})
-            self._handle_push_order({"acc_id": self._acc_id, "trd_env": self._trd_env, "order": row})
-            return self._cache.venue_order_id(order.client_order_id) is not None
+            matched = order_row_id(row)
+            if not matched or not self._index_venue_id(order, VenueOrderId(matched)):
+                return False
+            if row.get("order_status") == FUTU_ORDER_STATUS_TIMEOUT:
+                self._replay_early_fills(matched)
+                return self._submission_confirmed(order)
+            if env == FUTU_TRD_ENV_REAL and row.get("fill_qty"):
+                # Replay confirmed deals before a terminal order status. Keep
+                # the newest version even when an older snapshot arrived last.
+                deals = await self._query_trade_rows(market, fills=True)
+                self._check_query_account(env, account, market)
+                self._replay_early_fills(matched, deals)
+            self._handle_push_order({"acc_id": account, "trd_env": env, "order": row})
+            return self._submission_confirmed(order)
+        except Exception as exc:
+            self._log.warning(f"Cannot verify {key}: {exc}")
+            return False
+
+    def _schedule_confirmation(self, order: Order, market: int) -> None:
+        key = order.client_order_id.value
+        if key in self._lookup_tasks:
+            return
+        env, account = self._trd_env, self._acc_id
+        self._log.warning(f"OpenD outcome pending for {key}. Checking without resending.")
 
         async def retry() -> None:
             try:
-                for delay in (1, 3, 6):
+                for delay in _CONFIRMATION_DELAYS:
                     await asyncio.sleep(delay)
-                    if await lookup():
+                    self._check_query_account(env, account, market)
+                    if await self._lookup_confirmation(order, market):
                         return
-                self._log.error(f"Unresolved submission {key}; reconcile with OpenD before placing another order")
+                self._log.error(f"Unresolved submission {key}, reconcile with OpenD before placing another order")
             finally:
                 self._lookup_tasks.pop(key, None)
 
-        if not await lookup():
-            self._lookup_tasks[key] = self.create_task(retry())
+        self._lookup_tasks[key] = self.create_task(retry())
+
+    async def _resolve_uncertain_submit(self, order: Order, market: int, reason: str) -> None:
+        """Only query. The venue might already have accepted the original request."""
+        self._log.warning(f"Submission outcome unknown for {order.client_order_id}: {reason}")
+        if not await self._lookup_confirmation(order, market):
+            self._schedule_confirmation(order, market)
 
     def _change_venue_id(self, order: Order, requested: VenueOrderId | None) -> VenueOrderId:
         """The submit reply may be indexed before an order push updates the order."""
@@ -1184,6 +1292,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             trigger_price=trigger_price,
             ts_event=self._clock.timestamp_ns(),
         )
+        if progress := self._order_progress.get(venue_order_id.value):
+            progress.terms = (quantity, price, trigger_price)
         self._log.info(f"Order modified: {order.client_order_id} ({venue_order_id})")
 
     async def _cancel_order(self, command: Any) -> None:

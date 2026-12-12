@@ -167,3 +167,34 @@ def test_reconciliation_breaks_equal_timestamp_ties_like_live_pushes(h, status):
     else:
         assert rows == []
     assert not h.events and not h.notices
+
+
+@pytest.mark.parametrize("early_first", [True, False])
+@pytest.mark.parametrize("status", [CANCEL, CHANGE])
+def test_uncertain_submission_merges_deal_snapshot_with_early_pushes_before_delivery(h, early_first, status):
+    original = notice(h)
+    newer = notice(h, status, TIME + 1)
+    early, snapshot = (original, newer) if early_first else (newer, original)
+    send(h, early)
+    assert not h.events
+    h.rust.get_order_list.return_value = [
+        h.order_push(remark=h.order.client_order_id.value, status=10, fill_qty=15.5, fill_avg_price=298.7612)["order"]
+    ]
+    h.rust.get_order_fill_list.return_value = [snapshot["fill"]]
+    assert h.run(h.client._lookup_confirmation(h.order, 1))
+    assert not h.notices and not h.client._early_fills
+    assert [str(e.last_qty) for e in h.events_of(OrderFilled)] == ([] if status == CANCEL else ["15.5"])
+    h.rust.place_order.assert_not_called()
+
+
+def test_known_deals_in_confirmation_snapshot_do_not_consume_early_buffer_capacity(h, monkeypatch):
+    from futu_opend_nt import execution
+
+    monkeypatch.setattr(execution, "_EARLY_FILL_LIMIT", 1)
+    h.rust.get_order_list.return_value = [
+        h.order_push(remark=h.order.client_order_id.value, status=10, fill_qty=40.0, fill_avg_price=299.8)["order"]
+    ]
+    h.rust.get_order_fill_list.return_value = [notice(h, fill_id=1)["fill"], notice(h, fill_id=2)["fill"]]
+    assert h.run(h.client._lookup_confirmation(h.order, 1))
+    assert int(h.order.filled_qty) == 40
+    assert [e.trade_id.value for e in h.events_of(OrderFilled)] == ["1", "2"]

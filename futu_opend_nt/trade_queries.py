@@ -7,17 +7,24 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from futu_opend_nt.common import futu_security_to_instrument_id
 from futu_opend_nt.constants import (
     FUTU_FILL_STATUS_CANCELLED,
     FUTU_FILL_STATUS_CHANGED,
     FUTU_FILL_STATUS_OK,
     FUTU_ORDER_STATUS_ACTIVE,
+    FUTU_ORDER_STATUS_FILL_CANCELLED,
+    FUTU_ORDER_STATUS_TIMEOUT,
+    FUTU_ORDER_STATUS_UNKNOWN,
+    FUTU_ORDER_STATUS_UNSUBMITTED,
     FUTU_TRD_MARKET_CN,
     FUTU_TRD_MARKET_HK,
     FUTU_TRD_MARKET_HKCC,
     FUTU_TRD_MARKET_US,
+    FUTU_TRD_SEC_MARKET_TO_QOT_MARKET,
 )
 from futu_opend_nt.limits import RequestWindow
+from futu_opend_nt.parsing.market_data import event_time_ns, seconds_to_ns
 
 _MARKET_ZONE = {
     FUTU_TRD_MARKET_HK: "Asia/Hong_Kong",
@@ -83,21 +90,41 @@ def trade_history_windows(
         day = last + timedelta(days=1)
 
 
-def order_progress(row: dict) -> tuple[float, float, bool]:
-    """A stale order snapshot must not reduce the broker's cumulative fill."""
+def _revision_time(row: dict) -> int:
+    updated = seconds_to_ns(row.get("update_timestamp"), 0)
+    if updated:
+        return updated
+    market = FUTU_TRD_SEC_MARKET_TO_QOT_MARKET.get(row.get("sec_market") or 0)
+    if market and row.get("code") and (row.get("update_time") or row.get("create_time")):
+        iid = futu_security_to_instrument_id(market, row["code"])
+        return event_time_ns(row, iid, 0, "update_") or event_time_ns(row, iid, 0, "create_")
+    return seconds_to_ns(row.get("create_timestamp"), 0)
+
+
+def order_progress(row: dict) -> tuple[bool, bool, float, int, bool]:
+    """An explicit bust invalidates earlier fills. TimeOut is not a final result."""
+    status = row.get("order_status")
     return (
+        status == FUTU_ORDER_STATUS_FILL_CANCELLED,
+        status not in (None, FUTU_ORDER_STATUS_UNKNOWN, FUTU_ORDER_STATUS_UNSUBMITTED, FUTU_ORDER_STATUS_TIMEOUT),
         row.get("fill_qty") or 0,
-        row.get("update_timestamp") or row.get("create_timestamp") or 0,
-        row.get("order_status") is not None and row["order_status"] not in FUTU_ORDER_STATUS_ACTIVE,
+        _revision_time(row),
+        status is not None and status not in FUTU_ORDER_STATUS_ACTIVE,
     )
 
 
-def fill_revision(row: dict) -> tuple[float, int]:
+def fill_revision(row: dict) -> tuple[int, int]:
     """Rank live and historical versions alike. A cancellation wins a tie."""
     status = row.get("status")
-    if status is not None and (type(status) is not int or status not in (
-        FUTU_FILL_STATUS_OK, FUTU_FILL_STATUS_CHANGED, FUTU_FILL_STATUS_CANCELLED,
-    )):
+    if status is not None and (
+        type(status) is not int
+        or status
+        not in (
+            FUTU_FILL_STATUS_OK,
+            FUTU_FILL_STATUS_CHANGED,
+            FUTU_FILL_STATUS_CANCELLED,
+        )
+    ):
         raise ValueError("Unknown OpenD fill status")
     priority = 2 if status == FUTU_FILL_STATUS_CANCELLED else int(status == FUTU_FILL_STATUS_CHANGED)
-    return row.get("update_timestamp") or row.get("create_timestamp") or 0, priority
+    return _revision_time(row), priority

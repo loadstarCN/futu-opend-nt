@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Treat OpenD order timeouts as pending. Check the broker ID or a unique matching client reference without resubmitting. Merge queued deals with recovery snapshots and suppress duplicate or stale order updates, rejections and cancellations.
 - Reconcile out-of-order fill revisions before order mapping. Emit local `FutuFillRevision` notices for changes or cancellations after delivery. Reject failed trading push envelopes and prevent an older duplicate from reviving a cancelled deal.
 - Decode high-precision volumes on order books, snapshots and basic quotes. Preserve fractional sizes and sub-tick prices in level-one quotes, depth and book updates. Ignore empty or invalid levels even when the legacy volume is positive.
 - Preserve fractional positions, order quantities and execution prices across live events and reconciliation. Use exchange-local order and fill times when epoch fields are absent. Keep the reported average cost separate from diluted cost.

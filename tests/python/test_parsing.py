@@ -198,9 +198,9 @@ class TestOrderStatusConversion:
         from nautilus_trader.model.enums import OrderStatus
         assert futu_order_status_to_nautilus(3) == OrderStatus.REJECTED  # SubmitFailed
 
-    def test_timeout_to_rejected(self):
+    def test_timeout_remains_unconfirmed(self):
         from nautilus_trader.model.enums import OrderStatus
-        assert futu_order_status_to_nautilus(4) == OrderStatus.REJECTED  # TimeOut
+        assert futu_order_status_to_nautilus(4) == OrderStatus.SUBMITTED  # TimeOut
 
     def test_submitted_to_accepted(self):
         from nautilus_trader.model.enums import OrderStatus
