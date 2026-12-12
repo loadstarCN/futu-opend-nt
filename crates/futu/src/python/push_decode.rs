@@ -132,6 +132,9 @@ fn decode_trd_order(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::trd_update_order::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
+    if resp.ret_type != 0 {
+        return Err(PyValueError::new_err(format!("Order push failed (retType={})", resp.ret_type)));
+    }
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in order push"))?;
 
@@ -197,12 +200,16 @@ fn decode_trd_fill(py: Python<'_>, body: &[u8]) -> PyResult<Py<PyAny>> {
     let resp = crate::generated::trd_update_order_fill::Response::decode(body)
         .map_err(|e| PyValueError::new_err(format!("Decode error: {}", e)))?;
 
+    if resp.ret_type != 0 {
+        return Err(PyValueError::new_err(format!("Fill push failed (retType={})", resp.ret_type)));
+    }
     let s2c = resp.s2c
         .ok_or_else(|| PyValueError::new_err("Missing s2c in fill push"))?;
 
     let dict = PyDict::new(py);
     dict.set_item("trd_env", s2c.header.trd_env)?;
     dict.set_item("acc_id", s2c.header.acc_id)?;
+    dict.set_item("trd_market", s2c.header.trd_market)?;
 
     let fill_dict = fill_to_dict(py, &s2c.order_fill)?;
     // Older push consumers receive zero for an absent update time.

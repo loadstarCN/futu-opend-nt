@@ -55,6 +55,7 @@ from futu_opend_nt.constants import (
     FUTU_CURRENCY_TO_STR,
     FUTU_CURRENCY_USD,
     FUTU_FILL_STATUS_CANCELLED,
+    FUTU_FILL_STATUS_CHANGED,
     FUTU_MODIFY_ORDER_OP_CANCEL,
     FUTU_MODIFY_ORDER_OP_NORMAL,
     FUTU_ORDER_STATUS_ACTIVE,
@@ -75,6 +76,7 @@ from futu_opend_nt.constants import (
     VENUE_TO_FUTU_TRD_SEC_MARKET,
 )
 from futu_opend_nt.fees import FutuOrderFeeReport, fee_report
+from futu_opend_nt.fills import FutuFillRevision
 from futu_opend_nt.parsing.combo import (
     combo_candidates,
     combo_legs,
@@ -90,6 +92,7 @@ from futu_opend_nt.parsing.market_data import event_time_ns, make_price, make_qt
 from futu_opend_nt.parsing.orders import (
     build_futu_order_params,
     client_order_id_from_remark,
+    fill_ids,
     futu_order_status_to_nautilus,
     futu_trd_side_to_nautilus,
     order_row_id,
@@ -262,7 +265,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._submitting: set[str] = set()
         self._lookup_tasks: dict[str, asyncio.Task] = {}
         self._accepted: OrderedDict[str, None] = OrderedDict()
-        self._early_fills: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
+        self._early_fills: OrderedDict[tuple[str, str, str, int | None, int], tuple[float, dict]] = OrderedDict()
         self._sim_totals: OrderedDict[str, tuple[Decimal, Decimal]] = OrderedDict()
         self._connect_lock = connect_lock or asyncio.Lock()  # backwards compat
         self._acc_id = config.acc_id
@@ -277,7 +280,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._restored_generation: int = -1
         self._use_async_push = hasattr(client, "poll_push_async")
         self._refresh_scheduled = False
-        self._seen_fill_ids: OrderedDict[str, None] = OrderedDict()
+        # Latest revision and whether an OrderFilled has already been sent.
+        self._fill_versions: OrderedDict[tuple[str, str], tuple[tuple[float, int], bool]] = OrderedDict()
         self._query_limit = TradeQueryLimit()
 
     # ------------------------------------------------------------------
@@ -831,10 +835,6 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             liquidity_side=LiquiditySide.NO_LIQUIDITY_SIDE,
             ts_event=ts,
         )
-        # Never suppress a corrected replay if validation or event generation failed.
-        self._seen_fill_ids[fill_id] = None
-        if len(self._seen_fill_ids) > _SEEN_FILLS_MAX:
-            self._seen_fill_ids.popitem(last=False)
 
     def _replay_early_fills(self, order_id: Any) -> None:
         now = monotonic()
@@ -847,29 +847,35 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     def _handle_push_fill(self, data: dict) -> None:
         """Handle a deal (2218), which can precede both the reply and order push."""
+        if data.get("trd_env") != self._trd_env or data.get("acc_id") != self._acc_id:
+            return
         try:
-            if data.get("trd_env") != self._trd_env or data.get("acc_id") != self._acc_id:
-                return
             fill = data.get("fill") or {}
-            order_id = fill.get("order_id")
-            fill_id = str(fill.get("fill_id") or fill.get("fill_id_ex") or "")
-            if not order_id or not fill_id:
+            order_id, fill_id = fill_ids(fill)
+            if not order_id or not fill_id or order_id in self._sim_totals:
                 return
-            key = (str(order_id), fill_id)
-            if fill.get("status") == FUTU_FILL_STATUS_CANCELLED:
-                self._early_fills.pop(key, None)
-                self._log.warning(f"Fill {fill_id} for order {order_id} was cancelled by the venue")
-                return
-            if fill_id in self._seen_fill_ids or str(order_id) in self._sim_totals:
-                return
-            qty, price = float(fill["qty"]), float(fill["price"])
-            if not (isfinite(qty) and isfinite(price) and qty > 0 and price > 0):
-                self._log.warning(f"Invalid quantity or price in fill {fill_id}")
-                return
-            client_id = self._cache.client_order_id(VenueOrderId(str(order_id)))
+            for market in (data.get("trd_market"), fill.get("trd_market")):
+                if market and market not in self._trd_market_auth_list:
+                    return
+            version = fill_revision(fill)
+            if fill.get("status") != FUTU_FILL_STATUS_CANCELLED:
+                for value in (fill.get("qty"), fill.get("price")):
+                    if isinstance(value, bool) or not isinstance(value, int | float) or not isfinite(value) or value <= 0:
+                        self._log.warning(f"Invalid quantity or price in fill {fill_id}")
+                        return
+
+            venue_id = VenueOrderId(order_id)
+            client_id = self._cache.client_order_id(venue_id)
             order = self._cache.order(client_id) if client_id is not None else None
             if order is None:
-                self._early_fills[key] = (monotonic() + _EARLY_FILL_TTL, data)
+                # An unrelated stock or side must not supersede a valid early
+                # fill before the client order ID becomes known.
+                key = (order_id, fill_id, fill["code"], fill.get("sec_market"), fill["trd_side"])
+                now = monotonic()
+                queued = self._early_fills.get(key)
+                if queued is not None and queued[0] > now and version <= fill_revision(queued[1]["fill"]):
+                    return
+                self._early_fills[key] = (now + _EARLY_FILL_TTL, dict(data, fill=fill.copy()))
                 self._early_fills.move_to_end(key)
                 if len(self._early_fills) > _EARLY_FILL_LIMIT:
                     self._early_fills.popitem(last=False)
@@ -877,15 +883,48 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if not self._matches_order(order, fill):
                 self._log.error(f"Fill {fill_id} does not match order {order_id}")
                 return
-            if TradeId(fill_id) in order.trade_ids:
-                return
-            self._emit_fill(
-                order, VenueOrderId(str(order_id)), fill_id, qty, price,
-                event_time_ns(fill, order.instrument_id, self._clock.timestamp_ns(), "create_"),
-            )
-            self._schedule_account_refresh()
+            self._apply_live_fill(order, venue_id, fill_id, fill, version)
         except Exception as e:
             self._log.error(f"Unexpected error in _handle_push_fill: {e}")
+
+    def _apply_live_fill(
+        self, order: Order, venue_id: VenueOrderId, fill_id: str, fill: dict, version: tuple[float, int],
+    ) -> None:
+        """A revision is never an additional trade, even while the cache lags."""
+        key = venue_id.value, fill_id
+        previous = self._fill_versions.get(key)
+        if previous is not None and version <= previous[0]:
+            return
+        trade_id = TradeId(fill_id)
+        booked = (previous is not None and previous[1]) or trade_id in order.trade_ids
+        cancelled = fill.get("status") == FUTU_FILL_STATUS_CANCELLED
+        changed = fill.get("status") == FUTU_FILL_STATUS_CHANGED
+        if (previous is not None or booked) and not (changed or cancelled):
+            return  # a plain replay cannot undo a cancellation or correction
+        now = self._clock.timestamp_ns()
+        created = event_time_ns(fill, order.instrument_id, now, "create_")
+        if booked:
+            revision = FutuFillRevision(
+                account_id=self.account_id_str, instrument_id=order.instrument_id,
+                client_order_id=order.client_order_id, venue_order_id=venue_id, trade_id=trade_id,
+                status="CANCELLED" if cancelled else "CHANGED",
+                quantity=None if cancelled else Decimal(str(fill["qty"])),
+                price=None if cancelled else Decimal(str(fill["price"])),
+                ts_event=event_time_ns(fill, order.instrument_id, created, "update_"), ts_init=now,
+            )
+            self._log.warning(f"Fill {fill_id} was {revision.status.lower()} after delivery, reconcile with OpenD")
+            self._msgbus.publish(topic=revision.TOPIC, msg=revision, external_pub=False)
+        elif not cancelled:
+            self._emit_fill(order, venue_id, fill_id, fill["qty"], fill["price"], created)
+            booked = True
+        # Preserve a pre-delivery cancellation as well. Record only after
+        # validation and event delivery so a failed attempt can be retried.
+        self._fill_versions[key] = (version, booked)
+        self._fill_versions.move_to_end(key)
+        if len(self._fill_versions) > _SEEN_FILLS_MAX:
+            self._fill_versions.popitem(last=False)
+        if booked:
+            self._schedule_account_refresh()
 
     # ------------------------------------------------------------------
     # Commands
@@ -1395,10 +1434,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 start=start, end=end,
             )
             for row in fills:
-                key = venue_id_value(row.get("fill_id")) or venue_id_value(row.get("fill_id_ex"))
+                _, key = fill_ids(row)
                 if key is None:
                     continue
-                if key not in latest or fill_revision(row) > fill_revision(latest[key]):
+                version = fill_revision(row)
+                if key not in latest or version > fill_revision(latest[key]):
                     latest[key] = row
 
         ts_init = self._clock.timestamp_ns()
@@ -1406,7 +1446,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         for row in latest.values():
             if row.get("status") == FUTU_FILL_STATUS_CANCELLED:
                 continue
-            order_id = venue_id_value(row.get("order_id")) or venue_id_value(row.get("order_id_ex"))
+            order_id, _ = fill_ids(row)
             if order_id is None or (venue_order_id is not None and order_id != venue_order_id.value):
                 continue
             iid = self._report_id(row, command.instrument_id)

@@ -361,6 +361,23 @@ self.subscribe_option_chain(series, strike_range=strikes)
 
 ### 历史对账（尚未发布）
 
+#### 逐笔成交更正与撤销
+
+同一委托的同一笔成交按网关更新时间选择最新记录，时间相同时依次优先采用撤销、更正和普通成交。若[成交状态](https://openapi.futunn.com/futu-api-doc/trade/trade.html)在本地订单号关联前发生变化，只交付最终有效的成交。已交付的成交又被更正或撤销时，适配器会在本地消息总线发布 `FutuFillRevision`，并请求刷新账户。不会再次生成 `OrderFilled`、自动冲销持仓或提交反向订单。
+
+```python
+from futu_opend_nt import FutuFillRevision
+
+def on_revision(event: FutuFillRevision):
+    print(event.status, event.trade_id, event.quantity, event.price)
+
+msgbus.subscribe(topic=FutuFillRevision.TOPIC, handler=on_revision)
+```
+
+主题为 `events.futu.fill_revision`，关闭外部发布。`CHANGED` 携带更正后的整笔数量和价格，`CANCELLED` 的两个字段均为 `None`。调用方收到通知后需重新核对订单、成交和持仓。适配器在内存中保留最近 10,000 个成交版本，重启后以网关对账结果为准。
+
+#### 查询范围与精度
+
 NautilusTrader 的订单和成交报告请求可携带 `start` 和 `end`。两者均省略时只查当前记录，`open_only=True` 也只查询当前委托。指定时间时，适配器按市场当地日期分段请求 [历史订单](https://openapi.futunn.com/futu-api-doc/trade/get-history-order-list.html) 或 [历史成交](https://openapi.futunn.com/futu-api-doc/trade/get-history-order-fill-list.html)，再与当日数据合并。只给起点时查到现在，只给终点时默认回看 90 天。请传入带时区的时间。
 
 订单按最后更新时间、成交按发生时间筛选，包含两个端点。重复记录只返回一次，已撤销的逐笔成交不计入报告。模拟账户只有订单累计成交量，逐笔成交报告为空。历史查询失败、账户不符或响应缺失时会报错，调用方应保留上次成功对账的结果。

@@ -377,3 +377,16 @@ def test_order_fee_protocol_preserves_optional_items(gateway):
         dict(order_id_ex="EX556", fee_amount=None, fee_list=[dict(title=None, value=None)]),
     ]
     assert sent == [f_bytes(1, f_bytes(1, header()) + f_str(2, "EX555") + f_str(2, "EX556"))]
+
+
+@pytest.mark.parametrize("proto", [2208, 2218])
+def test_failed_push_with_payload_is_never_applied(gateway, proto):
+    client, server = gateway
+    ch = client.start_push([proto])
+    fake = f_bytes(4, f_bytes(1, header()) + f_bytes(2, b""))
+    server.push(proto, f_varint(1, -1) + f_str(2, "private details") + fake)
+    with pytest.raises(ValueError, match="retType=-1") as exc:
+        client.poll_push(ch, 2000)
+    assert "private" not in str(exc.value)
+    server.push(proto, f_varint(1, 0) + fake)
+    assert client.poll_push(ch, 2000)["data"]["trd_market"] == 1

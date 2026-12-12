@@ -378,6 +378,14 @@ def order_row_id(row: dict) -> str | None:
     return venue_id_value(row.get("order_id_ex") if is_combo_row(row) else row.get("order_id"))
 
 
+def fill_ids(row: dict) -> tuple[str | None, str | None]:
+    """Resolve the order and trade IDs identically for pushes and reports."""
+    return (
+        venue_id_value(row.get("order_id")) or venue_id_value(row.get("order_id_ex")),
+        venue_id_value(row.get("fill_id")) or venue_id_value(row.get("fill_id_ex")),
+    )
+
+
 def parse_futu_order_to_report(
     order: dict[str, Any],
     account_id: AccountId,
@@ -484,6 +492,9 @@ def parse_futu_fill_to_report(
     # `get_order_fee`, so commission is reported as zero here.
     currency = instrument.quote_currency if instrument is not None else qot_market_to_currency(market)
     commission = Money(0, currency)
+    order_id, fill_id = fill_ids(fill)
+    if order_id is None or fill_id is None:
+        raise ValueError("Missing OpenD order or fill ID")
     last_qty = make_qty(fill["qty"], instrument)
     last_px = make_price(fill["price"], instrument)
     if last_qty <= 0 or last_px <= 0:
@@ -493,8 +504,8 @@ def parse_futu_fill_to_report(
         account_id=account_id,
         instrument_id=instrument_id,
         client_order_id=client_order_id,
-        venue_order_id=VenueOrderId(str(fill.get("order_id") or fill.get("order_id_ex") or 0)),
-        trade_id=TradeId(str(fill.get("fill_id") or fill["fill_id_ex"])),
+        venue_order_id=VenueOrderId(order_id),
+        trade_id=TradeId(fill_id),
         order_side=order_side,
         last_qty=last_qty,
         last_px=last_px,

@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from futu_opend_nt.constants import (
     FUTU_FILL_STATUS_CANCELLED,
+    FUTU_FILL_STATUS_CHANGED,
+    FUTU_FILL_STATUS_OK,
     FUTU_ORDER_STATUS_ACTIVE,
     FUTU_TRD_MARKET_CN,
     FUTU_TRD_MARKET_HK,
@@ -90,9 +92,12 @@ def order_progress(row: dict) -> tuple[float, float, bool]:
     )
 
 
-def fill_revision(row: dict) -> tuple[float, bool]:
-    """A cancellation wins a timestamp tie, even when seen on another query."""
-    return (
-        row.get("update_timestamp") or row.get("create_timestamp") or 0,
-        row.get("status") == FUTU_FILL_STATUS_CANCELLED,
-    )
+def fill_revision(row: dict) -> tuple[float, int]:
+    """Rank live and historical versions alike. A cancellation wins a tie."""
+    status = row.get("status")
+    if status is not None and (type(status) is not int or status not in (
+        FUTU_FILL_STATUS_OK, FUTU_FILL_STATUS_CHANGED, FUTU_FILL_STATUS_CANCELLED,
+    )):
+        raise ValueError("Unknown OpenD fill status")
+    priority = 2 if status == FUTU_FILL_STATUS_CANCELLED else int(status == FUTU_FILL_STATUS_CHANGED)
+    return row.get("update_timestamp") or row.get("create_timestamp") or 0, priority
