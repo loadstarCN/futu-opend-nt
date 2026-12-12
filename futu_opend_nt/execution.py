@@ -50,7 +50,7 @@ from futu_opend_nt.common import (
     security_ids,
 )
 from futu_opend_nt.config import FutuExecClientConfig
-from futu_opend_nt.connection import FutuConnectionManager
+from futu_opend_nt.connection import FutuConnectionManager, outcome_unknown
 from futu_opend_nt.constants import (
     FUTU_ACC_TYPE_CASH,
     FUTU_ACC_TYPE_MARGIN,
@@ -212,13 +212,6 @@ class _OrderChange:
     venue_id: VenueOrderId
     market: int
     terms: _OrderTerms | None  # None for cancellations
-
-
-def _uncertain_response(error: Exception) -> bool:
-    # Older extensions wrapped transport failures in RuntimeError.
-    return isinstance(error, (ConnectionError, TimeoutError)) or any(
-        hint in str(error).lower() for hint in ("timed out", "timeout", "connection error:", "decode error:")
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1191,7 +1184,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if self._cache.venue_order_id(order.client_order_id) is not None:
                 self._log.warning(f"Received a push for {order.client_order_id} before submission failed: {e}")
                 return
-            if _uncertain_response(e):
+            if outcome_unknown(e):
                 await self._resolve_uncertain_submit(order, trd_market, str(e))
                 return
             self._log.error(f"Failed to submit order {order.client_order_id}: {e}")
@@ -1375,7 +1368,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if change is not None:
                 if self._confirmation_received(order, change):
                     return
-                if _uncertain_response(e):
+                if outcome_unknown(e):
                     self._schedule_confirmation(order, change.market, change)
                     return
                 self._pending_edits.pop(change.venue_id.value, None)
@@ -1445,7 +1438,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if change is not None:
                 if self._confirmation_received(order, change):
                     return
-                if _uncertain_response(e):
+                if outcome_unknown(e):
                     self._schedule_confirmation(order, change.market, change)
                     return
             self._log.error(f"Failed to cancel order {order.client_order_id}: {e}")

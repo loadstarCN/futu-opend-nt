@@ -262,3 +262,136 @@ def test_last_release_is_not_queued_behind_all_detached_streams(h):
         assert sum(not c.args[2] for c in h.rust.subscribe.call_args_list) == 1
 
     h.run(run())
+
+
+KEY = (1, "00700", FUTU_SUB_TYPE_TICKER)
+
+
+def _membership(*, own=True, market=1, code="00700", kind=FUTU_SUB_TYPE_TICKER):
+    security = {"market": market, "code": code}
+    sub = {"sub_type": kind, "security_list": [security]}
+    return {"conn_sub_info_list": [{"is_own_conn_data": own, "sub_info_list": [sub]}]}
+
+
+@pytest.mark.parametrize(
+    "membership,release",
+    [
+        (_membership(), True),
+        (_membership(own=False), False),
+        (_membership(market=11), False),
+        (_membership(code="09988"), False),
+        (_membership(kind=2), False),
+        ({"conn_sub_info_list": []}, False),
+    ],
+)
+def test_missing_subscribe_ack_only_retires_confirmed_exact_membership(h, monkeypatch, membership, release):
+    monkeypatch.setattr(connection, "_UNSUBSCRIBE_RETRY", 0.01)
+    h.rust.subscribe.side_effect = [TimeoutError(), None]
+    h.rust.get_sub_info.return_value = membership
+    c = h.client
+
+    async def run():
+        await c._subscribe_trade_ticks(IID)
+        assert not c._desired_streams() and not c._active_streams
+        assert not c._conn.owns_quote(c._quote_owner, KEY)
+        assert h.rust.subscribe.call_args_list == [SUB]
+        await asyncio.wait_for(c._conn._quotes[KEY].cleanup, timeout=2)
+        assert KEY not in c._conn._quotes
+
+    h.run(run())
+    h.rust.get_sub_info.assert_called_once_with(False)
+    assert h.rust.subscribe.call_args_list == ([SUB, UNSUB] if release else [SUB])
+
+
+def test_ambiguous_removal_rechecks_after_failed_probe_and_stops_if_already_gone(h, monkeypatch):
+    monkeypatch.setattr(connection, "_UNSUBSCRIBE_RETRY", 0.01)
+    h.rust.subscribe.side_effect = [None, RuntimeError("Subscribe failed: connection error: request timed out")]
+    h.rust.get_sub_info.side_effect = [RuntimeError("busy"), _membership(own=False)]
+
+    async def run():
+        await h.client._subscribe_trade_ticks(IID)
+        await h.client._unsubscribe_trade_ticks(IID)
+        await asyncio.wait_for(h.client._conn._quotes[KEY].cleanup, timeout=2)
+        assert KEY not in h.client._conn._quotes
+
+    h.run(run())
+    assert h.rust.get_sub_info.call_args_list == [call(False), call(False)]
+    assert h.rust.subscribe.call_args_list == [SUB, UNSUB]
+
+
+@pytest.mark.parametrize("action", ["renew", "reconnect", "reject", "retire"])
+def test_uncertain_ack_cleanup_respects_new_owners_and_definitive_errors(h, monkeypatch, action):
+    monkeypatch.setattr(connection, "_UNSUBSCRIBE_RETRY", 0.04)
+    c = h.client
+    error = RuntimeError("Subscribe failed: server error (retType=-1): timeout") if action == "reject" else TimeoutError()
+    h.rust.subscribe.side_effect = [error, None]
+
+    async def run():
+        await c._subscribe_trade_ticks(IID)
+        if action == "renew":
+            other = peer(h)
+            await other._subscribe_trade_ticks(IID)
+        elif action == "reconnect":
+            h.rust.connection_generation.return_value = 2
+        elif action == "retire":
+            await c._conn.force_disconnect()
+        else:
+            assert not c._conn._quotes
+        await asyncio.sleep(0.08)
+        if action == "renew":
+            assert c._conn.owns_quote(other._quote_owner, KEY)
+        else:
+            assert not c._conn._quotes
+
+    h.run(run())
+    h.rust.get_sub_info.assert_not_called()
+    assert h.rust.subscribe.call_args_list == ([SUB, SUB] if action == "renew" else [SUB])
+
+
+@pytest.mark.parametrize("lost", ["decode", "timeout", "empty", -100, -200, -400])
+def test_native_ambiguous_subscription_ack_is_verified_on_the_same_gateway(monkeypatch, lost):
+    from tests.python.fake_opend import FakeOpenD, f_bytes, f_str, f_varint, ok_empty_response
+
+    raw = pytest.importorskip("futu_opend_nt._rust").PyFutuClient()
+    gateway = FakeOpenD().start()
+    manager = connection.FutuConnectionManager(raw, "127.0.0.1", gateway.port, request_timeout=1)
+    monkeypatch.setattr(connection, "_UNSUBSCRIBE_RETRY", 0.01)
+    sec = f_varint(1, 1) + f_str(2, "00700")
+    sub = f_varint(1, 4) + f_bytes(2, sec)
+    conn = f_bytes(1, sub) + f_varint(2, 1) + f_varint(3, 1)
+    info = f_bytes(1, conn) + f_varint(2, 1) + f_varint(3, 299)
+    received = []
+
+    def probe(body):
+        received.append(body)
+        gateway.ignore_protos.discard(3001)
+        gateway.handlers[3001] = lambda _: ok_empty_response()
+        return f_varint(1, 0) + f_bytes(4, info)
+
+    gateway.handlers[3003] = probe
+    if lost == "timeout":
+        gateway.ignore_protos.add(3001)
+    elif isinstance(lost, int):
+        gateway.handlers[3001] = lambda _: f_varint(1, lost) + f_str(2, "结果待确认")
+    elif lost == "empty":
+        gateway.handlers[3001] = lambda _: b""
+    else:
+        gateway.handlers[3001] = lambda _: b"\x80"
+
+    async def run():
+        try:
+            await manager.acquire()
+            with pytest.raises(RuntimeError, match="Subscribe failed") as exc:
+                await manager.change_quote(object(), manager.generation, KEY, {})
+            assert exc.value.outcome_unknown is True
+            await asyncio.wait_for(manager._quotes[KEY].cleanup, timeout=3)
+            assert not manager._quotes
+        finally:
+            await manager.release()
+
+    try:
+        asyncio.run(run())
+        assert received == [f_bytes(1, f_varint(1, 0))]
+        assert [p for p, _ in gateway.received if p != 1004] == [1001, 3001, 3003, 3001]
+    finally:
+        gateway.stop()

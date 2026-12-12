@@ -671,3 +671,31 @@ def test_mutation_replies_require_matching_headers_and_order_identity(gateway, k
     else:
         assert result is None
     assert sum(p == proto for p, _ in server.received) == len(invalid) + 1
+
+
+@pytest.mark.parametrize("ret_type", [-100, -200, -400, -800, -1, -500, None])
+def test_gateway_envelope_codes_control_unknown_outcomes_not_error_text(gateway, ret_type):
+    from futu_opend_nt.connection import outcome_unknown
+
+    client, server = gateway
+    assert server.port != 11111
+    unknown = ret_type not in (-1, -500)
+    text = "结果待确认" if unknown else "rejected: invalid timeout parameter"
+    payload = b"" if ret_type is None else f_varint(1, ret_type) + f_str(2, text)
+    legs = [(11, LOW, 1, 1), (11, MID, 2, 2)]
+    attempts = [
+        (3001, lambda: client.subscribe([(1, "00700")], [1], True)),
+        (2202, lambda: client.place_order(0, ACC_ID, 2, 1, 1, "AAPL", 10.0, 150.0)),
+        (2227, lambda: client.place_combo_order(0, ACC_ID, 2, legs, 1, 1)),
+        (2205, lambda: client.modify_order(0, ACC_ID, 2, 345, 1, 12.0, 150.0)),
+        (2205, lambda: client.modify_order(0, ACC_ID, 2, EX_ID, 2)),
+    ]
+    for proto, send in attempts:
+        server.handlers[proto] = lambda _: payload
+        expected = ConnectionError if unknown and proto != 3001 else RuntimeError
+        with pytest.raises(expected) as caught:
+            send()
+        assert outcome_unknown(caught.value) == unknown
+        if expected is RuntimeError:
+            assert caught.value.outcome_unknown == unknown
+    assert [p for p, _ in server.received if p not in (1001, 1004)] == [proto for proto, _ in attempts]

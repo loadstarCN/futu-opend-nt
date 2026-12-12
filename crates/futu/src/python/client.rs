@@ -33,14 +33,29 @@ fn quote_session(value: Option<i32>, supported: bool) -> PyResult<Option<i32>> {
     }
 }
 
-fn submit_error(error: crate::trade::TradeError) -> PyErr {
+/// OpenD may answer with timeout, disconnect or unknown in the envelope.
+/// An unrecognized status also cannot establish a definitive rejection.
+fn unknown_result(ret_type: i32) -> bool {
+    use crate::generated::common::RetType;
+    !matches!(RetType::try_from(ret_type), Ok(RetType::Succeed | RetType::Failed | RetType::Invalid))
+}
+
+fn runtime_result_error(py: Python<'_>, message: String, unknown: bool) -> PyErr {
+    let error = PyRuntimeError::new_err(message);
+    // Preserve RuntimeError compatibility for raw client callers while giving
+    // the adapter a structured result independent of localized error text.
+    let _ = error.value(py).setattr("outcome_unknown", unknown);
+    error
+}
+
+fn order_error(py: Python<'_>, action: &str, error: crate::trade::TradeError) -> PyErr {
     use crate::trade::TradeError;
-    let message = format!("Place order failed: {}", error);
-    match error {
-        TradeError::InvalidOrder(_) => PyValueError::new_err(message),
-        TradeError::Server { .. } => PyRuntimeError::new_err(message),
-        // The request may have arrived even when no usable reply did.
-        TradeError::Connection(_) | TradeError::Decode(_) => PyConnectionError::new_err(message),
+    match &error {
+        TradeError::InvalidOrder(reason) => PyValueError::new_err(*reason),
+        TradeError::Server { ret_type, .. } if !unknown_result(*ret_type) => {
+            runtime_result_error(py, format!("{action} failed: {error}"), false)
+        }
+        _ => PyConnectionError::new_err(format!("{action} outcome unknown: {error}")),
     }
 }
 
@@ -346,8 +361,14 @@ impl PyFutuClient {
                 crate::quote::subscribe::subscribe_with_options(
                     client, securities, sub_types, is_sub, rehab_type, session,
                 ).await
-            }).map_err(|e| e.to_string())
-        }).map_err(|e| PyRuntimeError::new_err(format!("Subscribe failed: {}", e)))
+            })
+        }).map_err(|error| {
+            let unknown = match &error {
+                crate::quote::QuoteError::Server { ret_type, .. } => unknown_result(*ret_type),
+                _ => true,
+            };
+            runtime_result_error(py, format!("Subscribe failed: {error}"), unknown)
+        })
     }
 
     /// Get static info for securities.
@@ -666,7 +687,7 @@ impl PyFutuClient {
                     aux_price, trail_type, trail_value, trail_spread,
                 ).await
             })
-        }).map_err(submit_error)?;
+        }).map_err(|e| order_error(py, "Place order", e))?;
 
         let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
@@ -696,7 +717,7 @@ impl PyFutuClient {
             self.runtime.block_on(crate::trade::combo::place_combo_order(
                 &client, header, legs, qty, price, remark,
             ))
-        }).map_err(submit_error)?;
+        }).map_err(|e| order_error(py, "Place order", e))?;
         let dict = pyo3::types::PyDict::new(py);
         if let Some(s2c) = response.s2c {
             dict.set_item("order_id_ex", s2c.order_id_ex)?;
@@ -741,13 +762,7 @@ impl PyFutuClient {
                     aux_price, trail_type, trail_value, trail_spread,
                 ).await
             })
-        }).map_err(|e| match e {
-            crate::trade::TradeError::InvalidOrder(reason) => PyValueError::new_err(reason),
-            crate::trade::TradeError::Connection(_) | crate::trade::TradeError::Decode(_) => {
-                PyConnectionError::new_err(format!("Modify order outcome unknown: {}", e))
-            }
-            _ => PyRuntimeError::new_err(format!("Modify order failed: {}", e)),
-        })?;
+        }).map_err(|e| order_error(py, "Modify order", e))?;
 
         Ok(())
     }

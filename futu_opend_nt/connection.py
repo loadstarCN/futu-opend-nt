@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -32,6 +33,26 @@ class _QuoteStream:
     options: dict[str, int]
     owners: set[object]
     cleanup: asyncio.Task[None] | None = None
+
+
+def outcome_unknown(error: BaseException) -> bool:
+    """Distinguish missing confirmations from explicit broker rejections."""
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+    marker = getattr(error, "outcome_unknown", None)
+    if isinstance(marker, bool):
+        return marker
+    if isinstance(error, ValueError):
+        return False
+    # Older extensions wrapped transport failures and gateway codes in
+    # RuntimeError. Prefer an explicit retType over the free-text message.
+    message = str(error).lower()
+    code = re.match(r"(?:subscribe|place order|modify order) failed: server error \(rettype=(-?\d{1,10})\)", message)
+    if code:
+        return int(code[1]) not in (0, -1, -500)
+    return any(
+        hint in message for hint in ("timed out", "timeout", "connection error:", "decode error:")
+    )
 
 
 async def _lifecycle_call[T](operation: Callable[[], T], rollback: Callable[[T], None] | None = None) -> T:
@@ -199,7 +220,20 @@ class FutuConnectionManager:
         stream = self._quotes.get(key)
         return stream is not None and owner in stream.owners
 
-    async def _retire_quote(self, key: QuoteKey, stream: _QuoteStream, delay: float) -> None:
+    def _subscribed_on_socket(self, key: QuoteKey) -> bool:
+        """After an ambiguous ACK, only trust an exact match on this connection."""
+        market, code, sub_type = key
+        info = self.client.get_sub_info(False)
+        return any(
+            (security["market"], security["code"]) == (market, code)
+            for conn in info["conn_sub_info_list"] if conn["is_own_conn_data"] is True
+            for sub in conn["sub_info_list"] if sub["sub_type"] == sub_type
+            for security in sub["security_list"]
+        )
+
+    async def _retire_quote(
+        self, key: QuoteKey, stream: _QuoteStream, delay: float, *, verify: bool = False,
+    ) -> None:
         """Retry until released, reclaimed or invalidated by a new connection."""
         while True:
             if delay:
@@ -210,9 +244,12 @@ class FutuConnectionManager:
                     return
                 if self.is_connected and self.generation == self._quote_generation:
                     try:
-                        await self._wire_quote(key, None)
-                    except Exception:
-                        _LOG.warning("OpenD unsubscribe failed for %s, retrying in %ss", key, _UNSUBSCRIBE_RETRY)
+                        active = not verify or await asyncio.to_thread(self._subscribed_on_socket, key)
+                        if active and self.is_connected and self.generation == self._quote_generation:
+                            await self._wire_quote(key, None)
+                    except Exception as exc:
+                        verify = verify or outcome_unknown(exc)
+                        _LOG.warning("OpenD subscription cleanup failed for %s, retrying in %ss", key, _UNSUBSCRIBE_RETRY)
                         delay = _UNSUBSCRIBE_RETRY
                         continue
                 del self._quotes[key]
@@ -242,11 +279,20 @@ class FutuConnectionManager:
                 self._quotes[key] = _QuoteStream(options, {owner})
                 try:
                     await self._wire_quote(key, options)
-                except (Exception, asyncio.CancelledError):
-                    if stream is None:
-                        del self._quotes[key]
-                    else:
+                except (Exception, asyncio.CancelledError) as exc:
+                    if stream is not None:
                         self._quotes[key] = stream
+                    elif outcome_unknown(exc) and self.is_connected and self.generation == generation:
+                        # The server may have accepted a request whose ACK was
+                        # lost. Drop local delivery now, but keep a cleanup
+                        # claim until the minimum subscription time has passed.
+                        pending = self._quotes[key]
+                        pending.owners.clear()
+                        pending.cleanup = asyncio.create_task(
+                            self._retire_quote(key, pending, _UNSUBSCRIBE_RETRY, verify=True),
+                        )
+                    else:
+                        del self._quotes[key]
                     raise
                 if stream is not None and stream.cleanup is not None:
                     stream.cleanup.cancel()
@@ -258,8 +304,10 @@ class FutuConnectionManager:
                 return
             try:
                 await self._wire_quote(key, None)
-            except Exception:
-                stream.cleanup = asyncio.create_task(self._retire_quote(key, stream, _UNSUBSCRIBE_RETRY))
+            except Exception as exc:
+                stream.cleanup = asyncio.create_task(
+                    self._retire_quote(key, stream, _UNSUBSCRIBE_RETRY, verify=outcome_unknown(exc)),
+                )
                 raise
             del self._quotes[key]
 

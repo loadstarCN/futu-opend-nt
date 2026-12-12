@@ -343,6 +343,8 @@ K 线的 `ts_event` 保留 OpenD 的时间标签。分钟线可能以周期末�
 
 最后一个使用者退订后，本地立即停止分发对应行情。[OpenD 对新订阅有最短持有时间](https://openapi.futunn.com/futu-api-doc/quote/sub.html)。退订失败时，只要原连接仍在，适配器每隔 60 秒重试。期间重新订阅会向 OpenD 再次确认，成功后取消旧的退订任务。行情客户端退出时会释放独占的行情订阅，交易客户端可继续使用原连接。
 
+订阅或退订的确认丢失时，适配器会等到重试时间，再[查询原连接的订阅明细](https://openapi.futunn.com/futu-api-doc/quote/query-subscription.html)。仅在该连接的市场、证券代码和订阅类型完全匹配、且已无本地使用者时退订。无法查询时保留待核实状态。重新订阅成功或连接被替换后，旧任务停止。
+
 ### 期权合约发现与订阅
 
 已连接的 `FutuInstrumentProvider` 可以单独查询到期日，也可以按调用方指定的日期加载[期权链](https://openapi.futunn.com/futu-api-doc/quote/get-option-chain.html)。加载合约不会订阅行情。
@@ -398,6 +400,8 @@ self.subscribe_option_chain(series, strike_range=strikes)
 行情和交易各自按 OpenD 送达顺序接收推送。停止一个客户端不会停止另一个。每个推送通道最多缓存 4096 帧，超过上限会断开共享连接，避免无提示地漏掉成交。启用 `reconnect` 后会重新订阅并对账。重连会丢弃旧会话的积压消息，断线期间的逐笔行情不会自动补齐。
 
 ## 订单与账户恢复
+
+下单、改单和撤单优先依据 [OpenD 返回码](https://openapi.futunn.com/futu-api-doc/ftapi/common.html)判断结果。`-100`（超时）、`-200`（断线）、`-400`（未知）及未识别的返回码都需要核实。错误消息的语言不影响判断。直接使用 Rust 扩展时，结果未知会抛出 `ConnectionError`，明确的网关拒绝会抛出 `RuntimeError`。调用方不要因超时自动重发。
 
 - **模拟交易** 根据订单推送的累计成交数量和均价推算增量成交。同一数量的重复推送不会再次计入。两次更新之间的多笔成交会合并，无法还原每笔原始成交。富途的[成交推送](https://openapi.futunn.com/futu-api-doc/trade/update-order-fill.html)和[当日成交查询](https://openapi.futunn.com/futu-api-doc/trade/get-order-fill-list.html)仅支持实盘。
 - **实盘交易** 使用逐笔成交推送。成交先于订单 ID 映射时，客户端最多暂存 1,024 条，等待 60 秒。超出窗口时需通过对账确认。

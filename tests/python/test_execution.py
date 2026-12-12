@@ -750,6 +750,15 @@ class TestOrderRecovery:
         assert order.status == OrderStatus.ACCEPTED
         h.rust.place_order.assert_called_once()
 
+    @pytest.mark.parametrize("code", [-100, -200, -400, -900])
+    def test_legacy_envelope_code_triggers_query_without_an_english_timeout_message(self, h, code):
+        h.rust.place_order.side_effect = RuntimeError(f"Place order failed: server error (retType={code}): 结果待确认")
+        h.rust.get_order_list.return_value = [h.order_push(remark="O-1")["order"]]
+        order = _submit(h)
+        assert order.status == OrderStatus.ACCEPTED
+        h.rust.place_order.assert_called_once()
+        h.rust.get_order_list.assert_called_once()
+
     @pytest.mark.parametrize("missing_id", [True, False])
     def test_unknown_submission_resolved_by_query(self, h, missing_id):
         if missing_id:
