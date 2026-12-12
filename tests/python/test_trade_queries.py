@@ -390,3 +390,130 @@ def test_failed_push_with_payload_is_never_applied(gateway, proto):
     assert "private" not in str(exc.value)
     server.push(proto, f_varint(1, 0) + fake)
     assert client.poll_push(ch, 2000)["data"]["trd_market"] == 1
+
+
+@pytest.mark.parametrize("method", ["get_order_list", "get_order_fill_list", "get_position_list", "get_order_fee"])
+def test_rejects_old_connection_results_even_when_the_account_is_unchanged(h, method):
+    h.rust.connection_generation.return_value = 3
+    h.rust.get_order_list.return_value = [h.order_push()["order"]]
+
+    def reconnect(*args):
+        h.rust.connection_generation.return_value = 4
+        return []
+
+    getattr(h.rust, method).side_effect = reconnect
+    command = interval(start=None, end=None)
+    with pytest.raises(RuntimeError, match="changed during query|query market 1"):
+        if method == "get_order_list":
+            h.run(h.client.generate_order_status_reports(command))
+        elif method == "get_order_fill_list":
+            h.run(h.client.generate_fill_reports(command))
+        elif method == "get_position_list":
+            h.run(h.client.generate_position_status_reports(command))
+        else:
+            fees(h, 555)
+    assert not h.events and not h.account_states
+
+
+def test_reconnect_during_history_read_stops_before_next_window(h):
+    h.rust.connection_generation.return_value = 3
+
+    def reconnect(*args, **kwargs):
+        h.rust.connection_generation.return_value = 4
+        return [h.fill_push()["fill"]]
+
+    h.rust.get_history_order_fill_list.side_effect = reconnect
+    with pytest.raises(RuntimeError, match="changed during query"):
+        h.run(h.client.generate_fill_reports(interval(start=START - timedelta(days=100))))
+    assert h.rust.get_history_order_fill_list.call_count == 1
+    h.rust.get_order_fill_list.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["account", "generation", "authorized_markets", "disconnect"])
+def test_stale_funds_cannot_overwrite_a_current_balance(h, change):
+    h.rust.connection_generation.return_value = 3
+    h.rust.get_funds.return_value = dict(currency=1, cash=900.0)
+    h.run(h.client._update_account_state(initial=True))
+
+    def stale_snapshot(*args):
+        if change == "account":
+            h.client._acc_id += 1
+        elif change == "generation":
+            h.rust.connection_generation.return_value = 4
+        elif change == "authorized_markets":
+            h.client._trd_market_auth_list = [2]
+        else:
+            h.rust.is_connected.return_value = False
+        return dict(currency=1, cash=5.0)
+
+    h.rust.get_funds.side_effect = stale_snapshot
+    h.run(h.client._update_account_state())
+    assert [float(state.balances[0].total) for state in h.account_states] == [900.0]
+
+
+def test_position_lookup_checks_the_session_after_requesting_missing_metadata(h):
+    h.rust.connection_generation.return_value = 3
+    h.rust.get_position_list.return_value = [dict(code="09988", sec_market=1, qty=1.58)]
+
+    def stale_metadata(*args):
+        h.rust.connection_generation.return_value = 4
+        return [dict(market=1, code="09988", sec_type=3, lot_size=100)]
+
+    h.rust.get_static_info.side_effect = stale_metadata
+    with pytest.raises(RuntimeError, match="changed during query"):
+        h.run(h.client.generate_position_status_reports(interval(instrument_id=None)))
+    assert h.rust.get_position_list.call_count == 1
+    assert all(i.id.symbol.value != "09988" for i in h.cache.instruments())
+
+
+def test_reconcile_deal_id_within_its_order_as_for_live_pushes(h):
+    first = h.fill_push(order_id=555, fill_id=9001)["fill"]
+    second = h.fill_push(order_id=556, fill_id=9001, qty=10.5)["fill"]
+    h.rust.get_order_fill_list.return_value = [first, second, first, second]
+    h.rust.get_history_order_fill_list.return_value = [dict(first, status=FUTU_FILL_STATUS_CANCELLED)]
+    rows = h.run(h.client.generate_fill_reports(interval()))
+    assert [(r.venue_order_id.value, r.trade_id.value, float(r.last_qty)) for r in rows] == [("556", "9001", 10.5)]
+
+
+def test_funds_without_market_access_do_not_send_a_request(h):
+    h.client._trd_market_auth_list = [2]
+    h.run(h.client._update_account_state())
+    h.rust.get_funds.assert_not_called()
+    assert not h.account_states
+
+
+def test_stale_request_waiting_for_quota_is_not_sent(h):
+    h.rust.connection_generation.return_value = 7
+
+    async def replace_session(*args):
+        h.rust.connection_generation.return_value = 8
+
+    h.client._query_limit = SimpleNamespace(acquire=replace_session)
+    with pytest.raises(RuntimeError, match="changed during query"):
+        h.run(h.client.generate_fill_reports(interval()))
+    h.rust.get_history_order_fill_list.assert_not_called()
+    h.rust.get_order_fill_list.assert_not_called()
+
+
+def test_same_position_from_two_authorized_markets_is_one_report(h):
+    position = dict(code="00700", sec_market=1, qty=1.58, average_cost_price=300.2345)
+    h.rust.get_position_list.side_effect = [[position], [dict(position, price=305)]]
+    rows = h.run(h.client.generate_position_status_reports(interval(instrument_id=None)))
+    assert [(r.instrument_id, float(r.quantity)) for r in rows] == [(HK_INSTRUMENT.id, 1.58)]
+
+
+@pytest.mark.parametrize("changes", [{"qty": 2}, {"qty": -1.58}, {"average_cost_price": 301.1234}])
+def test_contradictory_positions_do_not_silently_pick_one_snapshot(h, changes):
+    position = dict(code="00700", sec_market=1, qty=1.58, average_cost_price=300.2345)
+    h.rust.get_position_list.side_effect = [[position], [position | changes]]
+    with pytest.raises(RuntimeError, match="Conflicting OpenD positions"):
+        h.run(h.client.generate_position_status_reports(interval(instrument_id=None)))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_repeated_position_prefers_known_opening_cost(h, reverse):
+    position = dict(code="00700", sec_market=1, qty=1.58)
+    records = [[position], [dict(position, average_cost_price=300.2345)]]
+    h.rust.get_position_list.side_effect = records[::-1] if reverse else records
+    rows = h.run(h.client.generate_position_status_reports(interval(instrument_id=None)))
+    assert [r.avg_px_open for r in rows] == [Decimal("300.2345")]

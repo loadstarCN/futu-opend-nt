@@ -585,6 +585,7 @@ class TestAccountRefresh:
     @pytest.mark.parametrize("market,currency", [(1, 1), (2, 2), (3, 3), (4, 3), (5, 1)])
     def test_unified_account_requests_settlement_currency(self, h, market, currency):
         h.client._trd_market = market
+        h.client._trd_market_auth_list = [market]
         h.rust.get_funds.return_value = {
             "cash_info_list": [{"currency": 1, "cash": 123}, {"currency": 2, "cash": 45}],
         }

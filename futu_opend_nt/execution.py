@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -202,6 +202,16 @@ def parse_funds_to_margins(funds: dict, currency: Currency) -> list[MarginBalanc
 
 
 type _OrderTerms = tuple[Quantity, Price | None, Price | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _QuerySession:
+    """Identity of the OpenD session that owns all pages of a trade query."""
+
+    env: int
+    account: int
+    markets: frozenset[int]
+    generation: int
 
 
 @dataclass(slots=True)
@@ -576,11 +586,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         """Query funds; ``None`` when OpenD could not be queried."""
         currency = Currency.from_str(FUTU_TRD_MARKET_TO_CURRENCY.get(self._trd_market, "USD"))
         try:
-            funds = await asyncio.to_thread(
-                self._client.get_funds,
-                self._trd_env,
-                self._acc_id,
-                self._trd_market,
+            funds = await self._read_trade(
+                self._query_session(), self._trd_market, self._client.get_funds,
                 FUTU_TRD_MARKET_TO_FUTU_CURRENCY.get(self._trd_market, FUTU_CURRENCY_USD),
             )
         except Exception as e:
@@ -1156,10 +1163,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if self._submission_confirmed(order):
             return True
         key = order.client_order_id.value
-        env, account = self._trd_env, self._acc_id
+        session = self._query_session()
         try:
             rows = await self._fetch_orders([market])
-            self._check_query_account(env, account, market)
+            self._check_query_session(session, market)
             if self._submission_confirmed(order):
                 return True  # a push settled the request while the snapshot was in flight
             venue = self._cache.venue_order_id(order.client_order_id)
@@ -1177,13 +1184,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if row.get("order_status") == FUTU_ORDER_STATUS_TIMEOUT:
                 self._replay_early_fills(matched)
                 return self._submission_confirmed(order)
-            if env == FUTU_TRD_ENV_REAL and row.get("fill_qty"):
+            if session.env == FUTU_TRD_ENV_REAL and row.get("fill_qty"):
                 # Replay confirmed deals before a terminal order status. Keep
                 # the newest version even when an older snapshot arrived last.
-                deals = await self._query_trade_rows(market, fills=True)
-                self._check_query_account(env, account, market)
+                deals = await self._query_trade_rows(session, market, fills=True)
                 self._replay_early_fills(matched, deals)
-            self._handle_push_order({"acc_id": account, "trd_env": env, "order": row})
+            self._handle_push_order({"acc_id": session.account, "trd_env": session.env, "order": row})
             return self._submission_confirmed(order)
         except Exception as exc:
             self._log.warning(f"Cannot verify {key}: {exc}")
@@ -1200,7 +1206,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             try:
                 for delay in _CONFIRMATION_DELAYS:
                     await asyncio.sleep(delay)
-                    self._check_query_account(env, account, market)
+                    # Each attempt may use a fresh connection, but never a different account.
+                    if (env, account) != (self._trd_env, self._acc_id) or market not in self._trd_market_auth_list:
+                        break
                     if await self._lookup_confirmation(order, market):
                         return
                 self._log.error(f"Unresolved submission {key}, reconcile with OpenD before placing another order")
@@ -1367,12 +1375,27 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             return list(dict.fromkeys(self._trd_market_auth_list))
         return [self._trd_market_for(instrument_id)]
 
-    def _check_query_account(self, env: int, account: int, market: int) -> None:
-        if (env, account) != (self._trd_env, self._acc_id) or market not in self._trd_market_auth_list:
-            raise RuntimeError("Trading account or authorized markets changed during query")
+    def _query_session(self) -> _QuerySession:
+        return _QuerySession(
+            self._trd_env, self._acc_id, frozenset(self._trd_market_auth_list), self._conn.generation,
+        )
+
+    def _check_query_session(self, session: _QuerySession, market: int) -> None:
+        if market not in session.markets or session != self._query_session() or not self._conn.is_connected:
+            raise RuntimeError("Trading account, authorized markets or connection changed during query")
+
+    async def _read_trade[T](
+        self, session: _QuerySession, market: int, method: Callable[..., T], *args: Any, **kwargs: Any,
+    ) -> T:
+        """Guard both a delayed request (e.g. waiting for quota) and its response."""
+        self._check_query_session(session, market)
+        value = await asyncio.to_thread(method, session.env, session.account, market, *args, **kwargs)
+        self._check_query_session(session, market)
+        return value
 
     async def _query_trade_rows(
         self,
+        session: _QuerySession,
         market: int,
         *,
         fills: bool,
@@ -1381,8 +1404,6 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         end: datetime | None = None,
     ) -> list[dict]:
         """Query current records plus any explicitly requested historical interval."""
-        account = self._acc_id
-        args = (self._trd_env, account, market)
         current = self._client.get_order_fill_list if fills else self._client.get_order_list
         rows: list[dict] = []
         if start is not None or end is not None:
@@ -1391,16 +1412,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if instrument_id is not None and not is_spread_id(instrument_id):
                 codes = [instrument_id.symbol.value]
             for begin, finish in trade_history_windows(market, start, end, self._clock.utc_now()):
-                await self._query_limit.acquire(account, method)
-                self._check_query_account(*args)
-                batch = await asyncio.to_thread(
-                    getattr(self._client, method), *args, begin_time=begin, end_time=finish, codes=codes,
+                await self._query_limit.acquire(session.account, method)
+                batch = await self._read_trade(
+                    session, market, getattr(self._client, method), begin_time=begin, end_time=finish, codes=codes,
                 )
                 rows.extend(batch)
         # Today's records may not be archived yet. Prefer current rows on an exact tie.
-        self._check_query_account(*args)
-        active = await asyncio.to_thread(current, *args)
-        self._check_query_account(*args)
+        active = await self._read_trade(session, market, current)
         return [*active, *rows]
 
     async def _fetch_orders(
@@ -1412,10 +1430,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         end: datetime | None = None,
     ) -> list[dict]:
         snapshots: dict[str, dict] = {}
+        session = self._query_session()
         for market in markets:
             try:
                 rows = await self._query_trade_rows(
-                    market, fills=False, instrument_id=instrument_id, start=start, end=end,
+                    session, market, fills=False, instrument_id=instrument_id, start=start, end=end,
                 )
             except ValueError:
                 raise
@@ -1537,27 +1556,28 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         start, end = trade_history_bounds(
             getattr(command, "start", None), getattr(command, "end", None), self._clock.utc_now(),
         )
-        latest: dict[str, dict] = {}
+        session = self._query_session()
+        latest: dict[tuple[str, str], dict] = {}
         for market in self._markets_for(command.instrument_id):
             fills = await self._query_trade_rows(
-                market, fills=True, instrument_id=command.instrument_id,
+                session, market, fills=True, instrument_id=command.instrument_id,
                 start=start, end=end,
             )
             for row in fills:
-                _, key = fill_ids(row)
-                if key is None:
+                order_id, fill_id = fill_ids(row)
+                if order_id is None or fill_id is None:
                     continue
+                key = (order_id, fill_id)
                 version = fill_revision(row)
                 if key not in latest or version > fill_revision(latest[key]):
                     latest[key] = row
 
         ts_init = self._clock.timestamp_ns()
         reports: list[FillReport] = []
-        for row in latest.values():
+        for (order_id, _), row in latest.items():
             if row.get("status") == FUTU_FILL_STATUS_CANCELLED:
                 continue
-            order_id, _ = fill_ids(row)
-            if order_id is None or (venue_order_id is not None and order_id != venue_order_id.value):
+            if venue_order_id is not None and order_id != venue_order_id.value:
                 continue
             iid = self._report_id(row, command.instrument_id)
             if iid is None:
@@ -1596,10 +1616,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if not ids:
             return []
         market = self._trd_market_for(instrument_id)
-        env, account = self._trd_env, self._acc_id
+        session = self._query_session()
         start, end = trade_history_bounds(start, end, self._clock.utc_now())
         orders = await self._query_trade_rows(
-            market, fills=False, instrument_id=instrument_id, start=start, end=end,
+            session, market, fills=False, instrument_id=instrument_id, start=start, end=end,
         )
         # OpenD's fee endpoint accepts only server orderIDEx values. A numeric
         # VenueOrderId is not interchangeable with its extended ID.
@@ -1626,10 +1646,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
         results: dict[str, dict] = {}
         for batch in batched((extended[key] for key in ids if key in extended), 400):
-            await self._query_limit.acquire(account, "get_order_fee")
-            self._check_query_account(env, account, market)
-            rows = await asyncio.to_thread(self._client.get_order_fee, env, account, market, list(batch))
-            self._check_query_account(env, account, market)
+            await self._query_limit.acquire(session.account, "get_order_fee")
+            rows = await self._read_trade(session, market, self._client.get_order_fee, list(batch))
             expected = set(batch)
             for row in rows:
                 ex_id = row.get("order_id_ex")
@@ -1647,39 +1665,49 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     async def generate_position_status_reports(self, command) -> list[PositionStatusReport]:
         """Generate position status reports across the authorized markets."""
         ts_init = self._clock.timestamp_ns()
-        reports: list[PositionStatusReport] = []
-        seen: set[str] = set()
+        reports: dict[InstrumentId, PositionStatusReport] = {}
+        session = self._query_session()
 
         for market in self._markets_for(command.instrument_id):
-            positions = await asyncio.to_thread(
-                self._client.get_position_list, self._trd_env, self._acc_id, market,
-            )
+            positions = await self._read_trade(session, market, self._client.get_position_list)
             for pos_dict in positions:
                 iid = self._report_id(pos_dict, command.instrument_id)
-                if iid is None or str(iid) in seen:
+                if iid is None:
                     continue
-                instrument = await self._ensure_instrument(pos_dict, iid)
+                instrument = self._instrument_for(iid)
+                if instrument is None:
+                    instrument = await self._load_position_instrument(pos_dict, iid)
+                    self._check_query_session(session, market)
+                    if instrument is not None:
+                        self._cache.add_instrument(instrument)
                 report = parse_futu_position_to_report(
                     pos_dict, self.account_id_str, instrument, ts_init, instrument_id=iid,
                 )
-                seen.add(str(iid))
-                reports.append(report)
+                # Unified accounts can return the same net position on several
+                # market routes. A partial or conflicting snapshot is not additive.
+                previous = reports.get(iid)
+                if previous is not None:
+                    if (
+                        previous.position_side != report.position_side or previous.quantity != report.quantity
+                        or (previous.avg_px_open is not None and report.avg_px_open is not None
+                            and previous.avg_px_open != report.avg_px_open)
+                    ):
+                        raise RuntimeError(f"Conflicting OpenD positions for {iid}, repeat reconciliation")
+                    if report.avg_px_open is None:
+                        continue
+                reports[iid] = report
         self._log.info(f"Generated {len(reports)} position reports")
-        return reports
+        return list(reports.values())
 
-    async def _ensure_instrument(self, pos_dict: dict, instrument_id: InstrumentId):
-        """Load a position's instrument into the cache when missing (needed for reconciliation)."""
+    async def _load_position_instrument(self, pos_dict: dict, instrument_id: InstrumentId):
+        """Fetch missing metadata. Only the caller can validate the session before caching it."""
         qot_market = sec_market_to_qot_market(pos_dict.get("sec_market"))
         code = pos_dict["code"]
-        instrument = self._instrument_for(instrument_id)
-        if instrument is not None:
-            return instrument
         try:
             static_info = await asyncio.to_thread(self._client.get_static_info, [(qot_market, code)])
             for info in static_info or []:
                 inst = parse_futu_instrument(info, self._clock.timestamp_ns(), requested_id=instrument_id)
                 if inst is not None:
-                    self._cache.add_instrument(inst)
                     return inst
         except Exception as e:
             self._log.warning(f"Auto-load instrument failed for {instrument_id}: {e}")
