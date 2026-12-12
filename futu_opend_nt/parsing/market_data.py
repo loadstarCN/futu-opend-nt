@@ -34,14 +34,21 @@ from nautilus_trader.model.objects import Price, Quantity
 
 from futu_opend_nt.constants import (
     FUTU_KL_TYPE_1MIN,
+    FUTU_KL_TYPE_3MIN,
     FUTU_KL_TYPE_5MIN,
+    FUTU_KL_TYPE_10MIN,
     FUTU_KL_TYPE_15MIN,
     FUTU_KL_TYPE_30MIN,
     FUTU_KL_TYPE_60MIN,
+    FUTU_KL_TYPE_120MIN,
+    FUTU_KL_TYPE_180MIN,
+    FUTU_KL_TYPE_240MIN,
     FUTU_KL_TYPE_DAY,
     FUTU_KL_TYPE_MONTH,
+    FUTU_KL_TYPE_QUARTER,
     FUTU_KL_TYPE_TO_SUB_TYPE,
     FUTU_KL_TYPE_WEEK,
+    FUTU_KL_TYPE_YEAR,
     FUTU_SUB_TYPE_TO_KL_TYPE,
     FUTU_TICKER_DIR_ASK,
     FUTU_TICKER_DIR_BID,
@@ -62,15 +69,6 @@ _TERMINAL_STATUSES = {
     12: "Expired",
     13: "Delisted",
 }
-
-_MINUTE_STEP_TO_KL_TYPE: dict[int, int] = {
-    1: FUTU_KL_TYPE_1MIN,
-    5: FUTU_KL_TYPE_5MIN,
-    15: FUTU_KL_TYPE_15MIN,
-    30: FUTU_KL_TYPE_30MIN,
-    60: FUTU_KL_TYPE_60MIN,
-}
-
 
 def _finite_number(value: Any) -> bool:
     return type(value) in (float, int) and math.isfinite(value)
@@ -191,21 +189,8 @@ def seconds_to_ns(seconds: float | None, default: int) -> int:
 
 
 def bar_spec_to_futu_kl_type(spec: BarSpecification) -> int | None:
-    """Convert NautilusTrader BarSpecification to Futu KLType.
-
-    ``60-MINUTE`` and ``1-HOUR`` both map to the 60-minute K-line.
-    """
-    if spec.aggregation == BarAggregation.MINUTE:
-        return _MINUTE_STEP_TO_KL_TYPE.get(spec.step)
-    if spec.aggregation == BarAggregation.HOUR:
-        return FUTU_KL_TYPE_60MIN if spec.step == 1 else None
-    if spec.aggregation == BarAggregation.DAY:
-        return FUTU_KL_TYPE_DAY if spec.step == 1 else None
-    if spec.aggregation == BarAggregation.WEEK:
-        return FUTU_KL_TYPE_WEEK if spec.step == 1 else None
-    if spec.aggregation == BarAggregation.MONTH:
-        return FUTU_KL_TYPE_MONTH if spec.step == 1 else None
-    return None
+    """OpenD publishes trade bars only. Never label them as bid, ask or midpoint bars."""
+    return _BAR_SPEC_TO_KL_TYPE.get(spec)
 
 
 def bar_spec_to_futu_sub_type(spec: BarSpecification) -> int | None:
@@ -221,17 +206,25 @@ def futu_sub_type_to_kl_type(sub_type: int) -> int | None:
     return FUTU_SUB_TYPE_TO_KL_TYPE.get(sub_type)
 
 
-# KLType -> canonical BarSpecification (60-minute is reported as 1-HOUR)
+# One canonical mapping keeps subscriptions, pushes and historical requests aligned.
 _KL_TYPE_TO_BAR_SPEC: dict[int, BarSpecification] = {
     FUTU_KL_TYPE_1MIN: BarSpecification(1, BarAggregation.MINUTE, PriceType.LAST),
+    FUTU_KL_TYPE_3MIN: BarSpecification(3, BarAggregation.MINUTE, PriceType.LAST),
     FUTU_KL_TYPE_5MIN: BarSpecification(5, BarAggregation.MINUTE, PriceType.LAST),
+    FUTU_KL_TYPE_10MIN: BarSpecification(10, BarAggregation.MINUTE, PriceType.LAST),
     FUTU_KL_TYPE_15MIN: BarSpecification(15, BarAggregation.MINUTE, PriceType.LAST),
     FUTU_KL_TYPE_30MIN: BarSpecification(30, BarAggregation.MINUTE, PriceType.LAST),
     FUTU_KL_TYPE_60MIN: BarSpecification(1, BarAggregation.HOUR, PriceType.LAST),
+    FUTU_KL_TYPE_120MIN: BarSpecification(2, BarAggregation.HOUR, PriceType.LAST),
+    FUTU_KL_TYPE_180MIN: BarSpecification(3, BarAggregation.HOUR, PriceType.LAST),
+    FUTU_KL_TYPE_240MIN: BarSpecification(4, BarAggregation.HOUR, PriceType.LAST),
     FUTU_KL_TYPE_DAY: BarSpecification(1, BarAggregation.DAY, PriceType.LAST),
     FUTU_KL_TYPE_WEEK: BarSpecification(1, BarAggregation.WEEK, PriceType.LAST),
     FUTU_KL_TYPE_MONTH: BarSpecification(1, BarAggregation.MONTH, PriceType.LAST),
+    FUTU_KL_TYPE_QUARTER: BarSpecification(3, BarAggregation.MONTH, PriceType.LAST),
+    FUTU_KL_TYPE_YEAR: BarSpecification(1, BarAggregation.YEAR, PriceType.LAST),
 }
+_BAR_SPEC_TO_KL_TYPE = {spec: kind for kind, spec in _KL_TYPE_TO_BAR_SPEC.items()}
 
 
 def futu_kl_type_to_bar_spec(kl_type: int) -> BarSpecification | None:
@@ -251,6 +244,8 @@ def bar_spec_duration_ns(spec: BarSpecification) -> int:
         return spec.step * 7 * 86_400 * 1_000_000_000
     if spec.aggregation == BarAggregation.MONTH:
         return spec.step * 30 * 86_400 * 1_000_000_000
+    if spec.aggregation == BarAggregation.YEAR:
+        return spec.step * 365 * 86_400 * 1_000_000_000
     return 0
 
 

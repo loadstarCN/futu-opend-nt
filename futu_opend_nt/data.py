@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
@@ -68,6 +69,7 @@ _DEFAULT_LOOKBACK = {
     BarAggregation.DAY: timedelta(days=730),
     BarAggregation.WEEK: timedelta(days=3650),
     BarAggregation.MONTH: timedelta(days=7300),
+    BarAggregation.YEAR: timedelta(days=7300),
 }
 
 
@@ -427,8 +429,11 @@ class FutuLiveDataClient(LiveMarketDataClient):
             return  # late update for a bar already emitted as complete
 
         partial = self._partial_bars.get(bar_type)
-        if partial is not None and bar.ts_event > partial.ts_event:
-            self._emit_complete_bar(bar_type, partial)
+        if partial is not None:
+            if bar.ts_event < partial.ts_event:
+                return  # A replay must not replace a newer in-progress bar.
+            if bar.ts_event > partial.ts_event:
+                self._emit_complete_bar(bar_type, partial)
         self._partial_bars[bar_type] = bar
 
         if self._config.handle_revised_bars:
@@ -447,8 +452,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 await asyncio.sleep(1.0)
                 now_ns = self._clock.timestamp_ns()
                 for bar_type, bar in list(self._partial_bars.items()):
-                    duration = bar_spec_duration_ns(bar_type.spec)
-                    if duration and now_ns >= bar.ts_event + duration + _BAR_FLUSH_GRACE_NS:
+                    if now_ns >= _bar_period_end_ns(bar_type, bar.ts_event) + _BAR_FLUSH_GRACE_NS:
                         self._partial_bars.pop(bar_type, None)
                         self._emit_complete_bar(bar_type, bar)
         except asyncio.CancelledError:
@@ -872,6 +876,31 @@ def _in_time_range[T: Data](rows: list[T], request: Any) -> list[T]:
     ]
 
 
+def _bar_period_end_ns(bar_type: BarType, ts_event: int) -> int:
+    """Calendar periods roll at local midnight, independent of month length or DST."""
+    spec = bar_type.spec
+    unit = spec.aggregation
+    if unit in (BarAggregation.MINUTE, BarAggregation.HOUR):
+        return ts_event + bar_spec_duration_ns(spec)
+
+    market, _ = instrument_id_to_futu_security(bar_type.instrument_id)
+    zone = ZoneInfo(FUTU_QOT_MARKET_TO_TZ.get(market, "UTC"))
+    local = datetime.fromtimestamp(ts_event // 1_000_000_000, zone)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    if unit == BarAggregation.DAY:
+        boundary = midnight + timedelta(days=1)
+    elif unit == BarAggregation.WEEK:
+        boundary = midnight + timedelta(days=7 - midnight.weekday())
+    elif unit == BarAggregation.MONTH:
+        next_month = ((midnight.month - 1) // spec.step + 1) * spec.step
+        boundary = midnight.replace(year=midnight.year + next_month // 12, month=next_month % 12 + 1, day=1)
+    elif unit == BarAggregation.YEAR:
+        boundary = midnight.replace(year=midnight.year + 1, month=1, day=1)
+    else:
+        raise ValueError(f"Unsupported bar type: {bar_type}")
+    return int(boundary.timestamp()) * 1_000_000_000
+
+
 def _format_futu_time(dt: datetime, market: int, intraday: bool) -> str:
     """Format a datetime for OpenD history requests in the market's local time."""
     if dt.tzinfo is None:
@@ -879,8 +908,6 @@ def _format_futu_time(dt: datetime, market: int, intraday: bool) -> str:
     tz_name = FUTU_QOT_MARKET_TO_TZ.get(market)
     if tz_name:
         try:
-            from zoneinfo import ZoneInfo
-
             dt = dt.astimezone(ZoneInfo(tz_name))
         except Exception:
             dt = dt.astimezone(UTC)

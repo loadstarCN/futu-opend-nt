@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, call
 
 import pandas as pd
 import pytest
@@ -13,9 +13,17 @@ from nautilus_trader.data import messages
 from nautilus_trader.data.engine import DataEngine
 from nautilus_trader.model.data import BarSpecification, BarType, OrderBookDeltas
 from nautilus_trader.model.enums import AggregationSource, BarAggregation, PriceType
+from nautilus_trader.model.identifiers import InstrumentId
 
+from futu_opend_nt.data import _bar_period_end_ns
+from futu_opend_nt.parsing.market_data import (
+    bar_spec_to_futu_kl_type,
+    bar_spec_to_futu_sub_type,
+    futu_kl_type_to_bar_spec,
+    futu_sub_type_to_kl_type,
+)
 from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint
-from tests.python.test_data_live import IID, Harness, book_push
+from tests.python.test_data_live import IID, Harness, book_push, kl_push
 
 START = pd.Timestamp("2024-06-14T01:30:00Z")
 END = START + timedelta(minutes=1)
@@ -270,3 +278,84 @@ def test_order_book_query_and_push_agree_over_tcp(gateway):
     assert book["svr_recv_time_ask_timestamp"] == 1718400001.0
     assert book["bids"][0]["order_count"] == 2
     assert book["code"] == "00700" and book["market"] == 1
+
+
+# Numeric values are from OpenD Qot_Common.proto, independent of the adapter's mappings.
+@pytest.mark.parametrize(
+    "period,kl_type,sub_type",
+    [
+        ("1-MINUTE", 1, 11),
+        ("3-MINUTE", 10, 17),
+        ("5-MINUTE", 6, 7),
+        ("10-MINUTE", 12, 18),
+        ("15-MINUTE", 7, 8),
+        ("30-MINUTE", 8, 9),
+        ("1-HOUR", 9, 10),
+        ("2-HOUR", 13, 19),
+        ("3-HOUR", 14, 20),
+        ("4-HOUR", 15, 21),
+        ("1-DAY", 2, 6),
+        ("1-WEEK", 3, 12),
+        ("1-MONTH", 4, 13),
+        ("3-MONTH", 11, 15),
+        ("1-YEAR", 5, 16),
+    ],
+)
+def test_native_bar_period_round_trip_and_stream_lifecycle(h, period, kl_type, sub_type):
+    bt = BarType.from_str(f"{IID}-{period}-LAST-EXTERNAL")
+    assert bar_spec_to_futu_sub_type(bt.spec) == sub_type
+    assert bar_spec_to_futu_kl_type(bt.spec) == kl_type
+    assert futu_kl_type_to_bar_spec(kl_type) == bt.spec
+    assert futu_sub_type_to_kl_type(sub_type) == kl_type
+    h.run(h.client._subscribe_bars(bt))
+    assert (1, "00700", sub_type) in h.client._active_streams
+    h.client._handle_push_kl(kl_push(START.timestamp(), 345.1, kl_type=kl_type))
+    next_bar = _bar_period_end_ns(bt, START.value)
+    h.client._handle_push_kl(kl_push(next_bar / 1_000_000_000, 345.2, kl_type=kl_type))
+    assert len(h.data) == 1 and h.data[0].bar_type == bt
+    h.run(h.client._unsubscribe_bars(bt))
+    assert bt not in h.client._partial_bars
+    assert h.rust.subscribe.call_args_list == [
+        call([(1, "00700")], [sub_type], True),
+        call([(1, "00700")], [sub_type], False),
+    ]
+    h.rust.get_history_kl.return_value = []
+    req = messages.RequestBars(bt, START, END, 10, h.client.id, IID.venue, None, UUID4(), h.clock.timestamp_ns(), {})
+    response = collect(h, "bars", req)
+    assert "futu_error" not in response.params
+    assert h.rust.get_history_kl.call_args.args[3] == kl_type
+
+
+@pytest.mark.parametrize(
+    "period,opening,expected",
+    [
+        ("1-MONTH", "2024-02-01", "2024-03-01"),
+        ("1-MONTH", "2025-02-01", "2025-03-01"),
+        ("3-MONTH", "2024-12-30", "2025-01-01"),
+        ("3-MONTH", "2024-04-01", "2024-07-01"),
+        ("1-YEAR", "2024-01-02", "2025-01-01"),
+        ("1-DAY", "2024-03-10", "2024-03-11"),
+        ("1-DAY", "2024-11-03", "2024-11-04"),
+        ("1-WEEK", "2024-03-04", "2024-03-11"),
+    ],
+)
+def test_calendar_periods_close_on_the_next_local_boundary(period, opening, expected):
+    iid = InstrumentId.from_str("AAPL.NASDAQ")
+    bt = BarType.from_str(f"{iid}-{period}-LAST-EXTERNAL")
+    zone = "America/New_York"
+    assert _bar_period_end_ns(bt, pd.Timestamp(opening, tz=zone).value) == pd.Timestamp(expected, tz=zone).value
+
+
+def test_first_replayed_bar_cannot_overwrite_a_later_incomplete_bar(h):
+    bt = BarType.from_str(f"{IID}-1-MINUTE-LAST-EXTERNAL")
+    h.run(h.client._subscribe_bars(bt))
+    for timestamp, close in [(120, 345.2), (60, 345.1), (180, 345.3)]:
+        h.client._handle_push_kl(kl_push(START.timestamp() + timestamp, close))
+    assert [float(bar.close) for bar in h.data] == [345.2]
+
+
+@pytest.mark.parametrize("price_type", [PriceType.BID, PriceType.ASK, PriceType.MID])
+def test_trade_bars_must_not_be_mapped_to_another_price_type(price_type):
+    spec = BarSpecification(5, BarAggregation.MINUTE, price_type)
+    assert bar_spec_to_futu_kl_type(spec) is None
+    assert bar_spec_to_futu_sub_type(spec) is None

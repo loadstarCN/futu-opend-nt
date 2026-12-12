@@ -223,6 +223,19 @@ futu-opend-nt doctor --quotes-only --instrument 00700.HKEX --json
 
 行情查询失败时，适配器会记录错误，并用原请求 ID 返回空结果。适配器发出的响应参数中，`futu_error=query_failed` 表示查询失败，`unsupported` 表示不支持该请求。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
 
+### K 线周期
+
+历史查询与实时订阅共用下表，价格类型为 `LAST`，数据源为 `EXTERNAL`。例如 `00700.HKEX-3-MINUTE-LAST-EXTERNAL`。每个周期直接对应 [OpenD 的 K 线类型](https://openapi.futunn.com/futu-api-doc/quote/quote.html)。
+
+| NautilusTrader 周期 | 支持的步长 |
+|---|---|
+| `MINUTE` | 1、3、5、10、15、30 |
+| `HOUR` | 1、2、3、4 |
+| `DAY`、`WEEK`、`YEAR` | 1 |
+| `MONTH` | 1（月线）、3（季线） |
+
+下一根 K 线到达时，客户端会发出上一根完成的 K 线。没有后续推送时，日线及更长周期按市场当地的日历边界结束，保留 2 秒宽限。该边界不会预测交易所的休市或提前收盘时间。
+
 ### 十档盘口
 
 在策略中调用 `self.subscribe_order_book_depth(instrument_id, depth=10)`，通过 `on_order_book_depth` 接收 `OrderBookDepth10`。盘口按实际权限返回，缺失档位使用空委托填充。每档的委托笔数来自 OpenD。同一证券的一档报价、十档快照和 L2 增量共用一次盘口订阅。OpenD 不提供历史十档回放，历史深度请求返回空列表。

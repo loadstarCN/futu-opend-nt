@@ -218,8 +218,8 @@ class TestBarSpecConversionsExtended:
         assert bar_spec_to_futu_kl_type(spec) == FUTU_KL_TYPE_60MIN
 
     def test_unsupported_minute_step(self):
-        """Step=3 minutes is not supported by Futu."""
-        spec = BarSpecification(3, BarAggregation.MINUTE, PriceType.LAST)
+        """Step=4 minutes is not supported by Futu."""
+        spec = BarSpecification(4, BarAggregation.MINUTE, PriceType.LAST)
         assert bar_spec_to_futu_sub_type(spec) is None
         assert bar_spec_to_futu_kl_type(spec) is None
 
@@ -242,9 +242,9 @@ class TestBarSpecConversionsExtended:
         assert bar_spec_to_futu_kl_type(hour) == FUTU_KL_TYPE_60MIN
         assert bar_spec_to_futu_sub_type(hour) == FUTU_SUB_TYPE_KL_60MIN
 
-    def test_hour_2_not_supported(self):
-        """HOUR with step=2 is not supported by Futu."""
-        spec = BarSpecification(2, BarAggregation.HOUR, PriceType.LAST)
+    def test_hour_6_not_supported(self):
+        """HOUR with step=6 is not supported by Futu."""
+        spec = BarSpecification(6, BarAggregation.HOUR, PriceType.LAST)
         assert bar_spec_to_futu_sub_type(spec) is None
         assert bar_spec_to_futu_kl_type(spec) is None
 

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Map native 3- and 10-minute, 2- to 4-hour, quarterly and yearly OpenD bars. Use market-local calendar boundaries, protect in-progress bars from stale updates and accept only LAST price bars.
 - Complete failed or unsupported market data requests once. Preserve order book timestamps, filter by event time and reject mismatched securities, missing payloads and incomplete history pagination.
 - Replace the old connection script with read-only diagnostics. Use `doctor --quotes-only` to skip account access and `--instrument CODE.VENUE` to verify metadata and a snapshot.
 - Expose on-demand order fees for live accounts with typed totals and line items, batched server ID lookup and explicit missing values. Keep order totals separate from fill commissions.
