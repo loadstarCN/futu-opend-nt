@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from itertools import batched
@@ -564,10 +564,13 @@ class FutuLiveDataClient(LiveMarketDataClient):
     # ------------------------------------------------------------------
 
     def _supports_market_data(self, instrument_id: InstrumentId) -> bool:
-        if not is_spread_id(instrument_id):
-            return True
-        self._log.warning(f"No direct market data for {instrument_id}. Request the individual option legs.")
-        return False
+        if is_spread_id(instrument_id):
+            self._log.warning(f"No direct market data for {instrument_id}. Request the individual option legs.")
+            return False
+        if not instrument_id_to_futu_security(instrument_id)[0]:
+            self._log.warning(f"Unsupported OpenD market for {instrument_id}")
+            return False
+        return True
 
     def _session_options(self, market: int, kl_type: int | None) -> dict[str, int]:
         # A missing K-line type denotes the ticker stream, never level-1/depth.
@@ -954,13 +957,12 @@ class FutuLiveDataClient(LiveMarketDataClient):
         if not requests:
             return []
         securities = dict.fromkeys(key for _, key in requests)
-        generation = self._conn.generation
+        session = self._check_quote_session()
         states = {}
         for batch in batched(securities, 400):
             await self._conn.market_state_limit.acquire()
-            self._check_quote_session(generation)
-            rows = await asyncio.to_thread(self._client.get_market_state, list(batch))
-            self._check_quote_session(generation)
+            self._check_quote_session(session)
+            rows = await self._read_quote(self._client.get_market_state, list(batch))
             states.update(market_state_rows(rows, batch))
         return [FutuMarketState(iid, *states[key]) for iid, key in requests]
 
@@ -977,16 +979,26 @@ class FutuLiveDataClient(LiveMarketDataClient):
         Both dates are inclusive. OpenD's calendar does not reflect unscheduled closures.
         """
         calendar, first, last, security = calendar_request(start, end, market, instrument_id)
-        generation = self._conn.generation
+        session = self._check_quote_session()
         await self._conn.trading_days_limit.acquire()
-        self._check_quote_session(generation)
-        rows = await asyncio.to_thread(self._client.request_trade_date, calendar, first, last, security)
-        self._check_quote_session(generation)
+        self._check_quote_session(session)
+        rows = await self._read_quote(self._client.request_trade_date, calendar, first, last, security)
         return trading_days(rows, start, end)
 
-    def _check_quote_session(self, generation: int) -> None:
-        if not self._conn.is_connected or self._conn.generation != generation or self._quote_owner is None:
+    def _check_quote_session(self, expected: tuple[int, object] | None = None) -> tuple[int, object]:
+        # A peer may keep the same socket alive across this client's stop/start.
+        if self._quote_owner is None or not self._conn.is_connected:
             raise ConnectionError("OpenD quote session ended during query")
+        current = self._conn.generation, self._quote_owner
+        if expected is not None and current != expected:
+            raise ConnectionError("OpenD quote session changed during query")
+        return current
+
+    async def _read_quote[T](self, method: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+        session = self._check_quote_session()
+        result = await asyncio.to_thread(method, *args, **kwargs)
+        self._check_quote_session(session)
+        return result
 
     async def _request_forward_prices(self, request) -> None:
         # Complete the native option-chain bootstrap. OpenD does not provide
@@ -994,10 +1006,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
         self._handle_forward_prices([], request.id, request.params)
 
     async def _fresh_instruments(self, ids: list[InstrumentId]) -> dict[InstrumentId, Instrument]:
-        generation = self._conn.generation
-        self._check_quote_session(generation)
+        session = self._check_quote_session()
         instruments = await self._instrument_provider.fetch_ids_async(ids, ts_init=self._clock.timestamp_ns())
-        self._check_quote_session(generation)
+        self._check_quote_session(session)
         return {instrument.id: instrument for instrument in instruments}
 
     async def _request_instrument(self, request) -> None:
@@ -1032,10 +1043,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
         venue: Venue = request.venue
         params = request.params
         try:
-            generation = self._conn.generation
-            self._check_quote_session(generation)
+            session = self._check_quote_session()
             instruments = await self._instrument_provider.fetch_venue_async(venue, ts_init=self._clock.timestamp_ns())
-            self._check_quote_session(generation)
+            self._check_quote_session(session)
             for instrument in instruments:
                 self._instrument_provider.add(instrument)
         except Exception as e:
@@ -1051,7 +1061,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
         if self._supports_market_data(iid):
             security = instrument_id_to_futu_security(iid)
             try:
-                rows = await asyncio.to_thread(self._client.get_security_snapshot, [security])
+                rows = await self._read_quote(self._client.get_security_snapshot, [security])
                 instrument = self._instrument_for(iid)
                 ts_init = self._clock.timestamp_ns()
                 if any((row["market"], row["code"]) != security for row in rows):
@@ -1064,6 +1074,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
             except Exception as e:
                 self._log.error(f"Failed to request quote ticks for {iid}: {e}")
                 params = _error_params(request)
+        else:
+            params = _error_params(request, "unsupported")
         self._handle_quote_ticks(iid, ticks, request.id, request.start, request.end, params)
 
     async def _request_trade_ticks(self, request) -> None:
@@ -1076,7 +1088,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             limit = request.limit
             max_ret = min(1000, limit) if limit and limit > 0 else 100
             try:
-                rows = await asyncio.to_thread(self._client.get_ticker, market, code, max_ret)
+                rows = await self._read_quote(self._client.get_ticker, market, code, max_ret)
                 ts_init = self._clock.timestamp_ns()
                 instrument = self._instrument_for(iid)
                 # An explicit query must never consume or depend on the live replay window.
@@ -1096,6 +1108,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
             except Exception as e:
                 self._log.error(f"Failed to request trade ticks for {iid}: {e}")
                 params = _error_params(request)
+        else:
+            params = _error_params(request, "unsupported")
         self._handle_trade_ticks(iid, ticks, request.id, request.start, request.end, params)
 
     async def _request_bars(self, request: RequestBars) -> None:
@@ -1118,7 +1132,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
                 intraday = bar_type.spec.aggregation in (BarAggregation.MINUTE, BarAggregation.HOUR)
                 begin_str = _format_futu_time(start, market, intraday)
                 end_str = _format_futu_time(end, market, intraday)
-                result = await asyncio.to_thread(
+                result = await self._read_quote(
                     self._client.get_history_kl,
                     market, code, rehab_type, kl_type, begin_str, end_str, limit,
                     **self._session_options(market, kl_type),
@@ -1158,7 +1172,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
             market, code = instrument_id_to_futu_security(iid)
             try:
                 depth = int(request.limit or self._config.order_book_depth)
-                data = await asyncio.to_thread(self._client.get_order_book, market, code, depth)
+                data = await self._read_quote(self._client.get_order_book, market, code, depth)
                 if (data["market"], data["code"]) != (market, code):
                     raise ValueError("OpenD returned an order book for another security")
                 books = [parse_push_order_book(
@@ -1167,6 +1181,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
             except Exception as e:
                 self._log.error(f"Failed to request order book snapshot for {iid}: {e}")
                 params = _error_params(request)
+        else:
+            params = _error_params(request, "unsupported")
         self._respond_book(request, books, params)
 
 

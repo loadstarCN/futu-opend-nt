@@ -42,28 +42,28 @@ def h():
         harness.loop.close()
 
 
-def request_for(h, kind, callback=None, *, limit=1, step=1):
+def request_for(h, kind, callback=None, *, limit=1, step=1, iid=IID):
     args = dict(
         client_id=h.client.id,
-        venue=IID.venue,
+        venue=iid.venue,
         callback=callback,
         request_id=UUID4(),
         ts_init=h.clock.timestamp_ns(),
         params={"subscription_name": "request-test"},
     )
     if kind == "book":
-        return messages.RequestOrderBookSnapshot(instrument_id=IID, limit=limit, **args)
+        return messages.RequestOrderBookSnapshot(instrument_id=iid, limit=limit, **args)
     args.update(start=START, end=END)
     if kind == "instruments":
         return messages.RequestInstruments(**args)
     if kind == "instrument":
-        return messages.RequestInstrument(instrument_id=IID, **args)
+        return messages.RequestInstrument(instrument_id=iid, **args)
     if kind == "bars":
         spec = BarSpecification(step, BarAggregation.MINUTE, PriceType.LAST)
-        bar_type = BarType(IID, spec, AggregationSource.EXTERNAL)
+        bar_type = BarType(iid, spec, AggregationSource.EXTERNAL)
         return messages.RequestBars(bar_type=bar_type, limit=limit, **args)
     cls = messages.RequestQuoteTicks if kind == "quotes" else messages.RequestTradeTicks
-    return cls(instrument_id=IID, limit=limit, **args)
+    return cls(instrument_id=iid, limit=limit, **args)
 
 
 @pytest.mark.parametrize("kind", ["instrument", "instruments", "quotes", "trades", "bars", "book"])
@@ -439,3 +439,84 @@ def test_hp_snapshot_and_basic_quote_fallback_over_tcp(gateway):
     basic_tick = parse_futu_quote_tick(original, IID, 1, HK)
     assert str(basic_tick.bid_size) == "1200.333333"
     assert basic_tick.bid_size == basic_tick.ask_size
+
+
+@pytest.mark.parametrize(
+    ("kind", "method", "rpc"),
+    [
+        ("quotes", "quote_ticks", "get_security_snapshot"),
+        ("trades", "trade_ticks", "get_ticker"),
+        ("bars", "bars", "get_history_kl"),
+        ("book", "order_book_snapshot", "get_order_book"),
+        ("instrument", "instrument", "get_static_info"),
+        ("instruments", "instruments", "stock_filter"),
+    ],
+)
+@pytest.mark.parametrize("change", ["offline", "generation", "consumer"])
+def test_request_completion_after_data_session_ends(h, kind, method, rpc, change):
+    h.rust.is_connected.return_value = True
+    h.rust.connection_generation.return_value = 1
+
+    def end_session(*args, **kwargs):
+        if change == "generation":
+            h.rust.connection_generation.return_value = 2
+        elif change == "consumer":
+            # The execution client can keep the same socket and generation alive.
+            h.client._quote_owner = object()
+        else:
+            h.rust.is_connected.return_value = False
+        if kind == "book":
+            return book_push()
+        if kind == "instruments":
+            return {"last_page": True, "all_count": 0, "data": []}
+        if kind == "instrument":
+            return [dict(market=1, code="00700", lot_size=100)]
+        return []
+
+    getattr(h.rust, rpc).side_effect = end_session
+    result = collect(h, method, request_for(h, kind))
+    getattr(h.rust, rpc).assert_called_once()
+    assert not result.data and result.params["futu_error"] == "query_failed"
+    assert not h.client._instrument_provider.list_all()
+
+
+@pytest.mark.parametrize(
+    ("kind", "method", "rpc"),
+    [
+        ("quotes", "quote_ticks", "get_security_snapshot"),
+        ("trades", "trade_ticks", "get_ticker"),
+        ("bars", "bars", "get_history_kl"),
+        ("book", "order_book_snapshot", "get_order_book"),
+    ],
+)
+def test_stopped_data_client_cannot_read_a_peers_connection(h, kind, method, rpc):
+    h.client._quote_owner = None
+    result = collect(h, method, request_for(h, kind))
+    assert not result.data and result.params["futu_error"] == "query_failed"
+    getattr(h.rust, rpc).assert_not_called()
+
+
+def test_quote_queries_reject_success_without_a_payload(gateway):
+    client, server = gateway
+    for proto, method, args in (
+        (3003, client.get_sub_info, ()),
+        (3004, client.get_basic_qot, ([(1, "00700")],)),
+        (3203, client.get_security_snapshot, ([(1, "00700")],)),
+        (3205, client.get_plate_security, (1, "BK1001")),
+        (3209, client.get_option_chain, (11, "AAPL", "2026-01-01", "2026-01-10")),
+        (3224, client.get_option_expiration_date, (11, "AAPL")),
+    ):
+        server.handlers[proto] = lambda _: f_varint(1, 0)
+        with pytest.raises(RuntimeError, match="missing .* payload"):
+            method(*args)
+
+
+@pytest.mark.parametrize("symbol", ["AAPL.UNKNOWN", "(1)AAPL270115C195000___((1))AAPL270115C200000.NASDAQ"])
+@pytest.mark.parametrize(
+    ("kind", "method"),
+    [("quotes", "quote_ticks"), ("trades", "trade_ticks"), ("bars", "bars"), ("book", "order_book_snapshot")],
+)
+def test_unsupported_market_requests_complete_without_contacting_gateway(h, kind, method, symbol):
+    result = collect(h, method, request_for(h, kind, iid=InstrumentId.from_str(symbol)))
+    assert result.data == [] and result.params["futu_error"] == "unsupported"
+    assert not h.rust.method_calls

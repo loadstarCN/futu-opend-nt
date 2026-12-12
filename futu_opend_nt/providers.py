@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from itertools import batched
 from typing import Any
 
@@ -74,6 +75,17 @@ class FutuInstrumentProvider(InstrumentProvider):
         if self._generation() != generation or (connected is not None and not connected()):
             raise ConnectionError("OpenD session changed during instrument query")
 
+    async def _rows(
+        self, method: Callable[..., Any], *args: Any, **kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        generation = self._generation()
+        self._check_session(generation)
+        rows = await asyncio.to_thread(method, *args, **kwargs)
+        self._check_session(generation)
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("Invalid OpenD instrument response")
+        return rows
+
     # ------------------------------------------------------------------
     # InstrumentProvider API
     # ------------------------------------------------------------------
@@ -95,18 +107,18 @@ class FutuInstrumentProvider(InstrumentProvider):
                 self._log.warning(f"Unknown venue for Futu: {venue}")
             else:
                 venues.setdefault(market, set()).add(venue_obj)
-        for instrument in await self._fetch_markets(venues):
-            self.add(instrument)
+        generation = self._generation()
+        instruments = await self._fetch_markets(venues)
 
         for plate in filters.get("plates") or []:
             plate_market, plate_code = plate
-            await self.load_plate_async(int(plate_market), str(plate_code))
+            instruments.extend(await self._fetch_plate(int(plate_market), str(plate_code)))
 
         for chain in filters.get("option_chains") or []:
             instrument_id = chain["instrument_id"]
             if not isinstance(instrument_id, InstrumentId):
                 instrument_id = InstrumentId.from_str(str(instrument_id))
-            await self.load_option_chain_async(
+            contracts = await self._fetch_option_chain(
                 instrument_id,
                 begin=str(chain.get("begin", "")),
                 end=str(chain.get("end", "")),
@@ -114,6 +126,11 @@ class FutuInstrumentProvider(InstrumentProvider):
                 condition=chain.get("condition"),
                 index_option_type=chain.get("index_option_type"),
             )
+            instruments.extend(contracts)
+
+        self._check_session(generation)
+        for instrument in instruments:
+            self.add(instrument)
 
     async def load_ids_async(
         self,
@@ -240,19 +257,23 @@ class FutuInstrumentProvider(InstrumentProvider):
         return instruments
 
     async def load_plate_async(self, plate_market: int, plate_code: str) -> list[Instrument]:
-        """Load every security in a Futu plate/sector."""
-        try:
-            static_info = await asyncio.to_thread(self._client.get_plate_security, plate_market, plate_code)
-        except Exception as e:
-            self._log.error(f"Failed to load plate {plate_market}:{plate_code}: {e}")
-            return []
+        """Load a plate/sector. Propagate query errors to distinguish them from empty results."""
+        instruments = await self._fetch_plate(plate_market, plate_code)
+        for instrument in instruments:
+            self.add(instrument)
+        return instruments
+
+    async def _fetch_plate(self, plate_market: int, plate_code: str) -> list[Instrument]:
+        static_info = await self._rows(self._client.get_plate_security, plate_market, plate_code)
         instruments: list[Instrument] = []
-        for info in static_info or []:
+        seen = set()
+        for info in static_info:
+            key = _security_key(info)
             instrument = parse_futu_instrument(info)
-            if instrument is not None:
-                self.add(instrument)
-                instruments.append(instrument)
-        self._log.info(f"Plate {plate_code}: loaded {len(instruments)} instruments")
+            if instrument is None or key in seen:
+                raise ValueError("Invalid or duplicate OpenD plate security")
+            seen.add(key)
+            instruments.append(instrument)
         return instruments
 
     async def get_option_expirations_async(
@@ -268,7 +289,7 @@ class FutuInstrumentProvider(InstrumentProvider):
         market, code = instrument_id_to_futu_security(underlying)
         if not market or is_spread_id(underlying):
             raise ValueError(f"Expected an OpenD underlying security, got {underlying}")
-        return await asyncio.to_thread(self._client.get_option_expiration_date, market, code, index_option_type)
+        return await self._rows(self._client.get_option_expiration_date, market, code, index_option_type)
 
     async def load_option_chain_async(
         self,
@@ -280,23 +301,24 @@ class FutuInstrumentProvider(InstrumentProvider):
         condition: int | None = None,
         index_option_type: int | None = None,
     ) -> list[OptionContract]:
-        """Load an OpenD chain over explicit dates with optional broker-side filters."""
+        """Load a chain over explicit dates. Errors propagate without modifying the cache."""
+        contracts = await self._fetch_option_chain(underlying, begin, end, option_type, condition, index_option_type)
+        for contract in contracts:
+            self.add(contract)
+        return contracts
+
+    async def _fetch_option_chain(
+        self, underlying: InstrumentId, begin: str, end: str, option_type: int | None,
+        condition: int | None, index_option_type: int | None,
+    ) -> list[OptionContract]:
         market, code = instrument_id_to_futu_security(underlying)
         if not market or is_spread_id(underlying):
             raise ValueError(f"Expected an OpenD underlying security, got {underlying}")
-        try:
-            chain = await asyncio.to_thread(
-                self._client.get_option_chain, market, code, begin, end, option_type,
-                condition=condition, index_option_type=index_option_type,
-            )
-        except Exception as e:
-            self._log.error(f"Failed to load option chain for {underlying}: {e}")
-            return []
-        contracts = parse_option_chain(chain or [], market, code, venue=underlying.venue)
-        for contract in contracts:
-            self.add(contract)
-        self._log.info(f"Option chain {underlying}: loaded {len(contracts)} contracts")
-        return list(contracts)
+        chain = await self._rows(
+            self._client.get_option_chain, market, code, begin, end, option_type,
+            condition=condition, index_option_type=index_option_type,
+        )
+        return parse_option_chain(chain, market, code, venue=underlying.venue)
 
     async def _enumerate_market(self, market: int) -> list[tuple[int, str]]:
         """Read one consistent stock-filter result, including both mainland exchanges for A shares."""

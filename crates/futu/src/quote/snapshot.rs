@@ -57,6 +57,9 @@ pub async fn get_basic_qot(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing basic quote payload".into()));
+    }
     Ok(response)
 }
 
@@ -123,6 +126,9 @@ pub async fn get_security_snapshot(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing security snapshot payload".into()));
+    }
     Ok(response)
 }
 
@@ -259,6 +265,9 @@ pub async fn get_plate_security(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing plate securities payload".into()));
+    }
     Ok(response)
 }
 
@@ -284,6 +293,9 @@ pub async fn get_sub_info(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing subscription information payload".into()));
+    }
     Ok(response)
 }
 
@@ -530,6 +542,9 @@ pub async fn get_option_chain(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing option chain payload".into()));
+    }
     Ok(response)
 }
 
@@ -895,6 +910,9 @@ pub async fn get_option_expiration_date(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing option expiration payload".into()));
+    }
     Ok(response)
 }
 

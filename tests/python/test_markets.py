@@ -177,6 +177,21 @@ def test_stale_session_results_rejected(h, kind):
             h.run(h.client.query_trading_days(FIRST, LAST, market="US"))
 
 
+@pytest.mark.parametrize("kind", ["states", "days"])
+def test_replaced_consumer_cannot_query_after_a_quota_wait(h, kind):
+    async def replace():
+        h.client._quote_owner = object()
+
+    h.client._conn.market_state_limit.acquire = h.client._conn.trading_days_limit.acquire = replace
+    with pytest.raises(ConnectionError):
+        if kind == "states":
+            h.run(h.client.query_market_states([US]))
+        else:
+            h.run(h.client.query_trading_days(FIRST, LAST, market="US"))
+    h.rust.get_market_state.assert_not_called()
+    h.rust.request_trade_date.assert_not_called()
+
+
 def test_limits_shared_by_data_consumers_and_independent_by_endpoint(h, monkeypatch):
     clock = 0.0
     delays = []

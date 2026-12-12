@@ -84,6 +84,12 @@ git remote set-url origin git@github.com:loadstarCN/futu-opend-nt.git
 
 如需接收[新版本通知](https://docs.github.com/en/subscriptions-and-notifications/get-started/configuring-notifications)，可在 [GitHub 仓库](https://github.com/loadstarCN/futu-opend-nt)选择 **Watch → Custom → Releases**。迁移遇到问题时，欢迎到 [Issues](https://github.com/loadstarCN/futu-opend-nt/issues) 反馈，请先隐去账号和密钥等敏感信息。
 
+### 从 0.7.0 升级到当前源码
+
+- `load_plate_async`、`load_option_chain_async` 和批量静态资料查询遇到网关错误会抛出异常。请分别处理查询失败和成功返回空列表。一次 `load_all_async` 配置的市场、板块和期权链查询全部成功后才写入合约缓存。
+- 行情连接发生变化或数据客户端重启后，未完成的旧查询会被丢弃。收到 `futu_error=query_failed` 可在连接恢复后重新查询。未支持的市场和组合合约的直接行情请求返回 `futu_error=unsupported`。
+- [无法传递给网关的委托约束](#策略中可用的操作)会在本地明确拒绝。订单超时意味着结果待核实，请通过[订单与账户恢复](#订单与账户恢复)了解回查和成交更正的处理方式。
+
 ## 快速上手
 
 ### 集成 NautilusTrader

@@ -384,3 +384,56 @@ def test_unloaded_bulk_and_unknown_security_do_not_call_opend(h):
 def test_stopped_loop_cannot_leave_a_phantom_watch(h):
     h.client.subscribe_instrument(command(h, messages.SubscribeInstrument, IID))
     assert h.client._instrument_task is None and not h.client.subscribed_instruments()
+
+
+@pytest.mark.parametrize("source", ["plate", "expirations", "chain"])
+@pytest.mark.parametrize("failure", ["network", "malformed", "reconnect"])
+def test_metadata_errors_are_distinct_from_empty_results(h, source, failure):
+    def issue(*args, **kwargs):
+        if failure == "network":
+            raise RuntimeError("offline")
+        if failure == "malformed":
+            return None
+        h.rust.connection_generation.return_value += 1
+        return []
+
+    provider = h.client._instrument_provider
+    us = InstrumentId.from_str("AAPL.NASDAQ")
+    method, rpc, args = {
+        "plate": (provider.load_plate_async, h.rust.get_plate_security, (1, "BK1001")),
+        "expirations": (provider.get_option_expirations_async, h.rust.get_option_expiration_date, (us,)),
+        "chain": (provider.load_option_chain_async, h.rust.get_option_chain, (us, "2026-01-01", "2026-01-10")),
+    }[source]
+    rpc.return_value = []
+    assert h.run(method(*args)) == []
+    rpc.side_effect = issue
+    with pytest.raises({"network": RuntimeError, "malformed": ValueError, "reconnect": ConnectionError}[failure]):
+        h.run(method(*args))
+    assert not provider.list_all()
+
+
+def test_load_all_commits_markets_plates_and_options_only_after_final_response(h):
+    provider = h.client._instrument_provider
+    provider.add(HK)
+    h.rust.stock_filter.return_value = page(security("09988"))
+    h.rust.get_static_info.side_effect = equities
+    h.rust.get_plate_security.return_value = equities([(1, "00005")])
+    h.rust.get_option_chain.side_effect = RuntimeError("offline")
+    filters = {
+        "venues": ["HKEX"],
+        "plates": [(1, "BK1001")],
+        "option_chains": [{"instrument_id": "AAPL.NASDAQ", "begin": "2027-01-01", "end": "2027-01-30"}],
+    }
+    with pytest.raises(RuntimeError, match="offline"):
+        h.run(provider.load_all_async(filters))
+    assert provider.list_all() == [HK]
+    h.rust.get_option_chain.side_effect = None
+    call = static_info(BUTTERFLY[0][0])
+    h.rust.get_option_chain.return_value = [{"option_list": [{"call": call}]}]
+    h.run(provider.load_all_async(filters))
+    assert {str(i.id) for i in provider.list_all()} == {
+        "00700.HKEX",
+        "09988.HKEX",
+        "00005.HKEX",
+        call["code"] + ".NASDAQ",
+    }
