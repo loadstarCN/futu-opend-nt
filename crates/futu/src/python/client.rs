@@ -785,19 +785,24 @@ impl PyFutuClient {
 
     /// Get order list.
     /// Returns list of dicts with order details.
+    #[pyo3(signature = (trd_env, acc_id, trd_market, *, refresh_cache=false, expected_generation=None))]
     fn get_order_list(
         &self,
         py: Python<'_>,
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
+        refresh_cache: bool,
+        expected_generation: Option<u64>,
     ) -> PyResult<Vec<Py<PyAny>>> {
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         let response = py.detach(|| {
             self.runtime.block_on(async {
-                crate::trade::query::get_order_list(client, trd_env, acc_id, trd_market, None).await
+                crate::trade::query::get_order_list_with_refresh(
+                    client, trd_env, acc_id, trd_market, None, refresh_cache,
+                ).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get order list failed: {}", e)))?;
 
@@ -813,19 +818,24 @@ impl PyFutuClient {
 
     /// Get order fill list.
     /// Returns list of dicts with fill details.
+    #[pyo3(signature = (trd_env, acc_id, trd_market, *, refresh_cache=false, expected_generation=None))]
     fn get_order_fill_list(
         &self,
         py: Python<'_>,
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
+        refresh_cache: bool,
+        expected_generation: Option<u64>,
     ) -> PyResult<Vec<Py<PyAny>>> {
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         let response = py.detach(|| {
             self.runtime.block_on(async {
-                crate::trade::query::get_order_fill_list(client, trd_env, acc_id, trd_market, None).await
+                crate::trade::query::get_order_fill_list_with_refresh(
+                    client, trd_env, acc_id, trd_market, None, refresh_cache,
+                ).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get order fill list failed: {}", e)))?;
 
@@ -841,19 +851,24 @@ impl PyFutuClient {
 
     /// Get position list.
     /// Returns list of dicts with position details.
+    #[pyo3(signature = (trd_env, acc_id, trd_market, *, refresh_cache=false, expected_generation=None))]
     fn get_position_list(
         &self,
         py: Python<'_>,
         trd_env: i32,
         acc_id: u64,
         trd_market: i32,
+        refresh_cache: bool,
+        expected_generation: Option<u64>,
     ) -> PyResult<Vec<Py<PyAny>>> {
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         let response = py.detach(|| {
             self.runtime.block_on(async {
-                crate::trade::query::get_position_list(client, trd_env, acc_id, trd_market, None).await
+                crate::trade::query::get_position_list_with_refresh(
+                    client, trd_env, acc_id, trd_market, None, refresh_cache,
+                ).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get position list failed: {}", e)))?;
 
@@ -886,7 +901,8 @@ impl PyFutuClient {
 
     /// Get account funds.
     /// Returns a dict with fund details.
-    #[pyo3(signature = (trd_env, acc_id, trd_market, currency=None, *, refresh_cache=false))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (trd_env, acc_id, trd_market, currency=None, *, refresh_cache=false, expected_generation=None))]
     fn get_funds(
         &self,
         py: Python<'_>,
@@ -895,8 +911,9 @@ impl PyFutuClient {
         trd_market: i32,
         currency: Option<i32>,
         refresh_cache: bool,
+        expected_generation: Option<u64>,
     ) -> PyResult<Py<PyAny>> {
-        let client = self.get_client()?;
+        let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         let response = py.detach(|| {

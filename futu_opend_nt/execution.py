@@ -165,6 +165,19 @@ class _QuerySession:
 
 
 @dataclass(slots=True)
+class _ActiveRefresh:
+    task: asyncio.Task[list[dict]]
+    waiters: int = 0
+
+
+def _refresh_requested(command: Any) -> bool:
+    value = (getattr(command, "params", None) or {}).get("refresh_cache", False)
+    if type(value) is not bool:
+        raise ValueError(f"{type(command).__name__} refresh_cache must be a boolean")
+    return value
+
+
+@dataclass(slots=True)
 class _OrderProgress:
     """Last delivered state, including events queued ahead of the execution cache."""
 
@@ -278,6 +291,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         # Latest revision and whether an OrderFilled has already been sent.
         self._fill_versions: OrderedDict[tuple[str, str], tuple[tuple[int, int], bool]] = OrderedDict()
         self._query_limit = TradeQueryLimit.for_loop(loop)
+        self._active_refreshes: dict[tuple[_QuerySession, int, str], _ActiveRefresh] = {}
 
     # ------------------------------------------------------------------
     # Helpers
@@ -484,6 +498,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._lookup_tasks.clear()
         self._pending_edits.clear()
         self._pending_cancels.clear()
+        pending = [refresh.task for refresh in self._active_refreshes.values()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._active_refreshes.clear()
         for attr in ("_push_task", "_account_refresh_task", "_refresh_task"):
             task = getattr(self, attr)
             if task is not None:
@@ -579,7 +599,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         await self._discover_account()
         await self._unlock_if_configured(generation)
         await asyncio.to_thread(self._client.sub_acc_push, [self._acc_id], **self._pin(generation))
-        await self._update_account_state(initial=True)
+        await self._update_account_state(initial=True, refresh_cache=bool(self._pin(generation)))
         try:
             report = await self.generate_mass_status()
         finally:
@@ -601,9 +621,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             or command.trader_id != self.trader_id or command.client_id not in (None, self.id)
         ):
             raise ValueError("QueryAccount does not match this execution client")
-        refresh = command.params.get("refresh_cache", False)
-        if not isinstance(refresh, bool):
-            raise ValueError("QueryAccount refresh_cache must be a boolean")
+        refresh = _refresh_requested(command)
         if not self._acquired or self._recovering or self._restored_generation != self._conn.generation:
             self._log.warning("Cannot query balances until the trading session is ready")
             return
@@ -643,7 +661,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 delay = window.reserve_or_delay() if window is not None else 0.0
                 if not delay:
                     options = {"refresh_cache": True} if refresh_cache else {}
-                    return await self._read_trade(session, market, self._client.get_funds, currency, **options)
+                    return await self._read_trade(
+                        session, market, self._client.get_funds, currency, **options, **self._pin(session.generation),
+                    )
             await asyncio.sleep(delay)
 
     async def _get_account_balances(
@@ -944,10 +964,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     try:
                         session = self._query_session()
                         if env == FUTU_TRD_ENV_REAL:
-                            fills = await self._query_trade_rows(session, market, fills=True)
+                            fills = await self._query_trade_rows(session, market, fills=True, verify=True)
                             self._replay_early_fills(venue.value, fills)
                         else:
-                            rows = await self._fetch_orders([market])
+                            rows = await self._fetch_orders([market], verify=True)
                             self._check_query_session(session, market)
                             for row in rows:
                                 if order_row_id(row) == venue.value and self._matches_order(order, row):
@@ -1449,7 +1469,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         key = order.client_order_id.value
         session = self._query_session()
         try:
-            rows = await self._fetch_orders([market])
+            rows = await self._fetch_orders([market], verify=True)
             self._check_query_session(session, market)
             if self._confirmation_received(order, change):
                 return True  # a push settled the request while the snapshot was in flight
@@ -1471,7 +1491,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             if session.env == FUTU_TRD_ENV_REAL and row.get("fill_qty"):
                 # Replay confirmed deals before a terminal order status. Keep
                 # the newest version even when an older snapshot arrived last.
-                deals = await self._query_trade_rows(session, market, fills=True)
+                deals = await self._query_trade_rows(session, market, fills=True, verify=True)
                 self._replay_early_fills(matched, deals)
                 if change is not None and self._confirmation_received(order, change):
                     return True
@@ -1777,18 +1797,54 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._check_query_session(session, market)
         return value
 
+    async def _current_rows(
+        self, session: _QuerySession, market: int, endpoint: str, *, refresh_cache: bool, verify: bool = False,
+    ) -> list[dict]:
+        """Share in-flight full snapshots within one exact session and market."""
+        method = getattr(self._client, endpoint)
+        pin = self._pin(session.generation)
+        # Automatic read-through is only for native clients which advertise
+        # the refresh flag. Explicit user requests must not silently downgrade.
+        if not refresh_cache and not (pin and (verify or self._recovering)):
+            return await self._read_trade(session, market, method, **pin)
+
+        async def read() -> list[dict]:
+            await self._query_limit.acquire(session.account, endpoint)
+            return await self._read_trade(session, market, method, refresh_cache=True, **pin)
+
+        key = (session, market, endpoint)
+        refresh = self._active_refreshes.get(key)
+        if refresh is None or refresh.task.done():
+            refresh = self._active_refreshes[key] = _ActiveRefresh(asyncio.create_task(read()))
+        refresh.waiters += 1
+        try:
+            rows = await asyncio.shield(refresh.task)
+            self._check_query_session(session, market)
+            return rows
+        finally:
+            refresh.waiters -= 1
+            if not refresh.waiters:
+                if self._active_refreshes.get(key) is refresh:
+                    del self._active_refreshes[key]
+                if not refresh.task.done():
+                    refresh.task.cancel()
+                elif not refresh.task.cancelled():
+                    refresh.task.exception()
+
     async def _query_trade_rows(
         self,
         session: _QuerySession,
         market: int,
         *,
         fills: bool,
+        refresh_cache: bool = False,
+        verify: bool = False,
         instrument_id: InstrumentId | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
     ) -> list[dict]:
         """Query current records plus any explicitly requested historical interval."""
-        current = self._client.get_order_fill_list if fills else self._client.get_order_list
+        current = "get_order_fill_list" if fills else "get_order_list"
         rows: list[dict] = []
         if start is not None or end is not None:
             method = "get_history_order_fill_list" if fills else "get_history_order_list"
@@ -1802,13 +1858,15 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 )
                 rows.extend(batch)
         # Today's records may not be archived yet. Prefer current rows on an exact tie.
-        active = await self._read_trade(session, market, current)
+        active = await self._current_rows(session, market, current, refresh_cache=refresh_cache, verify=verify)
         return [*active, *rows]
 
     async def _fetch_orders(
         self,
         markets: list[int],
         *,
+        refresh_cache: bool = False,
+        verify: bool = False,
         instrument_id: InstrumentId | None = None,
         start: datetime | None = None,
         end: datetime | None = None,
@@ -1819,6 +1877,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             try:
                 rows = await self._query_trade_rows(
                     session, market, fills=False, instrument_id=instrument_id, start=start, end=end,
+                    refresh_cache=refresh_cache, verify=verify,
                 )
             except ValueError:
                 raise
@@ -1909,7 +1968,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         elif venue_order_id is None:
             return None
 
-        orders = await self._fetch_orders(self._markets_for(command.instrument_id))
+        orders = await self._fetch_orders(
+            self._markets_for(command.instrument_id), refresh_cache=_refresh_requested(command),
+        )
         ts_init = self._clock.timestamp_ns()
         for order_dict in self._report_rows(orders, client_order_id):
             if venue_order_id is not None and order_row_id(order_dict) != venue_order_id.value:
@@ -1931,6 +1992,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         )
         orders = await self._fetch_orders(
             self._markets_for(command.instrument_id),
+            refresh_cache=_refresh_requested(command),
             instrument_id=command.instrument_id,
             start=None if open_only else start,
             end=None if open_only else end,
@@ -1953,6 +2015,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     async def generate_fill_reports(self, command) -> list[FillReport]:
         """Generate fill reports across the authorized markets."""
+        refresh_cache = _refresh_requested(command)
         if self._trd_env == FUTU_TRD_ENV_SIMULATE:
             # OpenD exposes only order totals in simulation. Nautilus reconciles
             # any missing quantity from the status report, never from fake deals.
@@ -1966,7 +2029,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         for market in self._markets_for(command.instrument_id):
             fills = await self._query_trade_rows(
                 session, market, fills=True, instrument_id=command.instrument_id,
-                start=start, end=end,
+                start=start, end=end, refresh_cache=refresh_cache,
             )
             for row in fills:
                 order_id, fill_id = fill_ids(row)
@@ -2072,9 +2135,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         ts_init = self._clock.timestamp_ns()
         reports: dict[InstrumentId, PositionStatusReport] = {}
         session = self._query_session()
+        refresh_cache = _refresh_requested(command)
 
         for market in self._markets_for(command.instrument_id):
-            positions = await self._read_trade(session, market, self._client.get_position_list)
+            positions = await self._current_rows(session, market, "get_position_list", refresh_cache=refresh_cache)
             for pos_dict in positions:
                 iid = self._report_id(pos_dict, command.instrument_id)
                 if iid is None:

@@ -489,6 +489,10 @@ msgbus.subscribe(topic=FutuOrderCommandIssue.TOPIC, handler=on_issue)
 
 ### 历史对账（尚未发布）
 
+单笔或批量委托、成交和持仓报告也接受 `params={"refresh_cache": True}`。该选项只刷新当前快照，历史区间仍由历史接口提供。默认使用 OpenD 的同步缓存。原生客户端在重连及补查未确认回报时会主动刷新。并发刷新只在同一会话、市场和接口内共享请求，不复用已结束的请求。等待期间连接发生变化时丢弃原请求结果。
+
+按富途对[当前委托](https://openapi.futunn.com/futu-api-doc/trade/get-order-list.html)、[当日成交](https://openapi.futunn.com/futu-api-doc/trade/get-order-fill-list.html)及[持仓](https://openapi.futunn.com/futu-api-doc/trade/get-position-list.html)的规定，每个接口的强制刷新按账户独立限制在每 30 秒 10 次。等待额度可能延长回查时间。模拟账户仅从委托记录恢复成交，不调用实盘专用的成交查询。
+
 对账优先使用券商订单号与本地订单的映射。已绑定的订单即使备注变更或为空，也保留原客户订单号。未绑定时，重复备注不能单独证明归属。批量报告里的手工委托若无法匹配本地订单，会保留券商订单号，客户订单号留空。中文备注不会传入要求 ASCII 的 [NautilusTrader 客户订单号构造函数](https://github.com/nautechsystems/nautilus_trader/blob/v1.231.0/crates/model/src/identifiers/client_order_id.rs)。
 
 NautilusTrader 的 [TradeId](https://github.com/nautechsystems/nautilus_trader/blob/v1.231.0/crates/model/src/identifiers/trade_id.rs) 上限为 36 个字符。更长的成交编号会转换为 `FT-` 加 16 字节 BLAKE2s 摘要的十六进制表示。成交推送、更正通知和查询报告使用相同转换。原始编号仍可从底层 OpenD 回报读取。

@@ -196,6 +196,24 @@ def success(body=b""):
     return f_varint(1, 0) + f_bytes(4, f_bytes(1, header()) + body)
 
 
+@pytest.mark.parametrize("proto,method,tag", [
+    (2201, "get_order_list", 4), (2211, "get_order_fill_list", 3),
+    (2102, "get_position_list", 5), (2101, "get_funds", 2),
+])
+def test_fresh_reads_set_only_the_correct_refresh_field_and_pin_the_connection(gateway, proto, method, tag):
+    client, server = gateway
+    sent = []
+    server.handlers[proto] = lambda body: sent.append(body) or success()
+    read = getattr(client, method)
+    generation = client.connection_generation()
+    read(1, ACC_ID, 1)
+    read(1, ACC_ID, 1, refresh_cache=True, expected_generation=generation)
+    with pytest.raises(ValueError, match="generation"):
+        read(1, ACC_ID, 1, refresh_cache=True, expected_generation=generation + 1)
+    payload = f_bytes(1, header())
+    assert sent == [f_bytes(1, payload), f_bytes(1, payload + f_varint(tag, 1))]
+
+
 def test_wire_history_conditions_and_compatible_fill_fields(gateway):
     client, server = gateway
     sent = []

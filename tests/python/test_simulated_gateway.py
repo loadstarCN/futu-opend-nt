@@ -81,6 +81,10 @@ async def _paper():
     server.handlers[2101] = lambda _: _response(f_bytes(2, funds + f_varint(8, 1)))
     server.handlers[2102] = lambda _: _response(b"".join(f_bytes(2, p) for p in positions))
     server.handlers[2201] = lambda _: _response(b"".join(f_bytes(2, o) for o in orders))
+    reads = []
+    for endpoint in (2101, 2102, 2201):
+        handler = server.handlers[endpoint]
+        server.handlers[endpoint] = lambda body, key=endpoint, fn=handler: reads.append((key, body)) or fn(body)
 
     def record(proto, body):
         calls.append((proto, body))
@@ -103,7 +107,7 @@ async def _paper():
         assert float(cache.account(ACCOUNT_ID).balance_free(HK_INSTRUMENT.quote_currency)) == 90000
         yield SimpleNamespace(
             server=server, cache=cache, clock=clock, client=client, engine=engine, events=events, calls=calls,
-            issues=issues, orders=orders, positions=positions, bus=bus, portfolio=portfolio,
+            issues=issues, orders=orders, positions=positions, bus=bus, portfolio=portfolio, reads=reads,
         )
     finally:
         try:
@@ -208,6 +212,8 @@ def test_paper_recovery_reconciles_only_missed_quantity_then_ignores_replay():
             assert [int(e.last_qty) for e in p.events if isinstance(e, OrderFilled)] == [40, 20, 40]
             assert len(p.calls) == 1 and not p.issues
             assert sum(proto == 2008 for proto, _ in p.server.received) == 2
+            for endpoint, tag in [(2101, 2), (2102, 5), (2201, 4)]:
+                assert any(key == endpoint and f_varint(tag, 1) in data for key, data in p.reads)
 
     asyncio.run(exercise())
 
@@ -225,7 +231,8 @@ def test_paper_terminal_with_missing_average_recovers_fill_before_cancel(monkeyp
             await _until(lambda: order.is_closed)
             assert order.status == OrderStatus.CANCELED and order.filled_qty == 60
             assert [type(e) for e in p.events][-2:] == [OrderFilled, OrderCanceled]
-            assert any(proto == 2201 for proto, _ in p.server.received)
+            expected = f_bytes(1, f_bytes(1, PAPER) + f_varint(4, 1))
+            assert (2201, expected) in p.reads
             assert len(p.calls) == 1 and not p.issues
 
     asyncio.run(exercise())

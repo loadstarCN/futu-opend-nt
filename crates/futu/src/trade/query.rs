@@ -20,6 +20,18 @@ pub async fn get_order_list(
     trd_market: i32,
     filter: Option<crate::generated::trd_common::TrdFilterConditions>,
 ) -> Result<crate::generated::trd_get_order_list::Response, TradeError> {
+    get_order_list_with_refresh(client, trd_env, acc_id, trd_market, filter, false).await
+}
+
+/// Optionally bypass OpenD's synchronized cache for this read.
+pub async fn get_order_list_with_refresh(
+    client: &FutuClient,
+    trd_env: i32,
+    acc_id: u64,
+    trd_market: i32,
+    filter: Option<crate::generated::trd_common::TrdFilterConditions>,
+    refresh_cache: bool,
+) -> Result<crate::generated::trd_get_order_list::Response, TradeError> {
     let header = crate::generated::trd_common::TrdHeader {
         trd_env,
         acc_id,
@@ -29,6 +41,7 @@ pub async fn get_order_list(
     let c2s = crate::generated::trd_get_order_list::C2s {
         header,
         filter_conditions: filter,
+        refresh_cache: refresh_cache.then_some(true),
         ..Default::default()
     };
     let request = crate::generated::trd_get_order_list::Request { c2s };
@@ -59,6 +72,18 @@ pub async fn get_order_fill_list(
     trd_market: i32,
     filter: Option<crate::generated::trd_common::TrdFilterConditions>,
 ) -> Result<crate::generated::trd_get_order_fill_list::Response, TradeError> {
+    get_order_fill_list_with_refresh(client, trd_env, acc_id, trd_market, filter, false).await
+}
+
+/// Optionally bypass OpenD's synchronized cache for this read.
+pub async fn get_order_fill_list_with_refresh(
+    client: &FutuClient,
+    trd_env: i32,
+    acc_id: u64,
+    trd_market: i32,
+    filter: Option<crate::generated::trd_common::TrdFilterConditions>,
+    refresh_cache: bool,
+) -> Result<crate::generated::trd_get_order_fill_list::Response, TradeError> {
     let header = crate::generated::trd_common::TrdHeader {
         trd_env,
         acc_id,
@@ -68,7 +93,7 @@ pub async fn get_order_fill_list(
     let c2s = crate::generated::trd_get_order_fill_list::C2s {
         header,
         filter_conditions: filter,
-        ..Default::default()
+        refresh_cache: refresh_cache.then_some(true),
     };
     let request = crate::generated::trd_get_order_fill_list::Request { c2s };
     let body = request.encode_to_vec();
@@ -98,6 +123,18 @@ pub async fn get_position_list(
     trd_market: i32,
     filter: Option<crate::generated::trd_common::TrdFilterConditions>,
 ) -> Result<crate::generated::trd_get_position_list::Response, TradeError> {
+    get_position_list_with_refresh(client, trd_env, acc_id, trd_market, filter, false).await
+}
+
+/// Optionally bypass OpenD's synchronized cache for this read.
+pub async fn get_position_list_with_refresh(
+    client: &FutuClient,
+    trd_env: i32,
+    acc_id: u64,
+    trd_market: i32,
+    filter: Option<crate::generated::trd_common::TrdFilterConditions>,
+    refresh_cache: bool,
+) -> Result<crate::generated::trd_get_position_list::Response, TradeError> {
     let header = crate::generated::trd_common::TrdHeader {
         trd_env,
         acc_id,
@@ -107,6 +144,7 @@ pub async fn get_position_list(
     let c2s = crate::generated::trd_get_position_list::C2s {
         header,
         filter_conditions: filter,
+        refresh_cache: refresh_cache.then_some(true),
         ..Default::default()
     };
     let request = crate::generated::trd_get_position_list::Request { c2s };
