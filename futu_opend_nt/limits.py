@@ -14,13 +14,17 @@ class RequestWindow:
         self._limit = limit
         self._calls: deque[float] = deque()
 
+    def reserve_or_delay(self) -> float:
+        """Reserve one call now or return the delay before another attempt."""
+        now = monotonic()
+        while self._calls and now - self._calls[0] >= 30:
+            self._calls.popleft()
+        # The event loop cannot interleave checks and reservations here.
+        if len(self._calls) < self._limit:
+            self._calls.append(now)
+            return 0.0
+        return 30 - (now - self._calls[0])
+
     async def acquire(self) -> None:
-        while True:
-            now = monotonic()
-            while self._calls and now - self._calls[0] >= 30:
-                self._calls.popleft()
-            # The event loop cannot interleave checks and reservations here.
-            if len(self._calls) < self._limit:
-                self._calls.append(now)
-                return
-            await asyncio.sleep(30 - (now - self._calls[0]))
+        while delay := self.reserve_or_delay():
+            await asyncio.sleep(delay)

@@ -17,6 +17,7 @@ from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.common.providers import InstrumentProvider
 from nautilus_trader.core.datetime import dt_to_unix_nanos
+from nautilus_trader.execution.messages import QueryAccount
 from nautilus_trader.execution.reports import (
     FillReport,
     OrderStatusReport,
@@ -212,6 +213,7 @@ class _QuerySession:
     account: int
     markets: frozenset[int]
     generation: int
+    channel: int | None
 
 
 @dataclass(slots=True)
@@ -307,10 +309,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         self._push_channel_id: int | None = None
         self._restored_generation: int = -1
         self._use_async_push = hasattr(client, "poll_push_async")
-        self._refresh_scheduled = False
+        self._funds_lock = asyncio.Lock()
+        self._refresh_needed = False
         # Latest revision and whether an OrderFilled has already been sent.
         self._fill_versions: OrderedDict[tuple[str, str], tuple[tuple[int, int], bool]] = OrderedDict()
-        self._query_limit = TradeQueryLimit()
+        self._query_limit = TradeQueryLimit.for_loop(loop)
 
     # ------------------------------------------------------------------
     # Helpers
@@ -460,7 +463,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if self._push_channel_id is not None and hasattr(self._client, "stop_push"):
             self._client.stop_push(self._push_channel_id)
             self._push_channel_id = None
-        self._refresh_scheduled = False
+        self._refresh_needed = False
         self._recovering = False
         self._restored_generation = -1
         self._trd_market_auth_list = []
@@ -558,9 +561,24 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     # Account state
     # ------------------------------------------------------------------
 
-    async def _update_account_state(self, initial: bool = False) -> None:
+    async def _query_account(self, command: QueryAccount) -> None:
+        """Handle NautilusTrader's account query without accessing another account."""
+        if (
+            command.account_id != self.account_id or command.account_id != self.account_id_str
+            or command.trader_id != self.trader_id or command.client_id not in (None, self.id)
+        ):
+            raise ValueError("QueryAccount does not match this execution client")
+        refresh = command.params.get("refresh_cache", False)
+        if not isinstance(refresh, bool):
+            raise ValueError("QueryAccount refresh_cache must be a boolean")
+        if not self._acquired or self._recovering or self._restored_generation != self._conn.generation:
+            self._log.warning("Cannot query balances until the trading session is ready")
+            return
+        await self._update_account_state(refresh_cache=refresh)
+
+    async def _update_account_state(self, initial: bool = False, *, refresh_cache: bool = False) -> None:
         """Only publish observed balances. Missing funds must never look like a zero account."""
-        result = await self._get_account_balances()
+        result = await self._get_account_balances(refresh_cache=refresh_cache)
         if result is None or not result[0]:
             if initial:
                 raise RuntimeError("Cannot initialize account without confirmed balances")
@@ -582,14 +600,28 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         result = await self._get_account_balances()
         return result[0] if result is not None else []
 
-    async def _get_account_balances(self) -> tuple[list[AccountBalance], list[MarginBalance]] | None:
+    async def _read_funds(self, refresh_cache: bool) -> dict:
+        """Serialize balance reads, letting cached requests pass during a quota wait."""
+        session = self._query_session()
+        market = self._trd_market
+        currency = FUTU_TRD_MARKET_TO_FUTU_CURRENCY.get(market, FUTU_CURRENCY_USD)
+        window = self._query_limit.window(session.account, "get_funds") if refresh_cache else None
+        while True:
+            async with self._funds_lock:
+                self._check_query_session(session, market)
+                delay = window.reserve_or_delay() if window is not None else 0.0
+                if not delay:
+                    options = {"refresh_cache": True} if refresh_cache else {}
+                    return await self._read_trade(session, market, self._client.get_funds, currency, **options)
+            await asyncio.sleep(delay)
+
+    async def _get_account_balances(
+        self, *, refresh_cache: bool = False,
+    ) -> tuple[list[AccountBalance], list[MarginBalance]] | None:
         """Query funds; ``None`` when OpenD could not be queried."""
         currency = Currency.from_str(FUTU_TRD_MARKET_TO_CURRENCY.get(self._trd_market, "USD"))
         try:
-            funds = await self._read_trade(
-                self._query_session(), self._trd_market, self._client.get_funds,
-                FUTU_TRD_MARKET_TO_FUTU_CURRENCY.get(self._trd_market, FUTU_CURRENCY_USD),
-            )
+            funds = await self._read_funds(refresh_cache)
         except Exception as e:
             self._log.warning(f"Failed to get funds: {e}")
             return None
@@ -599,27 +631,25 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         balances = parse_funds_to_balances(funds, currency)
         margins: list[MarginBalance] = []
         if self.account_type == AccountType.MARGIN:
-            code = FUTU_CURRENCY_TO_STR.get(funds.get("currency"))
+            code = FUTU_CURRENCY_TO_STR.get(funds.get("currency") or 0)
             margin_currency = Currency.from_str(code) if code else currency
             margins = parse_funds_to_margins(funds, margin_currency)
         return balances, margins
 
     def _schedule_account_refresh(self) -> None:
-        """Refresh balances shortly after order/fill activity (debounced)."""
-        if self._refresh_scheduled:
+        """Coalesce bursts but refresh again if a fill arrived during the read."""
+        self._refresh_needed = True
+        if self._refresh_task is not None and not self._refresh_task.done():
             return
-        self._refresh_scheduled = True
 
         async def _refresh() -> None:
-            try:
+            while self._refresh_needed:
                 await asyncio.sleep(_ACCOUNT_REFRESH_DEBOUNCE_SECS)
-                await self._update_account_state()
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                self._log.warning(f"Account refresh failed: {e}")
-            finally:
-                self._refresh_scheduled = False
+                self._refresh_needed = False
+                try:
+                    await self._update_account_state()
+                except Exception as e:
+                    self._log.warning(f"Account refresh failed: {e}")
 
         self._refresh_task = self.create_task(_refresh())
 
@@ -1378,6 +1408,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     def _query_session(self) -> _QuerySession:
         return _QuerySession(
             self._trd_env, self._acc_id, frozenset(self._trd_market_auth_list), self._conn.generation,
+            self._push_channel_id,
         )
 
     def _check_query_session(self, session: _QuerySession, market: int) -> None:

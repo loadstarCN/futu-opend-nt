@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import defaultdict
 from collections.abc import Iterator
 from datetime import UTC, datetime, time, timedelta
+from weakref import WeakKeyDictionary
 from zoneinfo import ZoneInfo
 
 from futu_opend_nt.common import futu_security_to_instrument_id
@@ -34,14 +36,24 @@ _MARKET_ZONE = {
 }
 
 
+_TRADE_LIMITS: WeakKeyDictionary[asyncio.AbstractEventLoop, TradeQueryLimit] = WeakKeyDictionary()
+
+
 class TradeQueryLimit:
-    """The history and order fee APIs each allow ten requests per account in 30 seconds."""
+    """Share the 10 calls per 30 seconds window per account and endpoint in a loop."""
 
     def __init__(self) -> None:
         self._windows: dict[tuple[int, str], RequestWindow] = defaultdict(lambda: RequestWindow(10))
 
+    @classmethod
+    def for_loop(cls, loop: asyncio.AbstractEventLoop) -> TradeQueryLimit:
+        return _TRADE_LIMITS.setdefault(loop, cls())
+
+    def window(self, account: int, method: str) -> RequestWindow:
+        return self._windows[account, method]
+
     async def acquire(self, account: int, method: str) -> None:
-        await self._windows[account, method].acquire()
+        await self.window(account, method).acquire()
 
 
 def _utc(value: datetime) -> datetime:

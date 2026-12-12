@@ -150,6 +150,18 @@ pub async fn get_funds(
     trd_market: i32,
     currency: Option<i32>,
 ) -> Result<crate::generated::trd_get_funds::Response, TradeError> {
+    get_funds_with_refresh(client, trd_env, acc_id, trd_market, currency, false).await
+}
+
+/// Only an explicit refresh bypasses OpenD's synchronized account cache.
+pub async fn get_funds_with_refresh(
+    client: &FutuClient,
+    trd_env: i32,
+    acc_id: u64,
+    trd_market: i32,
+    currency: Option<i32>,
+    refresh_cache: bool,
+) -> Result<crate::generated::trd_get_funds::Response, TradeError> {
     let header = crate::generated::trd_common::TrdHeader {
         trd_env,
         acc_id,
@@ -158,7 +170,7 @@ pub async fn get_funds(
 
     let c2s = crate::generated::trd_get_funds::C2s {
         header,
-        refresh_cache: None,
+        refresh_cache: refresh_cache.then_some(true),
         currency,
     };
     let request = crate::generated::trd_get_funds::Request { c2s };

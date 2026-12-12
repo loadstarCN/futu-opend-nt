@@ -841,7 +841,7 @@ impl PyFutuClient {
 
     /// Get account funds.
     /// Returns a dict with fund details.
-    #[pyo3(signature = (trd_env, acc_id, trd_market, currency=None))]
+    #[pyo3(signature = (trd_env, acc_id, trd_market, currency=None, *, refresh_cache=false))]
     fn get_funds(
         &self,
         py: Python<'_>,
@@ -849,13 +849,16 @@ impl PyFutuClient {
         acc_id: u64,
         trd_market: i32,
         currency: Option<i32>,
+        refresh_cache: bool,
     ) -> PyResult<Py<PyAny>> {
         let client = self.get_client()?;
         let client = &*client;
 
         let response = py.detach(|| {
             self.runtime.block_on(async {
-                crate::trade::query::get_funds(client, trd_env, acc_id, trd_market, currency).await
+                crate::trade::query::get_funds_with_refresh(
+                    client, trd_env, acc_id, trd_market, currency, refresh_cache,
+                ).await
             }).map_err(|e| e.to_string())
         }).map_err(|e| PyRuntimeError::new_err(format!("Get funds failed: {}", e)))?;
 

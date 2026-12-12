@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import pytest
 from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
+from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.data.engine import DataEngine
+from nautilus_trader.execution.messages import QueryAccount
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.events import OrderAccepted, OrderFilled
 from nautilus_trader.model.identifiers import ClientOrderId
@@ -250,5 +252,31 @@ def test_interleaved_early_fill_and_revisions_reach_the_engine_once():
             assert update.client_order_id == order.client_order_id
             assert update.account_id == ACCOUNT_ID
             assert not h.execution._early_fills
+
+    asyncio.run(exercise())
+
+
+def test_query_account_via_native_command_uses_cache_unless_explicitly_refreshed():
+    async def exercise():
+        async with _clients() as h:
+            sent = []
+            reply = h.server.handlers[2101]
+            h.server.handlers[2101] = lambda body: sent.append(body) or reply(body)
+            for i, params in enumerate((None, {"refresh_cache": False}, {"refresh_cache": True}), 2):
+                command = QueryAccount(
+                    trader_id=TRADER_ID,
+                    account_id=ACCOUNT_ID,
+                    command_id=UUID4(),
+                    ts_init=i,
+                    client_id=h.execution.id,
+                    params=params,
+                )
+                h.execution.query_account(command)
+                await _until(lambda expected=i: len(h.balances) == expected)
+                assert h.balances[-1].account_id == ACCOUNT_ID
+                assert float(h.balances[-1].balances[0].free) == 900
+            cached = f_bytes(1, f_bytes(1, header()) + f_varint(3, 1))
+            forced = f_bytes(1, f_bytes(1, header()) + f_varint(2, 1) + f_varint(3, 1))
+            assert sent == [cached, cached, forced]
 
     asyncio.run(exercise())
