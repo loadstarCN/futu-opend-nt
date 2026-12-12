@@ -5,6 +5,21 @@ import pytest
 from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
 
 
+def test_070_data_config_positional_arguments_keep_their_meaning():
+    defaults = FutuDataClientConfig()
+    # This is the public constructor order in the 0.7.0 wheels, including
+    # inherited NautilusTrader fields. New options must not shift it.
+    config = FutuDataClientConfig(
+        False, defaults.instrument_provider, defaults.routing,
+        "localhost", 23456, "upgrade-test", 100, None, 2.5, 2, False, 7.5, 4, True,
+    )
+    assert config == FutuDataClientConfig(
+        host="localhost", port=23456, client_id="upgrade-test", request_timeout=2.5,
+        rehab_type=2, reconnect=False, reconnect_interval=7.5, order_book_depth=4, allow_synthetic_quotes=True,
+    )
+    assert config.us_session == "NONE" and not config.publish_bar_updates
+
+
 @pytest.mark.parametrize("kind", [FutuDataClientConfig, FutuExecClientConfig])
 @pytest.mark.parametrize("field,value", [
     ("host", "  "), ("host", None), ("host", "abc\0def"), ("port", True), ("port", 0),

@@ -66,9 +66,6 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
         The instrument provider configuration.
     rehab_type : int, default 1
         Adjustment for live and historical K-lines. 0=None, 1=Forward, 2=Backward.
-    us_session : str, default "NONE"
-        OpenD trading session for US tickers and K-lines up to 60 minutes.
-        Accepts NONE (gateway default), RTH, ETH or ALL. Does not configure orders.
     reconnect : bool, default True
         Whether to auto-reconnect on connection loss.
     reconnect_interval : float, default 5.0
@@ -85,6 +82,9 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
         When True, every K-line push for the *current* (unfinished) bar is
         forwarded to the data engine with ``is_revision=True``. Leave False
         when validating data sequences to keep partial bars out of the cache.
+    us_session : str, default "NONE"
+        OpenD trading session for US tickers and K-lines up to 60 minutes.
+        Accepts NONE (gateway default), RTH, ETH or ALL. Does not configure orders.
     publish_bar_updates : bool, default False
         Also publish unfinished bars as local FutuBarUpdate events. This uses
         the existing subscription and is independent of handle_revised_bars.
@@ -98,12 +98,13 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
     request_timeout: float = 15.0
     instrument_provider: InstrumentProviderConfig = InstrumentProviderConfig()
     rehab_type: int = 1
-    us_session: str = "NONE"
     reconnect: bool = True
     reconnect_interval: float = 5.0
     order_book_depth: int = 10
     allow_synthetic_quotes: bool = False
     routing: RoutingConfig = FUTU_DEFAULT_ROUTING
+    # Append options after the positional fields published in 0.7.0.
+    us_session: str = "NONE"
     publish_bar_updates: bool = False
 
     def __post_init__(self) -> None:

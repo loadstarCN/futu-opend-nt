@@ -92,6 +92,7 @@ git remote set-url origin git@github.com:loadstarCN/futu-opend-nt.git
 ### 从 0.7.0 升级到当前源码
 
 - 保留 Python 3.12 和 3.13，新增标准 CPython 3.14。可先运行 `python examples/full_example.py --all` 检查应用导入和节点构建，全程离线。
+- `FutuDataClientConfig` 保留 0.7.0 的位置参数顺序。新增选项建议按名称传入，例如 `us_session="ALL"`、`publish_bar_updates=True`。省略时沿用网关默认行情时段，不发送未完成 K 线的本地通知。
 - 配置项在创建时校验。请明确指定模拟或实盘环境、账户类型、所需交易市场和连接参数。模拟客户端不会调用交易解锁接口。重连状态见[观察会话恢复](#观察会话恢复)。
 - `load_plate_async`、`load_option_chain_async` 和批量静态资料查询遇到网关错误会抛出异常。请分别处理查询失败和成功返回空列表。一次 `load_all_async` 配置的市场、板块和期权链查询全部成功后才写入合约缓存。
 - 行情连接发生变化或数据客户端重启后，未完成的旧查询会被丢弃。收到 `futu_error=query_failed` 可在连接恢复后重新查询。未支持的市场和组合合约的直接行情请求返回 `futu_error=unsupported`。
