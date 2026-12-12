@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from math import isfinite
+from os import PathLike
 
 from nautilus_trader.config import (
     InstrumentProviderConfig,
@@ -15,6 +16,32 @@ from futu_opend_nt.constants import FUTU_QUOTE_SESSIONS, FUTU_ROUTING_VENUES
 
 # Route HKEX/NYSE/NASDAQ/SSE/SZSE/SGX instruments to the FUTU clients by default.
 FUTU_DEFAULT_ROUTING = RoutingConfig(venues=FUTU_ROUTING_VENUES)
+
+
+def _seconds(name: str, value: float, *, allow_zero: bool = False) -> None:
+    if type(value) not in (int, float) or not 0 <= value < 2**64 or not isfinite(value) or (value == 0 and not allow_zero):
+        sign = "nonnegative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be a {sign}, finite duration in seconds")
+
+
+def _validate_transport(config: FutuDataClientConfig | FutuExecClientConfig) -> None:
+    """msgspec's Python constructors do not enforce field types."""
+    for name in ("host", "client_id"):
+        value = getattr(config, name)
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise ValueError(f"{name} must be a nonempty string")
+    if type(config.port) is not int or not 1 <= config.port <= 65535:
+        raise ValueError("port must be an integer in 1..65535")
+    if type(config.client_ver) is not int or not 0 <= config.client_ver < 2**31:
+        raise ValueError("client_ver must be a nonnegative int32")
+    if config.rsa_key_path is not None and (
+        not isinstance(config.rsa_key_path, str | PathLike) or not str(config.rsa_key_path).strip()
+    ):
+        raise ValueError("rsa_key_path must be a nonempty path or None")
+    _seconds("request_timeout", config.request_timeout)
+    _seconds("reconnect_interval", config.reconnect_interval)
+    if type(config.reconnect) is not bool:
+        raise ValueError("reconnect must be a boolean")
 
 
 class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
@@ -80,6 +107,12 @@ class FutuDataClientConfig(LiveDataClientConfig, frozen=True):
     publish_bar_updates: bool = False
 
     def __post_init__(self) -> None:
+        _validate_transport(self)
+        for name in ("allow_synthetic_quotes", "handle_revised_bars", "publish_bar_updates"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be a boolean")
+        if type(self.order_book_depth) is not int or not 1 <= self.order_book_depth <= 10:
+            raise ValueError("order_book_depth must be an integer in 1..10")
         if type(self.rehab_type) is not int or self.rehab_type not in (0, 1, 2):
             raise ValueError("rehab_type must be 0, 1 or 2")
         if not isinstance(self.us_session, str) or self.us_session not in FUTU_QUOTE_SESSIONS:
@@ -159,6 +192,7 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
     routing: RoutingConfig = FUTU_DEFAULT_ROUTING
 
     def __post_init__(self) -> None:
+        _validate_transport(self)
         # Direct construction of msgspec structs does not check annotations.
         # In particular, True compares equal to the real trading environment.
         if type(self.trd_env) is not int or self.trd_env not in (0, 1):
@@ -167,8 +201,15 @@ class FutuExecClientConfig(LiveExecClientConfig, frozen=True):
             raise ValueError("acc_id must be a uint64, with 0 for automatic selection")
         if type(self.trd_market) is not int or not 0 < self.trd_market < 2**31:
             raise ValueError("trd_market must be a positive int32")
-        if type(self.request_timeout) not in (int, float) or not isfinite(self.request_timeout) or self.request_timeout <= 0:
-            raise ValueError("request_timeout must be a positive, finite number")
+        if not isinstance(self.account_type, str) or self.account_type.upper() not in ("CASH", "MARGIN"):
+            raise ValueError("account_type must be CASH or MARGIN")
+        if type(self.security_firm) is not int or not 0 < self.security_firm < 2**31:
+            raise ValueError("security_firm must be a positive int32")
+        if not isinstance(self.unlock_pwd_md5, str):
+            raise ValueError("unlock_pwd_md5 must be a string")
+        _seconds("account_refresh_interval", self.account_refresh_interval, allow_zero=True)
+        if type(self.set_specific_venue) is not bool:
+            raise ValueError("set_specific_venue must be a boolean")
         if type(self.fill_outside_rth) is not bool:
             raise ValueError("fill_outside_rth must be a boolean")
 

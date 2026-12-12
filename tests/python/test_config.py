@@ -1,5 +1,48 @@
 """Tests for Futu adapter configuration."""
 
+import pytest
+
+from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
+
+
+@pytest.mark.parametrize("kind", [FutuDataClientConfig, FutuExecClientConfig])
+@pytest.mark.parametrize("field,value", [
+    ("host", "  "), ("host", None), ("host", "abc\0def"), ("port", True), ("port", 0),
+    ("port", 65536), ("port", "11111"), ("client_id", ""), ("client_ver", 2**31),
+    ("client_ver", True), ("client_ver", -1), ("rsa_key_path", ""), ("rsa_key_path", 0),
+    ("request_timeout", 2**64), ("request_timeout", 0), ("request_timeout", float("inf")),
+    ("reconnect", "false"), ("reconnect_interval", 0), ("reconnect_interval", float("nan")),
+    ("reconnect_interval", -1), ("reconnect_interval", True),
+])
+def test_invalid_transport_is_rejected_by_both_factories_before_connect(kind, field, value):
+    with pytest.raises(ValueError, match=field):
+        kind(**{field: value})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("order_book_depth", 0), ("order_book_depth", 11), ("order_book_depth", True),
+    ("handle_revised_bars", 1), ("publish_bar_updates", "false"), ("allow_synthetic_quotes", "false"),
+])
+def test_invalid_market_data_policy(field, value):
+    with pytest.raises(ValueError, match=field):
+        FutuDataClientConfig(**{field: value})
+
+
+@pytest.mark.parametrize("field,value", [
+    ("account_type", "unknown"), ("account_type", 0), ("security_firm", True), ("security_firm", -1),
+    ("security_firm", 2**31), ("account_refresh_interval", -1), ("account_refresh_interval", float("nan")),
+    ("account_refresh_interval", True), ("unlock_pwd_md5", 1), ("set_specific_venue", "false"),
+])
+def test_invalid_execution_policy(field, value):
+    with pytest.raises(ValueError, match=field):
+        FutuExecClientConfig(**{field: value})
+
+
+@pytest.mark.parametrize("kind", [FutuDataClientConfig, FutuExecClientConfig])
+def test_round_trip_transport_fields(kind):
+    config = kind(port=65535, request_timeout=1.5, reconnect_interval=0.1)
+    assert kind.parse(config.json()) == config
+
 
 
 class TestFutuDataClientConfig:

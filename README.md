@@ -425,14 +425,16 @@ self.subscribe_option_chain(series, strike_range=strikes)
 
 ## 配置说明
 
+行情和执行配置在创建时检查连接参数。请使用整数端口（1 到 65535）、非空主机名和客户端标识。开关使用布尔值，例如 `False`，字符串 `"false"` 会报错。超时和重连间隔必须是有限正数，只有定时资金刷新可以用 0 关闭。
+
 | 配置项 | 说明 |
 |--------|------|
 | `rsa_key_path` | 与 OpenD 共用的 RSA 私钥（PEM）。配置后要求 RSA 握手和 AES-CBC 加密，协商失败时断开连接 |
-| `request_timeout` | TCP 连接、握手、每个请求各有独立时限，默认各 15 秒。单个请求从等待写入到收到回复共用同一时限 |
+| `request_timeout` | TCP 连接、握手、每个请求各有独立时限，默认各 15 秒。底层网络时限按 Python 的 `round` 取整，最少 1 秒。单个请求从等待写入到收到回复共用同一时限 |
 | `reconnect` / `reconnect_interval` | 断线自动重连及间隔 |
 | `publish_bar_updates` | 默认 `False`。设为 `True` 时通过 [FutuBarUpdate](#读取未完成的-k-线) 单独接收未完成 K 线 |
 | `handle_revised_bars` | 默认 `False`。设为 `True` 时数据引擎也会收到 `is_revision=True` 的未完成 K 线。开启顺序校验时建议保持默认值 |
-| `order_book_depth` | 盘口档位上限（港股/美股 10，A 股 5） |
+| `order_book_depth` | 未指定深度时的默认档数，取 1 到 10 的整数。实际推送取决于市场及权限 |
 | `allow_synthetic_quotes` | 默认 `False`。仅在明确接受估算报价时设为 `True`，允许用最新价、价差和当日累计成交量构造报价。估算量不代表一档可成交数量。 |
 | `acc_id` | 默认为 0，仅自动选择唯一匹配交易环境及市场的活跃账户。有多个匹配账户时必须显式指定。 |
 | `trd_env` | 仅接受整数 `0`（模拟，默认）或 `1`（实盘）。布尔值、浮点数和字符串会在构造配置时报错。 |

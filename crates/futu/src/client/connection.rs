@@ -17,6 +17,15 @@ use crate::protocol::codec::FrameCodec;
 type Writer = FramedWrite<OwnedWriteHalf, FrameCodec>;
 type Reader = FramedRead<OwnedReadHalf, FrameCodec>;
 
+pub(super) fn request_deadline(timeout: Duration) -> Result<Instant, ConnectionError> {
+    Instant::now().checked_add(timeout).ok_or_else(|| {
+        ConnectionError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "request timeout exceeds the platform clock range",
+        ))
+    })
+}
+
 fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -76,7 +85,7 @@ impl FutuConnection {
 
     /// Send a message with a specific serial number (with optional encryption).
     pub async fn send_with_serial(&self, proto_id: u32, body: &[u8], serial_no: u32) -> Result<(), ConnectionError> {
-        let deadline = Instant::now() + Duration::from_secs(self.config.request_timeout_secs.max(1));
+        let deadline = request_deadline(Duration::from_secs(self.config.request_timeout_secs.max(1)))?;
         self.send_until(proto_id, body, serial_no, deadline).await
     }
 
@@ -217,6 +226,14 @@ pub enum ConnectionError {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn unrepresentable_deadline_is_an_input_error() {
+        assert!(matches!(
+            request_deadline(Duration::from_secs(u64::MAX)),
+            Err(ConnectionError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidInput
+        ));
+    }
 
     async fn unresponsive_peer() -> (FutuConnection, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

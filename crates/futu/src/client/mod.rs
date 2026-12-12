@@ -30,7 +30,8 @@ impl FutuClient {
     /// Create a new FutuClient and connect to OpenD.
     pub async fn connect(config: FutuConfig) -> Result<Self, ConnectionError> {
         let request_timeout = Duration::from_secs(config.request_timeout_secs.max(1));
-        let connection = tokio::time::timeout(request_timeout, FutuConnection::connect(config))
+        let deadline = connection::request_deadline(request_timeout)?;
+        let connection = tokio::time::timeout_at(deadline, FutuConnection::connect(config))
             .await
             .map_err(|_| ConnectionError::ConnectTimeout(request_timeout.as_secs()))??;
         let conn = Arc::new(connection);
@@ -136,7 +137,7 @@ impl FutuClient {
         if !self.is_connected() {
             return Err(ConnectionError::Disconnected);
         }
-        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        let deadline = connection::request_deadline(self.request_timeout)?;
         // Register BEFORE sending to avoid race with recv loop
         let serial_no = self.conn.next_serial();
         let rx = self.dispatcher.register_request(proto_id, serial_no).await;

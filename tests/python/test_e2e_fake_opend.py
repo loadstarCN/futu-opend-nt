@@ -40,6 +40,17 @@ def _wait(predicate, timeout: float = 3.0) -> bool:
 
 
 class TestConnectionLifecycle:
+    def test_unrepresentable_deadline_is_rejected_before_opening_a_socket(self, server):
+        client = PyFutuClient()
+        try:
+            with pytest.raises(RuntimeError, match="platform clock range"):
+                _connect(client, server, timeout=2**64 - 1)
+            assert not client.is_connected() and not server.received
+            _connect(client, server)
+            assert client.connection_generation() == 1
+        finally:
+            client.disconnect()
+
     def test_queued_trade_writes_cannot_use_a_replacement_socket(self, server):
         client = PyFutuClient()
         try:
