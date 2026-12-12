@@ -18,7 +18,7 @@ from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.common.providers import InstrumentProvider
 from nautilus_trader.core.datetime import dt_to_unix_nanos
-from nautilus_trader.execution.messages import QueryAccount, SubmitOrderList
+from nautilus_trader.execution.messages import CancelOrder, QueryAccount, SubmitOrderList
 from nautilus_trader.execution.reports import (
     FillReport,
     OrderStatusReport,
@@ -37,6 +37,7 @@ from nautilus_trader.model.enums import (
 from nautilus_trader.model.identifiers import (
     AccountId,
     ClientId,
+    ClientOrderId,
     InstrumentId,
     TradeId,
     VenueOrderId,
@@ -45,6 +46,7 @@ from nautilus_trader.model.instruments import OptionSpread
 from nautilus_trader.model.objects import AccountBalance, Currency, MarginBalance, Money, Price, Quantity
 from nautilus_trader.model.orders import Order
 
+from futu_opend_nt.commands import CommandOutcome, FutuOrderCommandIssue, OrderOperation
 from futu_opend_nt.common import (
     instrument_id_to_futu_security,
     log_futu_notify,
@@ -224,6 +226,7 @@ class _QuerySession:
     markets: frozenset[int]
     generation: int
     channel: int | None
+    lifecycle: int
 
 
 @dataclass(slots=True)
@@ -299,9 +302,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             request_timeout=config.request_timeout,
         )
         self._acquired = False
+        self._lifecycle = 0
         self._recovering = False
         self._refresh_task: asyncio.Task | None = None
         self._submitting: set[str] = set()
+        self._submission_ready: dict[str, asyncio.Event] = {}
+        self._submitted_ids: OrderedDict[str, None] = OrderedDict()
+        self._pending_cancels: dict[str, _OrderChange] = {}
         self._lookup_tasks: dict[str | _OrderChange, asyncio.Task] = {}
         self._pending_edits: OrderedDict[str, _OrderChange] = OrderedDict()
         self._accepted: OrderedDict[str, None] = OrderedDict()
@@ -346,10 +353,52 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     def _instrument_for(self, instrument_id: InstrumentId):
         return self._cache.instrument(instrument_id)
 
+    def _owns_order(self, order: Order) -> bool:
+        """A shared cache may contain orders from another account or adapter."""
+        return (
+            order.trader_id == self.trader_id
+            and order.account_id in (None, self.account_id_str)
+            and self._cache.client_id(order.client_order_id) in (None, self.id)
+        )
+
+    def _command_targets(self, command: Any, order: Order) -> bool:
+        """Ignore misrouted commands without generating events for another owner."""
+        client_id = getattr(command, "client_id", None)
+        # NautilusTrader's CancelOrder fills in the venue when client_id is omitted.
+        inferred = isinstance(command, CancelOrder) and client_id == ClientId(order.instrument_id.venue.value)
+        if (
+            self._owns_order(order)
+            and (client_id in (None, self.id) or inferred)
+            and getattr(command, "trader_id", self.trader_id) == self.trader_id
+            and getattr(command, "strategy_id", order.strategy_id) == order.strategy_id
+            and getattr(command, "instrument_id", order.instrument_id) == order.instrument_id
+            and getattr(command, "client_order_id", order.client_order_id) == order.client_order_id
+        ):
+            return True
+        self._log.error(f"Ignoring misrouted {type(command).__name__} for {order.client_order_id}")
+        return False
+
+    def _command_issue(self, order: Order, operation: OrderOperation, outcome: CommandOutcome) -> None:
+        issue = FutuOrderCommandIssue(
+            account_id=self.account_id_str, instrument_id=order.instrument_id, client_order_id=order.client_order_id,
+            venue_order_id=order.venue_order_id or self._cache.venue_order_id(order.client_order_id),
+            operation=operation, outcome=outcome, ts_init=self._clock.timestamp_ns(),
+        )
+        try:
+            self._msgbus.publish(topic=issue.TOPIC, msg=issue, external_pub=False)
+        except Exception:
+            self._log.error("Failed to publish FutuOrderCommandIssue to a local handler")
+
+    @staticmethod
+    def _awaiting_acceptance(order: Order) -> bool:
+        return order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED) or (
+            order.venue_order_id is None and order.status in (OrderStatus.PENDING_CANCEL, OrderStatus.PENDING_UPDATE)
+        )
+
     def _accept_once(self, order: Order, venue_id: VenueOrderId, ts_event: int) -> None:
         # LiveExecEngine processes events asynchronously. A second push can
         # arrive before the cache reflects our first OrderAccepted.
-        if order.status not in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED):
+        if not self._awaiting_acceptance(order):
             return
         if venue_id.value in self._accepted:
             return
@@ -459,6 +508,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     async def _disconnect(self) -> None:
         """Disconnect from Futu OpenD."""
+        self._lifecycle += 1
+        self._restored_generation = -1
+        for ready in self._submission_ready.values():
+            ready.set()
+        self._submission_ready.clear()
         self._log.info("Disconnecting execution client...")
         for task in list(self._lookup_tasks.values()):
             task.cancel()
@@ -466,6 +520,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             await asyncio.gather(*self._lookup_tasks.values(), return_exceptions=True)
             self._lookup_tasks.clear()
         self._pending_edits.clear()
+        self._pending_cancels.clear()
         for attr in ("_push_task", "_account_refresh_task", "_refresh_task"):
             task = getattr(self, attr)
             if task is not None:
@@ -682,9 +737,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     # Push handlers
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _matches_order(order: Order, row: dict) -> bool:
+    def _matches_order(self, order: Order, row: dict) -> bool:
         """Never bind a remark from another symbol, market or side to a local order."""
+        if not self._owns_order(order):
+            return False
         if is_combo_row(row):
             return combo_candidates(row).get(order.instrument_id) == order.side
         if is_spread_id(order.instrument_id):
@@ -713,6 +769,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             return False
         if indexed is None:
             self._cache.add_venue_order_id(cid, venue_id)
+        if ready := self._submission_ready.get(cid.value):
+            ready.set()
         return True
 
     def _resolve_order(self, order_id: Any, row: dict) -> Order | None:
@@ -724,6 +782,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         order = self._cache.order(client_id)
         if order is None or not self._matches_order(order, row):
             return None
+        if (
+            indexed is None and order.status in (OrderStatus.INITIALIZED, OrderStatus.RELEASED)
+            and client_id.value not in self._submitting and client_id.value not in self._lookup_tasks
+        ):
+            return None  # an external remark is not proof of local submission
         return order if self._index_venue_id(order, venue_id) else None
 
     def _handle_push_order(self, data: dict) -> None:
@@ -804,7 +867,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 if nt_status == OrderStatus.PARTIALLY_FILLED and order_id in self._pending_edits:
                     terms = self._on_venue_accepted(order, order_data, venue_order_id, instrument, ts_event, terms)
             elif nt_status == OrderStatus.REJECTED:
-                if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED) and order_id not in self._accepted:
+                if self._awaiting_acceptance(order) and order_id not in self._accepted:
                     self.generate_order_rejected(
                         strategy_id=order.strategy_id,
                         instrument_id=instrument_id,
@@ -836,6 +899,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             terminal = nt_status if nt_status in (OrderStatus.FILLED, OrderStatus.CANCELED, OrderStatus.REJECTED) else None
             if terminal is not None:
                 self._pending_edits.pop(order_id, None)
+                self._pending_cancels.pop(order_id, None)
             self._order_progress[order_id] = _OrderProgress(max(previous.updated, updated), filled, terminal, terms)
             self._order_progress.move_to_end(order_id)
             if len(self._order_progress) > _SEEN_FILLS_MAX:
@@ -849,9 +913,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         ts_event: int, previous: _OrderTerms | None,
     ) -> _OrderTerms | None:
         """A SUBMITTED status from Futu: initial acceptance or post-modify acknowledgement."""
-        if order.status in (OrderStatus.INITIALIZED, OrderStatus.SUBMITTED) and venue_order_id.value not in self._accepted:
+        if self._awaiting_acceptance(order) and venue_order_id.value not in self._accepted:
             self._accept_once(order, venue_order_id, ts_event)
-            return None
+            if venue_order_id.value not in self._pending_edits:
+                return None
 
         pending = self._pending_edits.get(venue_order_id.value)
         if order.status == OrderStatus.PENDING_UPDATE and pending is None:
@@ -1073,9 +1138,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     def _is_new_submission(self, order: Order) -> bool:
         key = order.client_order_id.value
+        cached = self._cache.order(order.client_order_id)
         return (
-            key not in self._submitting and key not in self._lookup_tasks
+            key not in self._submitting and key not in self._lookup_tasks and key not in self._submitted_ids
             and order.status in (OrderStatus.INITIALIZED, OrderStatus.RELEASED)
+            and (cached is None or (cached.init_id == order.init_id and cached.status == order.status))
             and self._cache.venue_order_id(order.client_order_id) is None
         )
 
@@ -1083,7 +1150,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         """Decline each new member. Splitting a list could remove its execution constraints."""
         reason = "OpenD adapter does not support SubmitOrderList or linked orders"
         for order in command.order_list.orders:
-            if self._is_new_submission(order):
+            if self._owns_order(order) and self._is_new_submission(order):
                 self.generate_order_denied(
                     strategy_id=order.strategy_id,
                     instrument_id=order.instrument_id,
@@ -1095,14 +1162,24 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     async def _submit_order(self, command: Any) -> None:
         """Submit a new order."""
         order: Order = command.order
+        if not self._command_targets(command, order):
+            return
         key = order.client_order_id.value
         if not self._is_new_submission(order):
             self._log.warning(f"Ignoring repeated submission of {key}")
             return
         self._submitting.add(key)
+        # The engine may still report INITIALIZED after we delivered a rejection
+        # or exhausted the confirmation window for an ambiguous submission.
+        self._submitted_ids[key] = None
+        if len(self._submitted_ids) > _SEEN_FILLS_MAX:
+            self._submitted_ids.popitem(last=False)
+        ready = self._submission_ready[key] = asyncio.Event()
         try:
             await self._place_order(order)
         finally:
+            ready.set()
+            self._submission_ready.pop(key, None)
             self._submitting.discard(key)
 
     async def _place_order(self, order: Order) -> None:
@@ -1213,13 +1290,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             await self._resolve_uncertain_submit(order, trd_market, "Conflicting venue order ID")
             return
         self._replay_early_fills(order_id)
+        if self._acquired and not self._submission_confirmed(order):
+            self._schedule_confirmation(order, trd_market, acknowledged=True)
         self._log.info(f"Order submitted: {order.client_order_id} -> {venue_order_id}")
 
     def _submission_confirmed(self, order: Order) -> bool:
         """An assigned broker ID alone does not settle OpenD's TimeOut status."""
-        if order.is_closed or order.status in (
-            OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING_CANCEL, OrderStatus.PENDING_UPDATE,
-        ):
+        if order.is_closed or order.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
             return True
         venue = self._cache.venue_order_id(order.client_order_id)
         if venue is None:
@@ -1234,8 +1311,10 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         progress = self._order_progress.get(key)
         if order.is_closed or (progress is not None and progress.terminal is not None):
             self._pending_edits.pop(key, None)
+            self._pending_cancels.pop(key, None)
             return True
-        return change.terms is not None and self._pending_edits.get(key) is not change
+        pending = self._pending_edits if change.terms is not None else self._pending_cancels
+        return pending.get(key) is not change
 
     async def _lookup_confirmation(self, order: Order, market: int, change: _OrderChange | None = None) -> bool:
         if self._confirmation_received(order, change):
@@ -1275,7 +1354,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._log.warning(f"Cannot verify {key}: {exc}")
             return False
 
-    def _schedule_confirmation(self, order: Order, market: int, change: _OrderChange | None = None) -> None:
+    def _schedule_confirmation(
+        self, order: Order, market: int, change: _OrderChange | None = None, *, acknowledged: bool = False,
+    ) -> None:
         key = change or order.client_order_id.value
         if key in self._lookup_tasks:
             return
@@ -1283,11 +1364,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         action = "submission"
         if change is not None:
             action = "amendment" if change.terms is not None else "cancellation"
-        self._log.warning(f"OpenD {action} pending for {order.client_order_id}. Checking without resending.")
+        if not acknowledged:
+            self._log.warning(f"OpenD {action} pending for {order.client_order_id}. Checking without resending.")
 
         async def retry() -> None:
             try:
-                delays = _CONFIRMATION_DELAYS if change is None else (0.0, *_CONFIRMATION_DELAYS)
+                delays = _CONFIRMATION_DELAYS if change is None or acknowledged else (0.0, *_CONFIRMATION_DELAYS)
                 for delay in delays:
                     await asyncio.sleep(delay)
                     # Each attempt may use a fresh connection, but never a different account.
@@ -1296,8 +1378,13 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     if await self._lookup_confirmation(order, market, change):
                         return
                 self._log.error(f"Unresolved {action} for {order.client_order_id}, reconcile with OpenD")
+                if (env, account) == (self._trd_env, self._acc_id) and not self._confirmation_received(order, change):
+                    op: OrderOperation = "submit" if change is None else "modify" if change.terms is not None else "cancel"
+                    self._command_issue(order, op, "UNKNOWN")
             finally:
                 self._lookup_tasks.pop(key, None)
+                if change is not None and change.terms is None and self._pending_cancels.get(change.venue_id.value) is change:
+                    self._pending_cancels.pop(change.venue_id.value)
 
         self._lookup_tasks[key] = self.create_task(retry())
 
@@ -1307,10 +1394,22 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if not await self._lookup_confirmation(order, market):
             self._schedule_confirmation(order, market)
 
-    def _change_venue_id(self, order: Order, requested: VenueOrderId | None) -> VenueOrderId:
+    async def _change_venue_id(self, order: Order, requested: VenueOrderId | None) -> VenueOrderId | None:
         """The submit reply may be indexed before an order push updates the order."""
+        ready = self._submission_ready.get(order.client_order_id.value)
+        if ready is not None and order.venue_order_id is None and self._cache.venue_order_id(order.client_order_id) is None:
+            session = self._query_session()
+            await asyncio.wait_for(ready.wait(), timeout=self._config.request_timeout)
+            if session != self._query_session() or not self._owns_order(order):
+                raise ValueError("Trading session changed before order acknowledgement")
+        if order.is_closed:
+            return None
+        if self._recovering or (
+            self._acquired and (not self._conn.is_connected or self._conn.generation != self._restored_generation)
+        ):
+            raise ValueError("Trading session is recovering")
         cached = self._cache.venue_order_id(order.client_order_id)
-        venue_id = order.venue_order_id or cached or requested
+        venue_id = order.venue_order_id or cached
         if venue_id is None:
             raise ValueError("no venue_order_id")
         if (
@@ -1319,7 +1418,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             or self._cache.client_order_id(venue_id) not in (None, order.client_order_id)
         ):
             raise ValueError("Conflicting venue order ID")
-        return venue_id
+        if not is_spread_id(order.instrument_id):
+            key = venue_id.value
+            if not key.isascii() or not key.isdecimal() or key.startswith("0") or len(key) > 20 or int(key) >= 2**64:
+                raise ValueError("Expected a positive numeric OpenD order ID")
+        progress = self._order_progress.get(venue_id.value)
+        return None if progress is not None and progress.terminal is not None else venue_id
 
     async def _modify_order(self, command: Any) -> None:
         """Modify an existing order."""
@@ -1327,22 +1431,27 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if order is None:
             self._log.error(f"Cannot modify order: {command.client_order_id} not found in cache")
             return
-        if order.is_closed:
+        if order.is_closed or not self._command_targets(command, order):
             return
-
-        quantity = command.quantity if command.quantity is not None else order.quantity
-        price = command.price if command.price is not None else (order.price if order.has_price else None)
-        trigger_price = command.trigger_price if command.trigger_price is not None else (
-            order.trigger_price if order.has_trigger_price else None
-        )
 
         # OrderPendingUpdate is applied by the strategy before the command is sent.
         change = None
         try:
-            venue_order_id = self._change_venue_id(order, command.venue_order_id)
-            if venue_order_id.value in self._pending_edits:
-                self._log.warning(f"Previous amendment for {order.client_order_id} is still unconfirmed")
+            venue_order_id = await self._change_venue_id(order, command.venue_order_id)
+            if venue_order_id is None:
                 return
+            if venue_order_id.value in self._pending_edits or venue_order_id.value in self._pending_cancels:
+                self._log.warning(f"Previous change for {order.client_order_id} is still unconfirmed")
+                self._command_issue(order, "modify", "NOT_SENT")
+                return
+            quantity = command.quantity if command.quantity is not None else order.quantity
+            price = command.price if command.price is not None else (order.price if order.has_price else None)
+            trigger_price = command.trigger_price if command.trigger_price is not None else (
+                order.trigger_price if order.has_trigger_price else None
+            )
+            progress = self._order_progress.get(venue_order_id.value)
+            if progress is not None and quantity.as_decimal() <= Decimal(str(progress.filled)):
+                raise ValueError("Amended quantity must exceed the latest confirmed fill")
             combo = is_spread_id(order.instrument_id)
             wire_price = float(price) if price is not None else None
             if combo:
@@ -1351,6 +1460,15 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 if not float(quantity).is_integer() or quantity <= order.filled_qty:
                     raise ValueError("Spread quantity must be a whole number above the filled quantity")
                 wire_price = net_price(wire_price, order.side)
+            else:
+                if quantity <= order.filled_qty:
+                    raise ValueError("Amended quantity must exceed the filled quantity")
+                if command.price is not None and not order.has_price:
+                    raise ValueError("Cannot add a price to this order type")
+                if command.trigger_price is not None and not order.has_trigger_price:
+                    raise ValueError("Cannot add a trigger to this order type")
+                if (price is not None and price <= 0) or (trigger_price is not None and trigger_price <= 0):
+                    raise ValueError("Amended prices must be positive")
             market = self._trd_market_for(order.instrument_id)
             change = _OrderChange(venue_order_id, market, (quantity, price, trigger_price))
             self._pending_edits[venue_order_id.value] = change
@@ -1377,6 +1495,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 self._pending_edits.pop(change.venue_id.value, None)
             self._log.error(f"Failed to modify order {order.client_order_id}: {e}")
             if order.is_closed:
+                return
+            if order.status == OrderStatus.PENDING_UPDATE and order.venue_order_id is None:
+                self._command_issue(order, "modify", "NOT_SENT" if change is None else "REJECTED")
                 return
             self.generate_order_modify_rejected(
                 strategy_id=order.strategy_id,
@@ -1411,7 +1532,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         if order is None:
             self._log.error(f"Cannot cancel order: {command.client_order_id} not found in cache")
             return
-        await self._cancel_cached_order(order, command.venue_order_id)
+        if self._command_targets(command, order):
+            await self._cancel_cached_order(order, command.venue_order_id)
 
     async def _cancel_cached_order(self, order: Order, requested: VenueOrderId | None) -> None:
         if order.is_closed:
@@ -1420,12 +1542,18 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         # OrderPendingCancel is applied by the strategy before the command is sent.
         change = None
         try:
-            venue_order_id = self._change_venue_id(order, requested)
+            venue_order_id = await self._change_venue_id(order, requested)
+            if venue_order_id is None:
+                return
+            if venue_order_id.value in self._pending_cancels:
+                self._log.warning(f"Cancellation of {order.client_order_id} is already pending")
+                return
             combo = is_spread_id(order.instrument_id)
             if combo and self._trd_env != FUTU_TRD_ENV_SIMULATE:
                 raise ValueError("Only simulated spread orders can be canceled")
             market = self._trd_market_for(order.instrument_id)
             change = _OrderChange(venue_order_id, market, None)
+            self._pending_cancels[venue_order_id.value] = change
             await asyncio.to_thread(
                 self._client.modify_order,
                 self._trd_env,
@@ -1436,6 +1564,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 None,
                 None,
             )
+            if self._acquired and not self._confirmation_received(order, change):
+                self._schedule_confirmation(order, market, change, acknowledged=True)
             self._log.info(f"Cancel requested: {order.client_order_id} ({venue_order_id})")
         except Exception as e:
             if change is not None:
@@ -1447,6 +1577,11 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             self._log.error(f"Failed to cancel order {order.client_order_id}: {e}")
             if order.is_closed:
                 return
+            if order.status == OrderStatus.PENDING_CANCEL and order.venue_order_id is None:
+                # Before the first OrderAccepted, Nautilus cannot roll back
+                # PENDING_CANCEL to SUBMITTED via OrderCancelRejected.
+                self._command_issue(order, "cancel", "NOT_SENT" if change is None else "REJECTED")
+                return
             self.generate_order_cancel_rejected(
                 strategy_id=order.strategy_id,
                 instrument_id=order.instrument_id,
@@ -1455,6 +1590,12 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 reason=str(e),
                 ts_event=self._clock.timestamp_ns(),
             )
+        finally:
+            if (
+                change is not None and change not in self._lookup_tasks
+                and self._pending_cancels.get(change.venue_id.value) is change
+            ):
+                self._pending_cancels.pop(change.venue_id.value)
 
     async def _cancel_all_orders(self, command: Any) -> None:
         """Cancel the strategy's open orders for the command's instrument (and side)."""
@@ -1466,15 +1607,21 @@ class FutuLiveExecutionClient(LiveExecutionClient):
         )
         cancelled = 0
         for order in open_orders:
-            if order.is_closed:
+            if order.is_closed or not self._command_targets(command, order):
                 continue
             await self._cancel_cached_order(order, order.venue_order_id)
             cancelled += 1
         self._log.info(f"Cancel-all: requested cancel for {cancelled} orders on {command.instrument_id}")
 
     async def _batch_cancel_orders(self, command: Any) -> None:
+        seen: set[ClientOrderId] = set()
         for cancel in command.cancels:
-            await self._cancel_order(cancel)
+            order = self._cache.order(cancel.client_order_id)
+            if order is None or cancel.client_order_id in seen:
+                continue
+            if self._command_targets(command, order) and self._command_targets(cancel, order):
+                seen.add(cancel.client_order_id)
+                await self._cancel_cached_order(order, cancel.venue_order_id)
 
     # ------------------------------------------------------------------
     # Reports
@@ -1488,7 +1635,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
     def _query_session(self) -> _QuerySession:
         return _QuerySession(
             self._trd_env, self._acc_id, frozenset(self._trd_market_auth_list), self._conn.generation,
-            self._push_channel_id,
+            self._push_channel_id, self._lifecycle,
         )
 
     def _check_query_session(self, session: _QuerySession, market: int) -> None:

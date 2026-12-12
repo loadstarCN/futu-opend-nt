@@ -446,6 +446,29 @@ self.subscribe_option_chain(series, strike_range=strikes)
 - **改撤单结果未知** 时，客户端先按原券商订单号回查一次，未确认时再依次等待 1、3、6 秒重查。只有应答与账户、环境、市场和订单号相符，或回查、推送确认了目标数量、价格和触发价，才确认改单。撤单需要订单终态回报。始终无法确认时会记录错误，保留待确认状态，继续接受迟到的回报。核对 OpenD 前请勿重复操作。
 - **资金与重连** 首次资金查询失败会中止连接；后续刷新失败保留上次余额。重连时重新校验账户、恢复交易推送、刷新余额并提交订单、成交和持仓对账报告，期间暂停新委托。行情按订阅项重试。
 
+### 订单回执与未确认的请求
+
+下单、改单和撤单会核对交易者、策略、合约、执行客户端和已知账户。批量撤单还会核对每个子请求与外层命令的归属。同一批次的重复订单只撤一次。改单数量是修改后的委托总量，必须大于已确认的累计成交量。撤销所有剩余数量时请使用撤单命令，详见[富途改撤单说明](https://openapi.futunn.com/futu-api-doc/trade/modify-order.html)。
+
+若提交仍在进行，改撤单会在请求时限内等候原始回执或匹配的推送。仅凭命令携带的券商订单号不能改撤。等待期间连接被替换、会话关闭或原订单已终结，不会在新连接上补发原命令。已收到下单回执或撤单回执、但一直没有状态推送时，连接中的执行客户端也会只读回查。
+
+部分命令结果无法用订单状态变更表达。例如，委托还未获确认时，未发出的撤单不能将原订单标为已撤。可以在本机监听 `FutuOrderCommandIssue`。它不改变缓存中的订单状态。
+
+```python
+from futu_opend_nt import FutuOrderCommandIssue
+
+def on_issue(issue: FutuOrderCommandIssue) -> None:
+    print(issue.client_order_id, issue.operation, issue.outcome)
+
+msgbus.subscribe(topic=FutuOrderCommandIssue.TOPIC, handler=on_issue)
+```
+
+| `outcome` | 含义 |
+|---|---|
+| `NOT_SENT` | 等待改撤单的可信订单号时未能发送，或先前的变更仍待确认 |
+| `REJECTED` | 原订单首次接受事件之前，改撤请求被明确拒绝 |
+| `UNKNOWN` | 下单、改单或撤单在多次回查后仍未确认。请核对 OpenD，后续推送仍可能到达 |
+
 ### 主动查询余额（尚未发布）
 
 已连接的执行客户端支持 NautilusTrader 的 `QueryAccount`。通过 `query_account(command)` 提交命令，余额会作为 `AccountState` 事件送达。命令的交易者、账户及可选客户端标识必须匹配。该查询不会解锁交易。

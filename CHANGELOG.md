@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Check trade command and cached order ownership. Wait for a trusted venue ID on early changes, deduplicate concurrent cancels, and query when submission or cancellation acknowledgements are missing a status push. Surface unresolved commands on the local `FutuOrderCommandIssue` topic.
 - Keep simulated sessions from calling the gateway-wide trade unlock endpoint. Validate environment and account identifiers at configuration time and redact unlock credentials from configuration representations and unlock errors.
 - Add opt-in local `FutuBarUpdate` notifications for provisional K-lines. With `publish_bar_updates=True` and `handle_revised_bars=False`, only completed bars reach the data engine even when it validates data sequences. Keep the existing native revision mode available.
 - Publish a local `FutuDataRequestFailure` before completing a failed market data request, including the parent correlation ID for grouped responses. Select the latest in-range K-line revision before converting volumes. Filter book and basic quote pushes by subscription owner.
