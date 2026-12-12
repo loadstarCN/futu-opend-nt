@@ -68,8 +68,12 @@ if sys.argv[3] == "full":
         if not args.native_only:
             cli = Path(sys.executable).parent / ("futu-opend-nt.exe" if os.name == "nt" else "futu-opend-nt")
             run(str(cli), "doctor", "--help")
-        target = "tests/python/test_e2e_fake_opend.py" if args.native_only else "tests/python"
-        run(sys.executable, "-I", "-m", "pytest", target, "-q", "-rs", "--tb=short", "-W", "error::RuntimeWarning")
+        targets = [
+            "tests/python/test_e2e_fake_opend.py",
+            "tests/python/test_encrypted_opend.py",
+            "tests/python/test_extension_api.py",
+        ] if args.native_only else ["tests/python"]
+        run(sys.executable, "-I", "-m", "pytest", *targets, "-q", "-rs", "--tb=short", "-W", "error::RuntimeWarning")
 
 
 if __name__ == "__main__":

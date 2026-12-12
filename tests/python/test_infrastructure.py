@@ -1,8 +1,33 @@
-"""Tests for Phase 4 infrastructure improvements."""
+"""Public imports, factories and shared adapter infrastructure."""
 
 from __future__ import annotations
 
+import ast
+from importlib import import_module
+from pathlib import Path
+
 import pytest
+
+
+def test_public_imports_are_typed_and_point_to_the_same_objects():
+    import futu_opend_nt as adapter
+
+    root = Path(adapter.__file__).parent
+    assert (root / "py.typed").is_file()
+    tree = ast.parse((root / "__init__.pyi").read_text(encoding="utf8"))
+    declared = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            assert node.level == 1 and node.module is not None
+            module = import_module("." + node.module, adapter.__name__)
+            for alias in node.names:
+                assert alias.name == alias.asname
+                assert getattr(adapter, alias.name) is getattr(module, alias.name)
+                declared.add(alias.name)
+    assert sorted(declared) == adapter.__all__
+    assert declared <= set(dir(adapter))
+    with pytest.raises(AttributeError):
+        _ = adapter.FutuUnknown
 
 
 class TestConnectionSharing:

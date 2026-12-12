@@ -93,7 +93,7 @@ jobs:
           if [[ "${{ matrix.os }}" == macos-26-intel ]]; then
             # The upstream package has no matching Intel wheel. Verify the Rust transport separately.
             python -m pip install --no-deps dist/*-"$abi"-"$abi"-*.whl
-            python -m pip install pytest
+            python -m pip install pytest 'pycryptodome>=3.20'
             python -I scripts/verify_installed.py --native-only
           else
             python -m pip install --only-binary=nautilus-trader 'nautilus_trader==1.231.0' 'pycryptodome>=3.20' pytest dist/*-"$abi"-"$abi"-*.whl

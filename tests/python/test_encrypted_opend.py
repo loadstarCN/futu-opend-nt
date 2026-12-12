@@ -14,8 +14,7 @@ from Crypto.PublicKey import RSA
 from Crypto.Random import get_random_bytes
 from Crypto.Util.Padding import pad, unpad
 
-from tests.python.fake_opend import HEADER_FMT, HEADER_SIZE, f_bytes, f_str, f_varint
-from tests.python.test_doctor import _state
+from tests.python.fake_opend import HEADER_FMT, HEADER_SIZE, f_bytes, f_str, f_varint, global_state_response
 
 rust = pytest.importorskip("futu_opend_nt._rust")
 
@@ -82,7 +81,7 @@ def serve(listener, rsa, mode):
         for _ in range(2 if mode == "normal" else 1):
             proto, serial, payload = receive(conn, lambda data: unpad(cipher().decrypt(data), 16))
             assert proto == 1002 and payload == f_bytes(1, f_varint(1, 42))
-            state = _state()
+            state = global_state_response()
             wire = state if mode == "plain_packet" else cipher().encrypt(pad(state, 16))
             send(conn, proto, serial, state, wire, invalid_checksum=mode == "bad_checksum")
         assert conn.recv(1) == b""
