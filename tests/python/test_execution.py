@@ -285,6 +285,12 @@ class Harness:
 def h():
     harness = Harness()
     yield harness
+    # Order events schedule a delayed balance refresh on this private loop.
+    pending = asyncio.all_tasks(harness.loop)
+    for task in pending:
+        task.cancel()
+    if pending:
+        harness.loop.run_until_complete(asyncio.wait(pending))
     harness.loop.close()
 
 
@@ -572,6 +578,16 @@ class TestModifyCancel:
 
 
 class TestAccountRefresh:
+    @pytest.mark.parametrize("market,currency", [(1, 1), (2, 2), (3, 3), (4, 3), (5, 1)])
+    def test_unified_account_requests_settlement_currency(self, h, market, currency):
+        h.client._trd_market = market
+        h.rust.get_funds.return_value = {
+            "cash_info_list": [{"currency": 1, "cash": 123}, {"currency": 2, "cash": 45}],
+        }
+        balances, _ = h.run(h.client._get_account_balances())
+        h.rust.get_funds.assert_called_once_with(0, ACC_ID, market, currency)
+        assert {b.currency.code: float(b.total) for b in balances} == {"HKD": 123, "USD": 45}
+
     def test_refresh_failure_keeps_last_state(self, h):
         h.rust.get_funds.return_value = {"cash": 1000.0, "frozen_cash": 0.0, "currency": 1}
         h.run(h.client._update_account_state(initial=True))

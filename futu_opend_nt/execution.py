@@ -43,6 +43,7 @@ from futu_opend_nt.constants import (
     FUTU_ACC_TYPE_CASH,
     FUTU_ACC_TYPE_MARGIN,
     FUTU_CURRENCY_TO_STR,
+    FUTU_CURRENCY_USD,
     FUTU_FILL_STATUS_CANCELLED,
     FUTU_MODIFY_ORDER_OP_CANCEL,
     FUTU_MODIFY_ORDER_OP_NORMAL,
@@ -53,6 +54,7 @@ from futu_opend_nt.constants import (
     FUTU_TRD_MARKET_CN,
     FUTU_TRD_MARKET_HKCC,
     FUTU_TRD_MARKET_TO_CURRENCY,
+    FUTU_TRD_MARKET_TO_FUTU_CURRENCY,
     FUTU_VENUE,
     VENUE_TO_FUTU_TRD_MARKET,
     VENUE_TO_FUTU_TRD_SEC_MARKET,
@@ -480,7 +482,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                 self._trd_env,
                 self._acc_id,
                 self._trd_market,
-                None,
+                FUTU_TRD_MARKET_TO_FUTU_CURRENCY.get(self._trd_market, FUTU_CURRENCY_USD),
             )
         except Exception as e:
             self._log.warning(f"Failed to get funds: {e}")
