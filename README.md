@@ -209,6 +209,7 @@ client.disconnect()
 futu-opend-nt doctor
 futu-opend-nt doctor --host 127.0.0.1 --port 11111 --timeout 5 --json
 futu-opend-nt doctor --quotes-only --instrument 00700.HKEX --json
+futu-opend-nt doctor --quotes-only --instrument AAPL.NASDAQ --market-state --calendar 2026-02-16 2026-02-20 --json
 ```
 
 命令检查 Python、适配器、NautilusTrader 和 OpenD 版本，显示加密状态、行情与交易登录状态、[订阅额度](https://openapi.futunn.com/futu-api-doc/quote/query-subscription.html)和活跃模拟账户数量。不会解锁、下单或订阅行情。仅按账户类型统计美股期权账户，组合单权限仍需单独核实。旧网关缺少的期权额度显示为 `unknown`（JSON 为 `null`），与剩余额度为 0 区分。
@@ -217,11 +218,40 @@ futu-opend-nt doctor --quotes-only --instrument 00700.HKEX --json
 
 使用加密连接时传入 `--rsa-key-path`。如果未协商成功，诊断会在查询账户之前退出。`--timeout` 分别限制 TCP 连接、握手和每次请求的应答等待时间，单位为秒。检查通过返回 0，查询或登录失败返回 1，参数错误返回 2。
 
+`--market-state` 和 `--calendar START END` 可分别搭配 `--instrument` 使用。前者查询该标的的市场状态，后者统计指定日期内的交易日、半日市和未知类型天数。报告不会包含标的代码、名称或原始回包。
+
+### 市场状态与交易日历
+
+在已连接的 `FutuLiveDataClient` 上按需查询。两个接口均不订阅行情，失败时向调用方抛出异常。
+
+```python
+from datetime import date
+from nautilus_trader.model.identifiers import InstrumentId
+
+async def inspect_market(data_client):
+    us = InstrumentId.from_str("AAPL.NASDAQ")
+    hk = InstrumentId.from_str("00700.HKEX")
+    states = await data_client.query_market_states([us, hk])
+    for state in states:
+        print(state.instrument_id, state.state_name, state.market_state)
+
+    start, end = date(2026, 2, 16), date(2026, 2, 20)
+    by_symbol = await data_client.query_trading_days(start, end, instrument_id=us)
+    by_market = await data_client.query_trading_days(start, end, market="HK")
+    for day in by_market:
+        print(day.date, day.type_name, day.trade_date_type)
+    return states, by_symbol, by_market
+```
+
+- [标的市场状态](https://openapi.futunn.com/futu-api-doc/quote/get-market-state.html)返回 `FutuMarketState` 列表。按原始顺序保留每个 `InstrumentId`，同一证券只查一次，每批最多 400 个。状态由 OpenD 提供，未知值保留数字，`state_name` 为 `None`。各批次的采样时间可能不同，跨连接或不完整的结果会报错。
+- [交易日历](https://openapi.futunn.com/futu-api-doc/quote/request-trading-days.html)按交易所当地日期查询，含首尾两天，按日期升序返回 `FutuTradingDay`。在 `instrument_id` 和 `market` 中选一个。市场代码可用 `HK`、`US`、`CN`、`NT`、`ST`、`JP_FUTURE`、`SG_FUTURE`、`SG`、`MY`、`JP`。OpenD 提供过去十年至当年年底的日历，未计入临时休市。全天、仅上午、仅下午分别为 `WHOLE`、`MORNING`、`AFTERNOON`。未提供类型时保留 `None`。
+- 同一连接在滚动 30 秒内分别限制为 10 次状态查询和 30 次日历查询。其他进程或独立连接可能共享券商额度。市场状态和计划交易日不能证明个股可交易或账户已获授权。
+
 ### 行情请求与空结果
 
 单次报价和盘口请求读取当前快照，逐笔查询读取已订阅标的的最近成交（最多 1,000 条）。适配器会按请求的起止时间过滤报价、逐笔和 K 线。历史盘口深度及增量没有可用的 OpenD 接口，请求返回空列表。
 
-行情查询失败时，适配器会记录错误，并用原请求 ID 返回空结果。适配器发出的响应参数中，`futu_error=query_failed` 表示查询失败，`unsupported` 表示不支持该请求。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
+通过 NautilusTrader 消息总线请求行情失败时，适配器会记录错误，并用原请求 ID 返回空结果。适配器发出的响应参数中，`futu_error=query_failed` 表示查询失败，`unsupported` 表示不支持该请求。NautilusTrader 合并多个响应时可能使用原请求参数，排查空结果时请同时查看日志。
 
 ### 逐笔成交与重放（尚未发布）
 

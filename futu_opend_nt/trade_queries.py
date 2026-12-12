@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
-from collections import deque
+from collections import defaultdict
 from collections.abc import Iterator
 from datetime import UTC, datetime, time, timedelta
-from time import monotonic
 from zoneinfo import ZoneInfo
 
 from futu_opend_nt.constants import (
@@ -17,6 +15,7 @@ from futu_opend_nt.constants import (
     FUTU_TRD_MARKET_HKCC,
     FUTU_TRD_MARKET_US,
 )
+from futu_opend_nt.limits import RequestWindow
 
 _MARKET_ZONE = {
     FUTU_TRD_MARKET_HK: "Asia/Hong_Kong",
@@ -30,19 +29,10 @@ class TradeQueryLimit:
     """The history and order fee APIs each allow ten requests per account in 30 seconds."""
 
     def __init__(self) -> None:
-        self._calls: dict[tuple[int, str], deque[float]] = {}
+        self._windows: dict[tuple[int, str], RequestWindow] = defaultdict(lambda: RequestWindow(10))
 
     async def acquire(self, account: int, method: str) -> None:
-        calls = self._calls.setdefault((account, method), deque())
-        while True:
-            now = monotonic()
-            while calls and now - calls[0] >= 30:
-                calls.popleft()
-            # One event loop owns this client. Reserve before yielding to I/O.
-            if len(calls) < 10:
-                calls.append(now)
-                return
-            await asyncio.sleep(30 - (now - calls[0]))
+        await self._windows[account, method].acquire()
 
 
 def _utc(value: datetime) -> datetime:

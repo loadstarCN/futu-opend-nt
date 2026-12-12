@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+from datetime import date
 from typing import Any
 
 from futu_opend_nt import __version__
@@ -21,6 +22,8 @@ _MESSAGES = {
     "accounts": "Cannot read the account list.",
     "instrument": "OpenD did not return matching instrument metadata. Check the symbol and venue.",
     "snapshot": "OpenD did not return a matching snapshot. Check the symbol and quote permissions.",
+    "market_state": "OpenD did not return a matching market state.",
+    "calendar": "Cannot read the requested trading calendar. Check the date range and permissions.",
     "disconnect": "OpenD disconnect failed.",
 }
 
@@ -29,17 +32,23 @@ def _instrument_id(value: str) -> Any:
     from nautilus_trader.model.identifiers import InstrumentId
 
     from futu_opend_nt.constants import FUTU_ROUTING_VENUES
+    from futu_opend_nt.parsing.combo import is_spread_id
 
     symbol, _, venue = value.rpartition(".")
     if not symbol or venue not in FUTU_ROUTING_VENUES or any(c.isspace() for c in symbol):
         raise argparse.ArgumentTypeError("use a single CODE.VENUE, e.g. 00700.HKEX or AAPL.NASDAQ")
-    return InstrumentId.from_str(value)
+    instrument_id = InstrumentId.from_str(value)
+    if is_spread_id(instrument_id):
+        raise argparse.ArgumentTypeError("check one option leg at a time")
+    return instrument_id
 
 
-def _inspect_instrument(client: Any, instrument_id: Any, report: dict) -> None:
+def _inspect_instrument(client: Any, args: argparse.Namespace, report: dict) -> None:
     from futu_opend_nt.common import instrument_id_to_futu_security
+    from futu_opend_nt.markets import FutuMarketState, calendar_request, market_state_rows, trading_days
     from futu_opend_nt.parsing.instruments import parse_futu_instrument
 
+    instrument_id = args.instrument
     security = instrument_id_to_futu_security(instrument_id)
     details: dict[str, Any] = {"metadata": False, "snapshot": False}
     report["instrument"] = details
@@ -60,6 +69,25 @@ def _inspect_instrument(client: Any, instrument_id: Any, report: dict) -> None:
         details.update(snapshot=True, suspended=snapshot.get("is_suspended"))
     except Exception:
         report["errors"].append("snapshot")
+    if args.market_state:
+        try:
+            states = market_state_rows(client.get_market_state([security]), (security,))
+            state = FutuMarketState(instrument_id, *states[security])
+            details.update(market_state=state.market_state, state_name=state.state_name)
+        except Exception:
+            report["errors"].append("market_state")
+    if args.calendar:
+        try:
+            first, last = args.calendar
+            request = calendar_request(first, last, None, instrument_id)
+            days = trading_days(client.request_trade_date(*request), first, last)
+            details["calendar"] = {
+                "scheduled_days": len(days),
+                "half_days": sum(d.type_name in ("MORNING", "AFTERNOON") for d in days),
+                "unknown_type": sum(d.type_name is None for d in days),
+            }
+        except Exception:
+            report["errors"].append("calendar")
 
 
 def _paper_summary(accounts: list[dict]) -> dict[str, int]:
@@ -134,7 +162,7 @@ def _inspect_gateway(client: Any, args: argparse.Namespace, report: dict) -> Non
     except Exception:
         errors.append("quota")
     if args.instrument is not None:
-        _inspect_instrument(client, args.instrument, report)
+        _inspect_instrument(client, args, report)
     if args.quotes_only:
         return
     try:
@@ -197,6 +225,13 @@ def _print_report(report: dict[str, Any]) -> None:
         print("Account types alone do not confirm combo order permission. No orders submitted.")
     if info := report.get("instrument"):
         print(f"Instrument  {info.get('kind', 'unknown')}  Metadata {info['metadata']}  Snapshot {info['snapshot']}")
+        if "market_state" in info:
+            print(f"Market phase  {info['state_name'] or 'unknown'} ({info['market_state']})")
+        if calendar := info.get("calendar"):
+            print(
+                f"Calendar  Scheduled days {calendar['scheduled_days']}  Half days {calendar['half_days']}  "
+                f"Unknown types {calendar['unknown_type']}"
+            )
     for error in report["errors"]:
         print(f"[{error}] {_MESSAGES[error]}")
 
@@ -213,12 +248,21 @@ def main(argv: list[str] | None = None) -> int:
     doctor.add_argument(
         "--instrument", type=_instrument_id, metavar="CODE.VENUE", help="Check metadata and one snapshot"
     )
+    doctor.add_argument("--market-state", action="store_true", help="Check the market phase for --instrument")
+    doctor.add_argument(
+        "--calendar", nargs=2, type=date.fromisoformat, metavar=("START", "END"),
+        help="Check the --instrument calendar for two inclusive local dates (YYYY-MM-DD)",
+    )
     doctor.add_argument("--json", action="store_true", help="Print a redacted JSON report")
     args = parser.parse_args(argv)
     if not 0 < args.port <= 65535:
         doctor.error("port must be in 1..65535")
     if not 0 < args.timeout <= 2**64 - 1:
         doctor.error("timeout must be a positive number of seconds")
+    if (args.market_state or args.calendar) and args.instrument is None:
+        doctor.error("--market-state and --calendar require --instrument")
+    if args.calendar and args.calendar[0] > args.calendar[1]:
+        doctor.error("calendar start must not be after end")
     report = _doctor(args)
     if args.json:
         print(json.dumps(report, sort_keys=True))

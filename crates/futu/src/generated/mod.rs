@@ -100,6 +100,8 @@ pub mod qot_get_ipo_list;
 #[allow(clippy::all)]
 pub mod qot_request_trade_date;
 #[allow(clippy::all)]
+pub mod qot_get_market_state;
+#[allow(clippy::all)]
 pub mod qot_get_code_change;
 #[allow(clippy::all)]
 pub mod qot_get_rehab;

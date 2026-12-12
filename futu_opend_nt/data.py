@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from datetime import UTC, datetime, timedelta
+from collections.abc import Iterable
+from datetime import UTC, date, datetime, timedelta
+from itertools import batched
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -43,6 +45,14 @@ from futu_opend_nt.constants import (
     FUTU_SUB_TYPE_TICKER,
     FUTU_SUB_TYPE_TO_KL_TYPE,
     FUTU_VENUE,
+)
+from futu_opend_nt.markets import (
+    FutuMarketState,
+    FutuTradingDay,
+    calendar_request,
+    market_state_rows,
+    requested_security,
+    trading_days,
 )
 from futu_opend_nt.parsing.combo import is_spread_id
 from futu_opend_nt.parsing.instruments import parse_futu_instrument
@@ -809,6 +819,50 @@ class FutuLiveDataClient(LiveMarketDataClient):
     # ------------------------------------------------------------------
     # Requests
     # ------------------------------------------------------------------
+
+    async def query_market_states(self, instrument_ids: Iterable[InstrumentId]) -> list[FutuMarketState]:
+        """Query current OpenD market phases in input order without subscribing.
+
+        Resolve aliases once per security. Keep repeated input IDs and reject
+        incomplete replies or a reconnect during a multi-batch query.
+        """
+        requests = [(iid, requested_security(iid)) for iid in instrument_ids]
+        if not requests:
+            return []
+        securities = dict.fromkeys(key for _, key in requests)
+        generation = self._conn.generation
+        states = {}
+        for batch in batched(securities, 400):
+            await self._conn.market_state_limit.acquire()
+            self._check_quote_session(generation)
+            rows = await asyncio.to_thread(self._client.get_market_state, list(batch))
+            self._check_quote_session(generation)
+            states.update(market_state_rows(rows, batch))
+        return [FutuMarketState(iid, *states[key]) for iid, key in requests]
+
+    async def query_trading_days(
+        self,
+        start: date,
+        end: date,
+        *,
+        market: str | None = None,
+        instrument_id: InstrumentId | None = None,
+    ) -> list[FutuTradingDay]:
+        """Query scheduled local trading days for one calendar or instrument.
+
+        Both dates are inclusive. OpenD's calendar does not reflect unscheduled closures.
+        """
+        calendar, first, last, security = calendar_request(start, end, market, instrument_id)
+        generation = self._conn.generation
+        await self._conn.trading_days_limit.acquire()
+        self._check_quote_session(generation)
+        rows = await asyncio.to_thread(self._client.request_trade_date, calendar, first, last, security)
+        self._check_quote_session(generation)
+        return trading_days(rows, start, end)
+
+    def _check_quote_session(self, generation: int) -> None:
+        if not self._conn.is_connected or self._conn.generation != generation or self._quote_owner is None:
+            raise ConnectionError("OpenD quote session ended during query")
 
     async def _request_forward_prices(self, request) -> None:
         # Complete the native option-chain bootstrap. OpenD does not provide

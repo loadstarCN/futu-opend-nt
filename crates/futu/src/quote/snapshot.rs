@@ -27,6 +27,7 @@ const PROTO_QOT_GET_CODE_CHANGE: u32 = 3216;
 const PROTO_QOT_GET_IPO_LIST: u32 = 3217;
 const PROTO_QOT_GET_FUTURE_INFO: u32 = 3218;
 const PROTO_QOT_REQUEST_TRADE_DATE: u32 = 3219;
+const PROTO_QOT_GET_MARKET_STATE: u32 = 3223;
 const PROTO_QOT_GET_OPTION_EXPIRATION_DATE: u32 = 3224;
 
 /// Get basic quote data for securities.
@@ -780,7 +781,49 @@ pub async fn get_future_info(
     Ok(response)
 }
 
-/// Request trade dates for a market.
+/// Request the current session for each security. OpenD may reorder the rows.
+pub async fn get_market_state(
+    client: &FutuClient,
+    securities: Vec<(i32, String)>,
+) -> Result<Vec<crate::generated::qot_get_market_state::MarketInfo>, QuoteError> {
+    use crate::generated::{qot_common::Security, qot_get_market_state as state};
+    let security_list = securities.into_iter().map(|(market, code)| Security { market, code }).collect();
+    let request = state::Request { c2s: state::C2s { security_list } };
+    let reply = client.request(PROTO_QOT_GET_MARKET_STATE, &request.encode_to_vec()).await?;
+    let response = state::Response::decode(reply.body.as_slice())
+        .map_err(|e| QuoteError::Decode(e.to_string()))?;
+    validate_market_state(&request.c2s.security_list, response)
+}
+
+fn validate_market_state(
+    requested: &[crate::generated::qot_common::Security],
+    response: crate::generated::qot_get_market_state::Response,
+) -> Result<Vec<crate::generated::qot_get_market_state::MarketInfo>, QuoteError> {
+    if response.ret_type != 0 {
+        return Err(QuoteError::Server {
+            ret_type: response.ret_type,
+            msg: response.ret_msg.unwrap_or_default(),
+        });
+    }
+    let rows = response.s2c
+        .ok_or_else(|| QuoteError::Decode("missing market state payload".into()))?.market_info_list;
+    let mut remaining: std::collections::HashSet<_> =
+        requested.iter().map(|s| (s.market, s.code.as_str())).collect();
+    for row in &rows {
+        if !remaining.remove(&(row.security.market, row.security.code.as_str())) {
+            return Err(QuoteError::Decode("unexpected or duplicate market state security".into()));
+        }
+        if row.market_state.is_none() {
+            return Err(QuoteError::Decode("missing market state code".into()));
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(QuoteError::Decode("incomplete market state response".into()));
+    }
+    Ok(rows)
+}
+
+/// Request trade dates for a market or a single security.
 pub async fn request_trade_date(
     client: &FutuClient,
     market: i32,
@@ -812,6 +855,9 @@ pub async fn request_trade_date(
         });
     }
 
+    if response.s2c.is_none() {
+        return Err(QuoteError::Decode("missing trading calendar payload".into()));
+    }
     Ok(response)
 }
 
@@ -849,6 +895,47 @@ pub async fn get_option_expiration_date(
 #[cfg(test)]
 mod tests {
     use prost::Message;
+    use crate::generated::{qot_common::Security, qot_get_market_state as state};
+
+    fn market_rows(rows: Vec<state::MarketInfo>) -> state::Response {
+        state::Response {
+            ret_type: 0,
+            s2c: Some(state::S2c { market_info_list: rows }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn market_state_preserves_zero_and_unknown_values() {
+        let hk = Security { market: 1, code: "00700".into() };
+        let us = Security { market: 11, code: "AAPL".into() };
+        let response = market_rows(vec![
+            state::MarketInfo { security: us.clone(), name: "Apple".into(), market_state: Some(98) },
+            state::MarketInfo { security: hk.clone(), name: "Tencent".into(), market_state: Some(0) },
+        ]);
+        let decoded = state::Response::decode(response.encode_to_vec().as_slice()).unwrap();
+        let rows = super::validate_market_state(&[hk, us], decoded).unwrap();
+        assert_eq!(rows[0].market_state, Some(98));
+        assert_eq!(rows[1].market_state, Some(0));
+    }
+
+    #[test]
+    fn market_state_rejects_incomplete_or_misrouted_replies() {
+        let requested = [Security { market: 1, code: "00700".into() }];
+        let valid = state::MarketInfo {
+            security: requested[0].clone(), name: "Tencent".into(), market_state: Some(3),
+        };
+        let mut foreign = valid.clone();
+        foreign.security.market = 11;
+        for rows in [
+            vec![],
+            vec![foreign],
+            vec![valid.clone(), valid.clone()],
+            vec![state::MarketInfo { market_state: None, ..valid }],
+        ] {
+            assert!(super::validate_market_state(&requested, market_rows(rows)).is_err());
+        }
+    }
 
     const PROTO_QOT_GET_BASIC_QOT: u32 = 3004;
     const PROTO_QOT_GET_STATIC_INFO: u32 = 3202;

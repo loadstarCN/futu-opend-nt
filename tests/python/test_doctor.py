@@ -147,6 +147,11 @@ def test_disconnect_and_redaction_on_early_failure(monkeypatch, capsys, failure)
         ["--instrument", "AAPL"],
         ["--instrument", "AAPL.INVALID"],
         ["--instrument", ".HKEX"],
+        ["--market-state"],
+        ["--calendar", "2026-01-01", "2026-01-05"],
+        ["--instrument", "AAPL.NASDAQ", "--calendar", "2026-01-02", "2026-01-01"],
+        ["--instrument", "AAPL.NASDAQ", "--calendar", "2026-02-30", "2026-03-01"],
+        ["--instrument", "(1)AAPL270115C195000___((1))AAPL270115C200000.NASDAQ"],
     ],
 )
 def test_invalid_options_do_not_connect(args, monkeypatch):
@@ -225,3 +230,50 @@ def test_instrument_errors_and_unrelated_replies_are_redacted(gateway, capsys, f
     assert result["instrument"]["metadata"] == (failed != 3202)
     assert result["instrument"]["snapshot"] == (failed != 3203)
     assert [p for p, _ in gateway.received if p != 1004] == [1001, 1002, 3003, 3202, 3203, 2001]
+
+
+@pytest.mark.parametrize("failure", [None, "market_state", "calendar"])
+@pytest.mark.parametrize("as_json", [True, False])
+def test_optional_market_inspection_stays_read_only_and_redacted(gateway, capsys, failure, as_json):
+    static, snapshot = _instrument()
+    gateway.handlers[3202] = lambda _: static
+    gateway.handlers[3203] = lambda _: snapshot
+    security = f_varint(1, 11) + f_str(2, "AAPL")
+    info = f_bytes(1, security) + f_str(2, "private display name") + f_varint(3, 37)
+    phases = _reply(f_bytes(1, info))
+    days = _reply(
+        f_bytes(1, f_str(1, "2026-02-16") + f_varint(3, 1))
+        + f_bytes(1, f_str(1, "2026-02-17"))
+        + f_bytes(1, f_str(1, "2026-02-20") + f_varint(3, 0)),
+    )
+    bad = error_response("private gateway failure")
+    gateway.handlers[3223] = lambda _: bad if failure == "market_state" else phases
+    gateway.handlers[3219] = lambda _: bad if failure == "calendar" else days
+    args = [
+        "doctor",
+        "--port",
+        str(gateway.port),
+        "--quotes-only",
+        "--instrument",
+        "AAPL.NASDAQ",
+        "--market-state",
+        "--calendar",
+        "2026-02-16",
+        "2026-02-20",
+    ]
+    assert main(args + (["--json"] if as_json else [])) == int(bool(failure))
+    out = capsys.readouterr()
+    for value in ("private", "AAPL", "2026-02-16"):
+        assert value not in out.out + out.err
+    assert [p for p, _ in gateway.received if p != 1004] == [1001, 1002, 3003, 3202, 3203, 3223, 3219]
+    if as_json:
+        report = json.loads(out.out)
+        assert report["errors"] == ([failure] if failure else [])
+        info = report["instrument"]
+        if failure != "market_state":
+            assert info["market_state"] == 37 and info["state_name"] == "OVERNIGHT"
+        if failure != "calendar":
+            assert info["calendar"] == {"scheduled_days": 3, "half_days": 1, "unknown_type": 1}
+    else:
+        assert ("OVERNIGHT (37)" in out.out) == (failure != "market_state")
+        assert ("Scheduled days 3  Half days 1  Unknown types 1" in out.out) == (failure != "calendar")

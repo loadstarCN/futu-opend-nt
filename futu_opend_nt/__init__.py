@@ -15,6 +15,8 @@ def __getattr__(name):
         "FutuLiveDataClientFactory": "futu_opend_nt.factories",
         "FutuLiveExecClientFactory": "futu_opend_nt.factories",
         "FutuInstrumentProvider": "futu_opend_nt.providers",
+        "FutuMarketState": "futu_opend_nt.markets",
+        "FutuTradingDay": "futu_opend_nt.markets",
         "FutuOrderFeeItem": "futu_opend_nt.fees",
         "FutuOrderFeeReport": "futu_opend_nt.fees",
     }
@@ -36,6 +38,8 @@ __all__ = [
     "FutuLiveDataClientFactory",
     "FutuLiveExecClientFactory",
     "FutuLiveExecutionClient",
+    "FutuMarketState",
     "FutuOrderFeeItem",
     "FutuOrderFeeReport",
+    "FutuTradingDay",
 ]

@@ -2185,6 +2185,31 @@ impl PyFutuClient {
         Ok(result)
     }
 
+    /// Query the current market state by security without subscribing.
+    fn get_market_state(
+        &self,
+        py: Python<'_>,
+        securities: Vec<(i32, String)>,
+    ) -> PyResult<Vec<Py<PyAny>>> {
+        if !(1..=400).contains(&securities.len())
+            || securities.iter().any(|(market, code)| *market <= 0 || code.trim().is_empty())
+        {
+            return Err(PyValueError::new_err("expected 1 to 400 valid securities"));
+        }
+        let client = self.get_client()?;
+        let rows = py.detach(|| {
+            self.runtime.block_on(crate::quote::snapshot::get_market_state(&client, securities))
+        }).map_err(|e| PyRuntimeError::new_err(format!("Get market state failed: {e}")))?;
+        rows.into_iter().map(|row| {
+            let dict = pyo3::types::PyDict::new(py);
+            dict.set_item("market", row.security.market)?;
+            dict.set_item("code", row.security.code)?;
+            dict.set_item("name", row.name)?;
+            dict.set_item("market_state", row.market_state)?;
+            Ok(dict.into_any().unbind())
+        }).collect()
+    }
+
     // ── Quote: request_trade_date ───────────────────────────────────────
     /// Request trade dates for a market.
     /// Returns list of dicts with trade date info.

@@ -9,7 +9,7 @@ import pytest
 from nautilus_trader.model.enums import OrderStatus
 from nautilus_trader.model.identifiers import VenueOrderId
 
-from futu_opend_nt import FutuOrderFeeItem, FutuOrderFeeReport, trade_queries
+from futu_opend_nt import FutuOrderFeeItem, FutuOrderFeeReport, limits
 from futu_opend_nt.constants import (
     FUTU_FILL_STATUS_CANCELLED,
     FUTU_FILL_STATUS_CHANGED,
@@ -163,8 +163,8 @@ def test_throttle_scoped_by_endpoint_and_account(h, monkeypatch):
         waits.append(seconds)
         now += seconds
 
-    monkeypatch.setattr(trade_queries, "monotonic", lambda: now)
-    monkeypatch.setattr(trade_queries, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(limits, "monotonic", lambda: now)
+    monkeypatch.setattr(limits, "asyncio", SimpleNamespace(sleep=sleep))
     limiter = TradeQueryLimit()
     for _ in range(10):
         h.run(limiter.acquire(1, "orders"))

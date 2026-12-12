@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
+from futu_opend_nt.limits import RequestWindow
+
 _LOG = logging.getLogger(__name__)
 # OpenD rejects removal within the first minute. Bound retries even if a
 # gateway keeps denying the request for a different reason.
@@ -96,6 +98,8 @@ class FutuConnectionManager:
         self._quote_generation = -1
         self._quotes: dict[QuoteKey, _QuoteStream] = {}
         self._retire_lock = asyncio.Lock()
+        self.market_state_limit = RequestWindow(10)
+        self.trading_days_limit = RequestWindow(30)
 
     @property
     def refcount(self) -> int:

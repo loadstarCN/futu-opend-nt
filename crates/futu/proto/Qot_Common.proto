@@ -132,6 +132,9 @@ enum TradeDateMarket
 	TradeDateMarket_ST = 5; //港股通（深、沪）
 	TradeDateMarket_JP_Future = 6; //日本期货
 	TradeDateMarket_SG_Future = 7; //新加坡期货
+	TradeDateMarket_SG = 8;
+	TradeDateMarket_MY = 9;
+	TradeDateMarket_JP = 10;
 }
 
 //交易日类型

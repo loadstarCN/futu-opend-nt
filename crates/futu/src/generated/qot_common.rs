@@ -1103,6 +1103,9 @@ pub enum TradeDateMarket {
     JpFuture = 6,
     /// 新加坡期货
     SgFuture = 7,
+    Sg = 8,
+    My = 9,
+    Jp = 10,
 }
 impl TradeDateMarket {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1119,6 +1122,9 @@ impl TradeDateMarket {
             Self::St => "TradeDateMarket_ST",
             Self::JpFuture => "TradeDateMarket_JP_Future",
             Self::SgFuture => "TradeDateMarket_SG_Future",
+            Self::Sg => "TradeDateMarket_SG",
+            Self::My => "TradeDateMarket_MY",
+            Self::Jp => "TradeDateMarket_JP",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1132,6 +1138,9 @@ impl TradeDateMarket {
             "TradeDateMarket_ST" => Some(Self::St),
             "TradeDateMarket_JP_Future" => Some(Self::JpFuture),
             "TradeDateMarket_SG_Future" => Some(Self::SgFuture),
+            "TradeDateMarket_SG" => Some(Self::Sg),
+            "TradeDateMarket_MY" => Some(Self::My),
+            "TradeDateMarket_JP" => Some(Self::Jp),
             _ => None,
         }
     }
