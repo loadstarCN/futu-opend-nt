@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from itertools import batched
 from typing import Any
@@ -92,6 +93,13 @@ _DEFAULT_LOOKBACK = {
 }
 
 
+@dataclass(slots=True)
+class _InstrumentWatch:
+    individual: bool = False
+    venue: bool = False
+    generation: int | None = None
+
+
 class FutuLiveDataClient(LiveMarketDataClient):
     """Provides a data client for Futu OpenD.
 
@@ -157,6 +165,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
         )
         self._connect_lock = connect_lock or asyncio.Lock()  # backwards compat
 
+        self._instrument_watches: dict[InstrumentId, _InstrumentWatch] = {}
+        self._instrument_lock = asyncio.Lock()
+        self._instrument_task: asyncio.Task | None = None
         self._subscribed_quote_ticks: set[InstrumentId] = set()
         # Instruments whose quote ticks come from BasicQot because the order
         # book stream is not available (no depth quota, e.g. HK BMP accounts)
@@ -202,8 +213,13 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._log.info("Connected to Futu OpenD" if created else "Reusing existing Futu OpenD connection")
 
             await self._instrument_provider.initialize()
+            refreshing = set(self._instrument_watches)
+            for iid in self._instrument_watches:
+                if is_spread_id(iid):
+                    refreshing.update(leg for leg, _ in spread_legs(iid))
             for instrument in self._instrument_provider.list_all():
-                self._handle_data(instrument)
+                if instrument.id not in refreshing:
+                    self._handle_data(instrument)
 
             if self._push_channel_id is None:
                 self._push_channel_id = await self._conn.start_push(_DATA_PUSH_PROTOS)
@@ -220,7 +236,7 @@ class FutuLiveDataClient(LiveMarketDataClient):
     async def _disconnect(self) -> None:
         """Disconnect from Futu OpenD."""
         self._log.info("Disconnecting from Futu OpenD...")
-        for attr in ("_push_task", "_bar_flush_task", "_restore_task"):
+        for attr in ("_push_task", "_bar_flush_task", "_restore_task", "_instrument_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
@@ -233,6 +249,9 @@ class FutuLiveDataClient(LiveMarketDataClient):
             self._client.stop_push(self._push_channel_id)
             self._push_channel_id = None
         self._partial_bars.clear()
+        for watch in self._instrument_watches.values():
+            if watch.generation is not None:
+                watch.generation = -1
         if not self._acquired:
             return
         self._acquired = False
@@ -351,6 +370,8 @@ class FutuLiveDataClient(LiveMarketDataClient):
             if generation != self._conn.generation:
                 return
             await self._futu_subscribe(iid, key[2], True, restoring=True)
+        if self._instrument_watches and generation == self._conn.generation:
+            await self._refresh_instrument_watches()
         if generation == self._conn.generation and self._desired_streams().keys() <= self._active_streams:
             self._restored_generation = generation
             self._log.info(f"Restored subscriptions for generation {generation}")
@@ -637,6 +658,110 @@ class FutuLiveDataClient(LiveMarketDataClient):
             instrument_id in self._subscribed_quote_ticks and instrument_id not in self._quote_fallback_basic
         )
         return wants_book_quotes or instrument_id in self._subscribed_order_books or instrument_id in self._depth_snapshots
+
+    # The base client's bulk methods register every known ID across all
+    # venues. Scope these commands before updating the native registry.
+    def subscribe_instrument(self, command) -> None:
+        """Fetch a definition now and once on each new OpenD connection."""
+        self._watch_instruments([command.instrument_id], individual=True)
+
+    def subscribe_instruments(self, command) -> None:
+        """Watch only known definitions for this venue, without a market scan."""
+        ids = (
+            iid for iid in self._instrument_provider.get_all()
+            if command.venue in (None, FUTU_VENUE, iid.venue)
+        )
+        self._watch_instruments(ids, individual=False)
+
+    def _watch_instruments(self, ids: Iterable[InstrumentId], *, individual: bool) -> None:
+        if not self._is_sync and not self._loop.is_running():
+            self._log.error("Instrument subscriptions require the data client event loop")
+            return
+        added = False
+        for iid in ids:
+            watch = self._instrument_watches.get(iid)
+            if watch is None:
+                try:
+                    if is_spread_id(iid):
+                        spread_legs(iid)
+                    else:
+                        requested_security(iid)
+                except ValueError as exc:
+                    self._log.warning(f"Cannot subscribe to {iid}: {exc}")
+                    continue
+                watch = self._instrument_watches[iid] = _InstrumentWatch()
+                self._add_subscription_instrument(iid)
+                added = True
+            if individual:
+                watch.individual = True
+            else:
+                watch.venue = True
+        if added and (self._instrument_task is None or self._instrument_task.done()):
+            self._instrument_task = self.create_task(self._refresh_instrument_watches())
+
+    def unsubscribe_instrument(self, command) -> None:
+        iid = command.instrument_id
+        if watch := self._instrument_watches.get(iid):
+            watch.individual = False
+            if not watch.venue:
+                self._drop_instrument_watch(iid)
+
+    def unsubscribe_instruments(self, command) -> None:
+        # DataEngine can coalesce a later single-ID subscription into an
+        # existing bulk one without sending another command to this client.
+        topics = {sub.topic for sub in self._msgbus.subscriptions("data.instrument.*")}
+        for iid, watch in list(self._instrument_watches.items()):
+            if watch.venue and command.venue in (None, FUTU_VENUE, iid.venue):
+                if f"data.instrument.{iid.venue}.*" in topics:
+                    continue
+                watch.venue = False
+                if f"data.instrument.{iid.venue}.{iid.symbol}" in topics:
+                    watch.individual = True
+                if not watch.individual:
+                    self._drop_instrument_watch(iid)
+
+    def _drop_instrument_watch(self, iid: InstrumentId) -> None:
+        self._instrument_watches.pop(iid)
+        self._remove_subscription_instrument(iid)
+
+    async def _refresh_instrument_watches(self) -> None:
+        # Coalesce simultaneous commands. A removed and re-added ID gets a
+        # distinct watch, so a late response cannot satisfy its new owner.
+        async with self._instrument_lock:
+            generation = self._conn.generation
+            while generation == self._conn.generation:
+                pending = {
+                    iid: watch for iid, watch in self._instrument_watches.items()
+                    if watch.generation != generation
+                }
+                if not pending:
+                    return
+                try:
+                    fresh = await self._fresh_instruments(list(pending))
+                except Exception as exc:
+                    self._log.error(f"Failed to refresh instrument definitions: {exc}")
+                    fresh = {}
+                if generation != self._conn.generation or self._quote_owner is None:
+                    return
+
+                published: set[InstrumentId] = set()
+                for iid, watch in pending.items():
+                    if self._instrument_watches.get(iid) is not watch:
+                        continue
+                    if iid not in fresh and watch.generation is None:
+                        self._drop_instrument_watch(iid)
+                        continue
+                    # Keep established watches on a failed reconnect refresh.
+                    # A missing row should not stall unrelated quote streams.
+                    watch.generation = generation
+                    if iid not in fresh:
+                        continue
+                    legs = [leg for leg, _ in spread_legs(iid)] if is_spread_id(iid) else []
+                    for key in [*legs, iid]:
+                        if key not in published and self._instrument_watches.get(iid) is watch:
+                            self._instrument_provider.add(fresh[key])
+                            self._handle_data(fresh[key])
+                            published.add(key)
 
     async def _subscribe_basic(self, instrument_id: InstrumentId, consumers: set[InstrumentId]) -> bool:
         # OpenD can push the initial snapshot before acknowledging the subscription.

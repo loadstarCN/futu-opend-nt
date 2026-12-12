@@ -13,6 +13,7 @@ from nautilus_trader.cache.cache import Cache
 from nautilus_trader.common.component import LiveClock, MessageBus
 from nautilus_trader.core.uuid import UUID4
 from nautilus_trader.data.engine import DataEngine
+from nautilus_trader.data.messages import SubscribeInstrument, UnsubscribeInstrument
 from nautilus_trader.execution.messages import QueryAccount
 from nautilus_trader.model.enums import OrderSide
 from nautilus_trader.model.events import OrderAccepted, OrderFilled
@@ -24,7 +25,7 @@ from nautilus_trader.test_kit.stubs.execution import TestExecStubs
 from futu_opend_nt import FutuFillRevision
 from futu_opend_nt.config import FutuDataClientConfig, FutuExecClientConfig
 from futu_opend_nt.factories import FutuLiveDataClientFactory, FutuLiveExecClientFactory
-from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint
+from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint, static_equity_response
 from tests.python.test_execution import ACC_ID, ACCOUNT_ID, HK_INSTRUMENT, STRATEGY_ID, TRADER_ID
 from tests.python.test_trade_queries import header, success
 
@@ -142,6 +143,8 @@ async def _clients(*, execution_first=False):
         assert float(balances[0].balances[0].free) == 900
         yield SimpleNamespace(
             server=server,
+            engine=engine,
+            bus=bus,
             data=data,
             execution=execution,
             cache=cache,
@@ -159,7 +162,35 @@ async def _clients(*, execution_first=False):
             server.stop()
         assert data._conn.refcount == 0
         assert not data._conn.is_connected
-        assert {p for p, _ in server.received} <= {1001, 1004, 2001, 2008, 2101, 2102, 2201, 2211, 3001}
+        assert {p for p, _ in server.received} <= {1001, 1004, 2001, 2008, 2101, 2102, 2201, 2211, 3001, 3202}
+
+
+def test_instrument_updates_after_reconnect_without_a_quote_subscription():
+    async def exercise():
+        async with _clients() as h:
+            h.engine.register_client(h.data)
+            updates = []
+            h.bus.subscribe(topic="data.instrument.*", handler=updates.append)
+            providers = h.data._instrument_provider, h.execution._instrument_provider
+            assert providers[0]._stock_filter_limit is providers[1]._stock_filter_limit
+            args = dict(instrument_id=IID, client_id=h.data.id, venue=IID.venue, ts_init=1)
+            h.server.handlers[3202] = lambda _: static_equity_response(100)
+            h.engine.execute(SubscribeInstrument(command_id=UUID4(), **args))
+            await _until(lambda: len(updates) == 1)
+            h.server.handlers[3202] = lambda _: static_equity_response(200)
+            h.server.drop_connections()
+            await _until(lambda: h.data._restored_generation == 2 and h.execution._restored_generation == 2)
+            assert [int(i.lot_size) for i in updates] == [100, 200]
+            assert int(h.cache.instrument(IID).lot_size) == 200
+            h.engine.execute(UnsubscribeInstrument(command_id=UUID4(), **args))
+            assert not h.data.subscribed_instruments()
+            h.server.drop_connections()
+            await _until(lambda: h.data._restored_generation == 3 and h.execution._restored_generation == 3)
+            requests = [p for p, _ in h.server.received]
+            assert requests.count(3202) == 2 and len(updates) == 2
+            assert 3001 not in requests
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("execution_first", [True, False])

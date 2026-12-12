@@ -80,6 +80,19 @@ def ok_empty_response() -> bytes:
     return f_varint(1, 0) + f_bytes(4, b"")
 
 
+def static_equity_response(lot_size: int, *, market: int = 1, code: str = "00700") -> bytes:
+    security = f_varint(1, market) + f_str(2, code)
+    basic = (
+        f_bytes(1, security)
+        + f_varint(2, 123)
+        + f_varint(3, lot_size)
+        + f_varint(4, 3)
+        + f_str(5, "Name")
+        + f_str(6, "2004-06-16")
+    )
+    return f_varint(1, 0) + f_bytes(4, f_bytes(1, f_bytes(1, basic)))
+
+
 def error_response(msg: str = "rejected") -> bytes:
     return f_varint(1, -1) + f_str(2, msg)
 

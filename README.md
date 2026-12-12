@@ -259,6 +259,12 @@ async def inspect_market(data_client):
 
 同一连接每 30 秒最多请求 10 页，每页最多 200 条。全市场查询可能耗时较长。重复页、总数变化、资料缺失或跨连接的查询会失败，已缓存的合约保留，响应不混入旧条目。指定少量合约时优先用 `load_ids`。
 
+### 订阅合约资料
+
+在策略中调用 `self.subscribe_instrument(instrument_id)`，或用 `self.subscribe_instruments(venue)` 选择订阅时已加载到该交易所的合约。通过 `on_instrument` 接收最新定义。组合合约先发布各条腿，再发布组合。退订分别调用 `self.unsubscribe_instrument(instrument_id)` 和 `self.unsubscribe_instruments(venue)`。
+
+适配器订阅时查询一次静态资料，重连后再刷新。不会定时轮询、扫描整个市场或额外订阅报价。要在连接期间立即刷新可调用 `request_instrument`，需要实时交易状态请用 `subscribe_instrument_status`。首次查询失败会撤回订阅记录，可重新订阅。重连刷新失败时保留原订阅，不广播旧缓存，下次重连再查。
+
 ### 行情请求与空结果
 
 单次报价和盘口请求读取当前快照，逐笔查询读取已订阅标的的最近成交（最多 1,000 条）。适配器会按请求的起止时间过滤报价、逐笔和 K 线。历史盘口深度及增量没有可用的 OpenD 接口，请求返回空列表。

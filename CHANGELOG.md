@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Support NautilusTrader instrument subscriptions with an initial static snapshot and refresh on reconnect. Scope bulk subscriptions to loaded instruments at the requested venue. Discard replies after unsubscription.
 - Fetch instrument and venue responses from the current OpenD session. Reject incomplete stock-filter pages and stale spread legs, share listing limits, and route combined mainland results to their requested exchanges.
 - Validate the trading environment, account, market and order identifiers in gateway replies. Resolve ambiguous modifications and cancellations through read-only order and deal queries, including early pushes and partial fills. Never resend the change automatically.
 - Reject order constraints the adapter cannot preserve, including quote-denominated quantity, reduce-only, display size and unsupported trigger sources. Deny new members of `SubmitOrderList` locally without splitting brackets or linked orders.
