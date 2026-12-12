@@ -6,7 +6,7 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
-from nautilus_trader.model.enums import OrderStatus
+from nautilus_trader.model.enums import OrderStatus, TimeInForce
 from nautilus_trader.model.events.order import OrderCancelRejected, OrderModifyRejected, OrderRejected
 
 from futu_opend_nt import FutuOrderCommandIssue, execution, limits
@@ -215,11 +215,25 @@ def test_cancelled_caller_after_send_looks_up_order_without_resend(h, monkeypatc
     h.rust.get_order_list.assert_called_once()
 
 
-def test_us_simulation_rejects_extended_hours_before_sending(h):
-    order = h.add_limit_order(instrument=US_INSTRUMENT, submitted=False, tags=["FUTU_RTH:1"])
+@pytest.mark.parametrize("tag", ["FUTU_RTH:1", "FUTU_SESSION:ALL", "FUTU_SESSION:ETH", "FUTU_SESSION:OVERNIGHT"])
+def test_us_simulation_rejects_extended_hours_before_sending(h, tag):
+    order = h.add_limit_order(instrument=US_INSTRUMENT, submitted=False, time_in_force=TimeInForce.DAY, tags=[tag])
     h.run(h.client._submit_order(command_for(order, order=order)))
     h.rust.place_order.assert_not_called()
     assert "extended hours" in h.events_of(OrderRejected)[0].reason
+
+
+@pytest.mark.parametrize(("env", "tag", "session"), [(0, "RTH", 1), (1, "ETH", 2), (1, "ALL", 3), (1, "OVERNIGHT", 4)])
+def test_explicit_us_session_reaches_only_the_mocked_order_method(h, env, tag, session):
+    h.client._trd_env = env
+    order = h.add_limit_order(
+        instrument=US_INSTRUMENT, submitted=False, time_in_force=TimeInForce.DAY, tags=[f"FUTU_SESSION:{tag}"],
+    )
+    h.run(h.client._submit_order(command_for(order, order=order)))
+    h.rust.place_order.assert_called_once()
+    args, kwargs = h.rust.place_order.call_args
+    assert args[0] == env and args[11] is None
+    assert kwargs["session"] == session
 
 
 def test_cancel_during_ambiguous_submit_lookup_keeps_bounded_read_only_confirmation(h, monkeypatch):

@@ -61,6 +61,7 @@ from futu_opend_nt.constants import (
     FUTU_FILL_STATUS_CHANGED,
     FUTU_MODIFY_ORDER_OP_CANCEL,
     FUTU_MODIFY_ORDER_OP_NORMAL,
+    FUTU_ORDER_SESSIONS,
     FUTU_ORDER_STATUS_ACTIVE,
     FUTU_ORDER_STATUS_FILL_CANCELLED,
     FUTU_ORDER_STATUS_TIMEOUT,
@@ -1283,6 +1284,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
 
     async def _write_trade[T](
         self, order: Order, market: int, method: Callable[..., T], *args: Any, change: _OrderChange | None = None,
+        order_session: int | None = None,
     ) -> T:
         """Reserve one dispatch and never migrate an order to another session."""
         session = self._query_session()
@@ -1293,6 +1295,8 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             nonlocal dispatched
             self._check_dispatch(session, market, order, change)
             pin = self._pin(session.generation)
+            if order_session is not None:
+                pin["session"] = order_session
             dispatched = True
             return lambda: method(session.env, session.account, market, *args, **pin)
 
@@ -1412,7 +1416,9 @@ class FutuLiveExecutionClient(LiveExecutionClient):
             params = build_futu_order_params(order, self._config.fill_outside_rth, instrument=instrument)
             if client_order_id_from_remark(params["remark"]) != order.client_order_id:
                 raise ValueError("Client order ID must fit the 64-byte remark and contain no whitespace")
-            if self._trd_env == FUTU_TRD_ENV_SIMULATE and trd_market == FUTU_TRD_MARKET_US and params["fill_outside_rth"]:
+            if self._trd_env == FUTU_TRD_ENV_SIMULATE and trd_market == FUTU_TRD_MARKET_US and (
+                params["fill_outside_rth"] or params.get("session") not in (None, FUTU_ORDER_SESSIONS["RTH"])
+            ):
                 raise ValueError("US simulated orders do not support extended hours")
             if self._trd_env == FUTU_TRD_ENV_SIMULATE and self._sim_acc_type not in (
                 None, 0, FUTU_SIM_ACC_TYPE_STOCK_AND_OPTION,
@@ -1467,6 +1473,7 @@ class FutuLiveExecutionClient(LiveExecutionClient):
                     params["trail_type"],
                     params["trail_value"],
                     params["trail_spread"],
+                    order_session=params.get("session"),
                 )
         except Exception as e:
             if self._cache.venue_order_id(order.client_order_id) is not None:

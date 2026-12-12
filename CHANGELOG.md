@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Allow an explicit `FUTU_SESSION` on a US equity limit order with a compatible gateway. Keep quote settings and the legacy hours flag separate. Retain the returned session code on order pushes and queries.
 - Expose the lazy top-level Python API to static type checkers and verify each exported object against the installed package.
 - Make `examples/full_example.py --all` an offline node and order-mapping example. The separate market data example requests only a snapshot unless history or a timed subscription is selected.
 - Validate transport, timing, depth and boolean settings at configuration time. Return an error when a network deadline exceeds the platform clock range.

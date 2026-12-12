@@ -40,6 +40,76 @@ pub async fn place_order(
     trail_value: Option<f64>,
     trail_spread: Option<f64>,
 ) -> Result<crate::generated::trd_place_order::Response, TradeError> {
+    place_order_in_session(
+        client, trd_env, acc_id, trd_market, trd_side, order_type, code, qty,
+        price, adjust_limit, sec_market, remark, time_in_force, fill_outside_rth,
+        aux_price, trail_type, trail_value, trail_spread, None,
+    ).await
+}
+
+fn check_order_session(
+    order: &crate::generated::trd_place_order::C2s,
+    version: Option<i32>,
+) -> Result<(), TradeError> {
+    use crate::generated::common::Session;
+    use crate::generated::trd_common::{OrderType, TimeInForce, TrdEnv, TrdMarket, TrdSecMarket};
+    let Some(raw) = order.session else { return Ok(()) };
+    let session = match Session::try_from(raw) {
+        Ok(Session::None) | Err(_) => return Err(TradeError::InvalidOrder("unknown US order session")),
+        Ok(value) => value,
+    };
+    if order.fill_outside_rth.is_some() {
+        return Err(TradeError::InvalidOrder("session and fill_outside_rth are mutually exclusive"));
+    }
+    if order.header.trd_market != TrdMarket::Us as i32
+        || order.sec_market.is_some_and(|market| market != TrdSecMarket::Us as i32)
+        || order.order_type != OrderType::Normal as i32
+        || !order.price.is_some_and(|price| price.is_finite() && price > 0.0)
+    {
+        return Err(TradeError::InvalidOrder("session requires a US limit order"));
+    }
+    match TrdEnv::try_from(order.header.trd_env) {
+        Ok(TrdEnv::Real) => (),
+        Ok(TrdEnv::Simulate) if session == Session::Rth => (),
+        _ => return Err(TradeError::InvalidOrder("extended hours require a US real account")),
+    }
+    let tif = TimeInForce::try_from(order.time_in_force.unwrap_or(TimeInForce::Day as i32));
+    if !matches!(tif, Ok(TimeInForce::Day | TimeInForce::Gtc))
+        || (session == Session::Overnight && tif != Ok(TimeInForce::Day))
+    {
+        return Err(TradeError::InvalidOrder("unsupported time in force for US order session"));
+    }
+    // Session.ALL arrived in 9.4.5408. InitConnect omits the build number.
+    // Never allow an older server to silently discard this constraint.
+    if version.is_none_or(|v| v <= 904) {
+        return Err(TradeError::InvalidOrder("explicit US order session requires OpenD newer than 9.4"));
+    }
+    Ok(())
+}
+
+/// Place a single order with an optional, explicit US trading session.
+#[allow(clippy::too_many_arguments)]
+pub async fn place_order_in_session(
+    client: &FutuClient,
+    trd_env: i32,
+    acc_id: u64,
+    trd_market: i32,
+    trd_side: i32,
+    order_type: i32,
+    code: String,
+    qty: f64,
+    price: Option<f64>,
+    adjust_limit: Option<f64>,
+    sec_market: Option<i32>,
+    remark: Option<String>,
+    time_in_force: Option<i32>,
+    fill_outside_rth: Option<bool>,
+    aux_price: Option<f64>,
+    trail_type: Option<i32>,
+    trail_value: Option<f64>,
+    trail_spread: Option<f64>,
+    session: Option<i32>,
+) -> Result<crate::generated::trd_place_order::Response, TradeError> {
     let header = crate::generated::trd_common::TrdHeader {
         trd_env,
         acc_id,
@@ -69,8 +139,9 @@ pub async fn place_order(
         trail_type,
         trail_value,
         trail_spread,
-        ..Default::default()
+        session,
     };
+    check_order_session(&c2s, client.init_response().map(|info| info.server_ver))?;
 
     let request = crate::generated::trd_place_order::Request { c2s };
     let body = request.encode_to_vec();
@@ -191,6 +262,7 @@ pub async fn modify_order(
 
 #[cfg(test)]
 mod tests {
+    use super::check_order_session;
     use prost::Message;
 
     const PROTO_TRD_PLACE_ORDER: u32 = 2202;
@@ -200,6 +272,33 @@ mod tests {
     fn test_proto_id_constants() {
         assert_eq!(PROTO_TRD_PLACE_ORDER, 2202);
         assert_eq!(PROTO_TRD_MODIFY_ORDER, 2205);
+    }
+
+    #[test]
+    fn explicit_order_session_requires_a_confirmed_build_and_compatible_account() {
+        let mut order = crate::generated::trd_place_order::C2s {
+            header: crate::generated::trd_common::TrdHeader {
+                trd_env: 0,
+                acc_id: 123,
+                trd_market: 2,
+            },
+            order_type: 1,
+            price: Some(20.0),
+            session: Some(1),
+            ..Default::default()
+        };
+        for version in [None, Some(0), Some(904)] {
+            assert!(check_order_session(&order, version).is_err());
+        }
+        assert!(check_order_session(&order, Some(906)).is_ok());
+        order.session = Some(3);
+        assert!(check_order_session(&order, Some(906)).is_err());
+        order.header.trd_env = 1;
+        assert!(check_order_session(&order, Some(906)).is_ok());
+        order.fill_outside_rth = Some(false);
+        assert!(check_order_session(&order, Some(906)).is_err());
+        order.session = None;
+        assert!(check_order_session(&order, None).is_ok());
     }
 
     #[test]

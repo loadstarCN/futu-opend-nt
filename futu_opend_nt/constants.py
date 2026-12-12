@@ -396,3 +396,6 @@ FUTU_NOTIFY_TYPE_USED_QUOTA = 7
 
 # Order tag understood by the execution client (e.g. tags=["FUTU_RTH:1"])
 FUTU_TAG_FILL_OUTSIDE_RTH = "FUTU_RTH"
+FUTU_TAG_ORDER_SESSION = "FUTU_SESSION"
+# Independent of the quote session. Absence preserves the existing wire format.
+FUTU_ORDER_SESSIONS = {"RTH": 1, "ETH": 2, "ALL": 3, "OVERNIGHT": 4}

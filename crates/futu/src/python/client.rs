@@ -659,13 +659,14 @@ impl PyFutuClient {
     /// remark: free text (<=64 bytes) echoed back on order pushes/queries;
     ///         the adapter stores the Nautilus client_order_id here.
     /// time_in_force: 0=DAY, 1=GTC.  fill_outside_rth: US pre/after market.
+    /// session: explicit US limit order session instead of fill_outside_rth.
     /// aux_price: trigger price for STOP/STOP_LIMIT/MIT/LIT orders.
     /// trail_type/trail_value/trail_spread: trailing stop parameters.
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (trd_env, acc_id, trd_market, trd_side, order_type, code, qty, price=None, sec_market=None,
                         remark=None, time_in_force=None, fill_outside_rth=None, aux_price=None,
                         trail_type=None, trail_value=None, trail_spread=None, adjust_limit=None,
-                        *, expected_generation=None))]
+                        *, expected_generation=None, session=None))]
     fn place_order(
         &self,
         py: Python<'_>,
@@ -687,17 +688,18 @@ impl PyFutuClient {
         trail_spread: Option<f64>,
         adjust_limit: Option<f64>,
         expected_generation: Option<u64>,
+        session: Option<i32>,
     ) -> PyResult<Py<PyAny>> {
         let client = self.client_at(expected_generation)?;
         let client = &*client;
 
         let response = py.detach(|| {
             self.runtime.block_on(async {
-                crate::trade::order::place_order(
+                crate::trade::order::place_order_in_session(
                     client, trd_env, acc_id, trd_market,
                     trd_side, order_type, code, qty, price,
                     adjust_limit, sec_market, remark, time_in_force, fill_outside_rth,
-                    aux_price, trail_type, trail_value, trail_spread,
+                    aux_price, trail_type, trail_value, trail_spread, session,
                 ).await
             })
         }).map_err(|e| order_error(py, "Place order", e))?;

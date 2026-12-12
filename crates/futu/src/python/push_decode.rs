@@ -174,13 +174,12 @@ pub(super) fn order_to_dict<'py>(
     order_dict.set_item("remark", &o.remark)?;
     order_dict.set_item("last_err_msg", &o.last_err_msg)?;
     order_dict.set_item("fill_outside_rth", o.fill_outside_rth)?;
+    order_dict.set_item("session", o.session)?;
     order_dict.set_item("aux_price", o.aux_price)?;
     order_dict.set_item("trail_type", o.trail_type)?;
     order_dict.set_item("trail_value", o.trail_value)?;
     order_dict.set_item("trail_spread", o.trail_spread)?;
     order_dict.set_item("currency", o.currency)?;
-    order_dict.set_item("create_time", &o.create_time)?;
-    order_dict.set_item("update_time", &o.update_time)?;
     order_dict.set_item("trd_market", o.trd_market)?;
     order_dict.set_item("strategy_type", o.strategy_type)?;
     let legs = PyList::empty(py);

@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-from tests.python.fake_opend import FakeOpenD, basic_qot_push, f_bytes, f_double, f_str, f_varint
+from tests.python.fake_opend import FakeOpenD, basic_qot_push, f_bytes, f_double, f_str, f_varint, init_connect_response
 
 pytest.importorskip("futu_opend_nt._rust", reason="Rust extension not built (run `maturin develop`)")
 
@@ -212,6 +212,67 @@ def test_push_requires_explicit_success_even_with_a_payload(connected, server, p
             connected.poll_push(stream, 2000)
         assert "private" not in str(error.value)
     assert connected.poll_push(stream, 2000)["data"][0]["cur_price"] == 11.25
+
+
+def test_explicit_order_session_fails_closed_on_legacy_opend(connected, server):
+    with pytest.raises(ValueError, match="newer than 9.4"):
+        connected.place_order(1, 42, 2, 1, 1, "AAPL", 1.0, 123.0, session=4)
+    assert not any(proto == 2202 for proto, _ in server.received)
+
+
+def test_order_session_wire_and_reconciliation(server):
+    server.handlers[1001] = lambda _: init_connect_response(version=1005)
+    header = f_varint(1, 1) + f_varint(2, 42) + f_varint(3, 2)
+
+    def response(payload):
+        return f_varint(1, 0) + f_bytes(4, f_bytes(1, header) + payload)
+
+    sent = []
+    server.handlers[2202] = lambda body: sent.append(body) or response(f_varint(2, 801))
+    client = PyFutuClient()
+    _connect(client, server)
+    try:
+        args = (1, 42, 2, 1, 1, "AAPL", 1.0, 123.0)
+        generation = client.connection_generation()
+        for options in (
+            {"session": 0}, {"session": 5}, {"session": 1, "fill_outside_rth": False},
+            {"session": 3, "sec_market": 1}, {"session": 4, "time_in_force": 1},
+        ):
+            with pytest.raises(ValueError):
+                client.place_order(*args, **options)
+        with pytest.raises(ValueError, match="extended hours"):
+            client.place_order(0, *args[1:], session=2)
+        with pytest.raises(ValueError, match="generation"):
+            client.place_order(*args, session=3, expected_generation=generation + 1)
+        assert not any(proto == 2202 for proto, _ in server.received)
+        client.place_order(*args, fill_outside_rth=False)
+        for session in (1, 2, 3, 4):
+            ack = client.place_order(*args, session=session, expected_generation=generation)
+            assert ack["order_id"] == 801
+        original, *explicit = sent
+        assert original.endswith(f_double(7, 123.0) + f_varint(13, 0))
+        assert len(explicit) == 4
+        for session, data in enumerate(explicit, start=1):
+            assert data.endswith(f_double(7, 123.0) + f_varint(18, session))
+
+        channel = client.start_push([2208])
+        for returned in (None, 3, 99):
+            row = (
+                f_varint(1, 1) + f_varint(2, 1) + f_varint(3, 5) + f_varint(4, 801)
+                + f_str(5, "EX801") + f_str(6, "AAPL") + f_str(7, "Apple")
+                + f_double(8, 1.0) + f_double(9, 123.0) + f_str(10, "2026-09-01 10:00:00")
+                + f_str(11, "2026-09-01 10:00:01") + f_varint(15, 2)
+                + (f_varint(27, returned) if returned is not None else b"")
+            )
+            message = response(f_bytes(2, row))
+            server.handlers[2201] = server.handlers[2221] = lambda _, data=message: data
+            server.push(2208, message)
+            push = client.poll_push(channel, 2000)["data"]["order"]
+            assert push["session"] == returned
+            assert client.get_order_list(1, 42, 2) == [push]
+            assert client.get_history_order_list(1, 42, 2) == [push]
+    finally:
+        client.disconnect()
 
 
 def _trade_event(proto_id: int, order_id: int) -> tuple[int, bytes]:

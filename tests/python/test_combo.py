@@ -224,6 +224,7 @@ def test_atomic_combo_submits_exactly_once(h, legs, side):
         {"qty": "0.5"},
         {"reduce_only": True},
         {"tags": ["FUTU_RTH:1"]},
+        {"tags": ["FUTU_SESSION:RTH"]},
         {"post_only": True},
         {"unauthorized": True},
     ],

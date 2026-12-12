@@ -143,6 +143,7 @@ class PyFutuClient:
         adjust_limit: float | None = None,
         *,
         expected_generation: int | None = None,
+        session: int | None = None,
     ) -> dict[str, Any]: ...
     def place_combo_order(
         self,

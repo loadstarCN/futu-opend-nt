@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from decimal import Decimal
 from hashlib import blake2s
 from typing import Any
@@ -32,12 +33,13 @@ from nautilus_trader.model.identifiers import (
     TradeId,
     VenueOrderId,
 )
-from nautilus_trader.model.instruments import FuturesContract, Instrument, OptionContract
+from nautilus_trader.model.instruments import Equity, FuturesContract, Instrument, OptionContract
 from nautilus_trader.model.objects import Currency, Money, Price, Quantity
 from nautilus_trader.model.orders import Order
 
 from futu_opend_nt.common import futu_security_to_instrument_id
 from futu_opend_nt.constants import (
+    FUTU_ORDER_SESSIONS,
     FUTU_ORDER_STATUS_CANCELLED_ALL,
     FUTU_ORDER_STATUS_CANCELLED_PART,
     FUTU_ORDER_STATUS_CANCELLING_ALL,
@@ -77,6 +79,7 @@ from futu_opend_nt.constants import (
     FUTU_QOT_MARKET_TO_CURRENCY,
     FUTU_QOT_MARKET_US,
     FUTU_TAG_FILL_OUTSIDE_RTH,
+    FUTU_TAG_ORDER_SESSION,
     FUTU_TIF_DAY,
     FUTU_TIF_GTC,
     FUTU_TRAIL_TYPE_AMOUNT,
@@ -265,21 +268,34 @@ def client_order_id_from_remark(remark: str | None) -> ClientOrderId | None:
 # ---------------------------------------------------------------------------
 
 
-def _fill_outside_rth_from_tags(tags: list[str] | None) -> bool | None:
-    """Read the ``FUTU_RTH:0|1`` order tag."""
-    selected = None
+def _order_hours(tags: list[str] | None) -> tuple[bool | None, int | None]:
+    """Keep session choice local to one order. Never infer it from market data."""
+    outside = None
+    session = None
     for tag in tags or []:
-        if tag == FUTU_TAG_FILL_OUTSIDE_RTH:
-            raise ValueError("Expected FUTU_RTH:0 or FUTU_RTH:1")
-        if tag.startswith(FUTU_TAG_FILL_OUTSIDE_RTH + ":"):
-            value = tag.split(":", 1)[1].strip().lower()
+        if not isinstance(tag, str):
+            raise ValueError("Expected string order tags")
+        if not re.match(r"^\s*(FUTU_RTH|FUTU_SESSION)\b", tag, flags=re.IGNORECASE):
+            continue
+        name, _, value = tag.partition(":")
+        if name == FUTU_TAG_FILL_OUTSIDE_RTH:
+            value = value.strip().lower()
             if value not in ("1", "true", "yes", "0", "false", "no"):
                 raise ValueError("Expected FUTU_RTH:0 or FUTU_RTH:1")
             enabled = value in ("1", "true", "yes")
-            if selected is not None and selected != enabled:
+            if outside is not None and outside != enabled:
                 raise ValueError("Conflicting FUTU_RTH tags")
-            selected = enabled
-    return selected
+            outside = enabled
+        elif name == FUTU_TAG_ORDER_SESSION:
+            selected = FUTU_ORDER_SESSIONS.get(value)
+            if selected is None:
+                raise ValueError("Expected FUTU_SESSION:RTH, ETH, ALL or OVERNIGHT")
+            if session is not None and session != selected:
+                raise ValueError("Conflicting FUTU_SESSION tags")
+            session = selected
+        else:
+            raise ValueError("Malformed FUTU_RTH or FUTU_SESSION order tag")
+    return outside, session
 
 
 def _validate_order_constraints(order: Order) -> None:
@@ -411,8 +427,19 @@ def build_futu_order_params(
 
     # `fillOutsideRTH` only applies to US orders; OpenD may reject it elsewhere,
     # so it is omitted (None) for every other market.
-    tag_rth = _fill_outside_rth_from_tags(order.tags)
-    if us:
+    tag_rth, session = _order_hours(order.tags)
+    if session is not None:
+        if tag_rth is not None or default_fill_outside_rth:
+            raise ValueError("FUTU_SESSION cannot be combined with FUTU_RTH or fill_outside_rth=True")
+        if not us or not isinstance(instrument, Equity) or instrument.id != order.instrument_id:
+            raise ValueError("FUTU_SESSION requires a loaded US equity")
+        if order.order_type != OrderType.LIMIT:
+            raise ValueError("FUTU_SESSION requires a US limit order")
+        if session == FUTU_ORDER_SESSIONS["OVERNIGHT"] and order.time_in_force != TimeInForce.DAY:
+            raise ValueError("FUTU_SESSION:OVERNIGHT requires DAY")
+        params["session"] = session
+        params["fill_outside_rth"] = None
+    elif us:
         fill_outside_rth = default_fill_outside_rth if tag_rth is None else tag_rth
         if fill_outside_rth and order.order_type == OrderType.MARKET:
             raise ValueError("US market orders cannot request extended hours")

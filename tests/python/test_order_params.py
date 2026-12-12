@@ -49,6 +49,42 @@ def factory():
 
 
 class TestBuildFutuOrderParams:
+    @pytest.mark.parametrize(("tag", "value"), [("RTH", 1), ("ETH", 2), ("ALL", 3), ("OVERNIGHT", 4)])
+    def test_explicit_session_does_not_send_legacy_flag(self, factory, tag, value):
+        order = factory.limit(US.id, OrderSide.BUY, Quantity.from_int(1), Price.from_str("190.00"),
+                              time_in_force=TimeInForce.DAY, tags=["FUTU_SESSION_ID:123", f"FUTU_SESSION:{tag}"])
+        params = build_futu_order_params(order, instrument=US)
+        assert params["session"] == value
+        assert params["fill_outside_rth"] is None
+
+    @pytest.mark.parametrize("tags", [
+        ["FUTU_SESSION:ALL", "FUTU_RTH:0"], ["FUTU_RTH:1", "FUTU_SESSION:RTH"],
+        ["FUTU_SESSION:ALL", "FUTU_SESSION:ETH"], ["FUTU_SESSION:NONE"], ["FUTU_SESSION:all"],
+        ["FUTU_SESSION"], ["FUTU_SESSION:"], ["FUTU_SESSION=ETH"], ["futu_session:ALL"],
+        ["FUTU_RTH=0", "FUTU_SESSION:ETH"], ["futu_rth:0", "FUTU_SESSION:ALL"],
+    ])
+    def test_reject_invalid_or_conflicting_sessions(self, factory, tags):
+        order = factory.limit(US.id, OrderSide.BUY, Quantity.from_int(1), Price.from_str("190.00"), tags=tags)
+        with pytest.raises(ValueError, match="FUTU_SESSION"):
+            build_futu_order_params(order, instrument=US)
+
+    def test_session_requires_unambiguous_us_equity_limit_order(self, factory):
+        args = (OrderSide.BUY, Quantity.from_int(1), Price.from_str("190.00"))
+        tags = ["FUTU_SESSION:ALL"]
+        order = factory.limit(US.id, *args, tags=tags)
+        with pytest.raises(ValueError, match="fill_outside_rth"):
+            build_futu_order_params(order, default_fill_outside_rth=True, instrument=US)
+        for instrument in (None, HK):
+            with pytest.raises(ValueError, match="loaded US equity"):
+                build_futu_order_params(order, instrument=instrument)
+        with pytest.raises(ValueError, match="loaded US equity"):
+            build_futu_order_params(factory.limit(HK.id, *args, tags=tags), instrument=HK)
+        with pytest.raises(ValueError, match="US limit"):
+            build_futu_order_params(factory.market(US.id, *args[:2], tags=tags), instrument=US)
+        overnight = factory.limit(US.id, *args, time_in_force=TimeInForce.GTC, tags=["FUTU_SESSION:OVERNIGHT"])
+        with pytest.raises(ValueError, match="DAY"):
+            build_futu_order_params(overnight, instrument=US)
+
     def test_limit_day(self, factory):
         order = factory.limit(HK.id, OrderSide.BUY, Quantity.from_int(100), Price.from_str("300.000"), time_in_force=TimeInForce.DAY)
         p = build_futu_order_params(order)

@@ -175,6 +175,17 @@ self.cancel_all_orders(instrument_id)
 `LIMIT_IF_TOUCHED`、`TRAILING_STOP_MARKET`、`TRAILING_STOP_LIMIT`；有效期 `DAY` / `GTC`。
 美股实盘可通过 `FutuExecClientConfig.fill_outside_rth` 或订单 tag `FUTU_RTH:1` 申请盘前盘后成交。`FUTU_RTH:0` 可为单笔委托关闭此设置。[富途美股模拟交易](https://openapi.futunn.com/futu-api-doc/trade/place-order.html)不支持盘前盘后及夜盘，模拟单要求盘前盘后成交时会在本地拒绝。
 
+**单笔美股交易时段（实验性）** 富途已将 `fill_outside_rth` 列为弃用。旧调用仍按原格式发送。已加载的美股股票 `LIMIT` 单可用 `tags=["FUTU_SESSION:RTH"]` 单独指定交易时段。下表是适配器允许的组合，实际权限和可交易标的由网关决定。
+
+| 标签值 | 适用时段 | 适配器接受的期限 | 账户 |
+|---|---|---|---|
+| `RTH` | 盘中 | `DAY`、`GTC` | 模拟或实盘 |
+| `ETH` | 盘前、盘中、盘后 | `DAY`、`GTC` | 实盘 |
+| `ALL` | 含夜盘的全部时段 | `DAY`、`GTC` | 实盘 |
+| `OVERNIGHT` | 仅夜盘 | `DAY` | 实盘 |
+
+不要同时设置 `FUTU_RTH` 或 `fill_outside_rth=True`。行情配置 `us_session` 不改变订单。为避免旧网关忽略时段约束，适配器仅在 OpenD 主次版本高于 9.4 时发送显式时段。[富途更新日志](https://openapi.futunn.com/futu-api-doc/changelog/changelog.html)列出的全时段支持始于 9.4.5408，握手无法区分 9.4 的构建号。底层订单查询、历史订单和推送保留 `session` 返回码，缺失时为 `None`。本功能已通过本地协议测试，未用实盘委托验收。
+
 **委托约束（当前源码）** 单笔委托到达适配器时，数量必须是证券数量或合约张数。仍按金额计量的 `quote_quantity`、只减仓 `reduce_only`、只挂单 `post_only`、指定展示量、尚未释放的本地模拟触发单，以及无法映射的触发价格来源或跨合约触发条件，都会在本地拒绝。美股时段标签可用 `FUTU_RTH:0` 或 `FUTU_RTH:1`，互相矛盾或格式错误的值会导致拒单。
 
 执行客户端仅发送正整数股数或张数，收到的碎股持仓和成交仍保留小数。普通单限价和触发价须为正。根据[下单](https://openapi.futunn.com/futu-api-doc/trade/place-order.html)及[改单](https://openapi.futunn.com/futu-api-doc/trade/modify-order.html)的接口约束，超出下表精度的数值会在本地拒绝。末尾补零不占有效小数位。通过校验仍需满足交易所的报价档位和账户权限。
