@@ -75,6 +75,7 @@ pub(super) fn basic_to_dict<'py>(py: Python<'py>, qot: &BasicQot) -> PyResult<Bo
     dict.set_item("cur_price", qot.cur_price)?;
     dict.set_item("price_spread", qot.price_spread)?;
     dict.set_item("volume", qot.volume)?;
+    dict.set_item("hp_volume", qot.hp_volume)?;
     dict.set_item("high_price", qot.high_price)?;
     dict.set_item("open_price", qot.open_price)?;
     dict.set_item("low_price", qot.low_price)?;
@@ -82,6 +83,7 @@ pub(super) fn basic_to_dict<'py>(py: Python<'py>, qot: &BasicQot) -> PyResult<Bo
     dict.set_item("turnover", qot.turnover)?;
     dict.set_item("turnover_rate", qot.turnover_rate)?;
     dict.set_item("amplitude", qot.amplitude)?;
+    dict.set_item("update_time", &qot.update_time)?;
     dict.set_item("update_timestamp", qot.update_timestamp)?;
     if let Some(opt) = &qot.option_ex_data {
         option_fields!(dict, opt);

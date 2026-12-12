@@ -405,6 +405,12 @@ pub struct SnapshotBasicData {
     /// Qot_Common::PreAfterMarketData 夜盘数据
     #[prost(message, optional, tag = "42")]
     pub overnight: ::core::option::Option<super::qot_common::PreAfterMarketData>,
+    #[prost(double, optional, tag = "43")]
+    pub hp_volume: ::core::option::Option<f64>,
+    #[prost(double, optional, tag = "44")]
+    pub hp_ask_vol: ::core::option::Option<f64>,
+    #[prost(double, optional, tag = "45")]
+    pub hp_bid_vol: ::core::option::Option<f64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Snapshot {

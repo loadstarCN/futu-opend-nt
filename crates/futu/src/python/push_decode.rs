@@ -94,6 +94,9 @@ pub(super) fn book_to_dict(
             let row = PyDict::new(py);
             row.set_item("price", ob.price)?;
             row.set_item("volume", ob.volume)?;
+            if let Some(volume) = ob.hp_volume {
+                row.set_item("hp_volume", volume)?;
+            }
             row.set_item("order_count", ob.order_count)?;
             rows.append(row)?;
         }
@@ -411,12 +414,14 @@ mod tests {
                 volume: 500,
                 order_count: 10,
                 detail_list: vec![],
+                hp_volume: Some(500.125),
             }],
             order_book_bid_list: vec![crate::generated::qot_common::OrderBook {
                 price: 345.0,
                 volume: 1000,
                 order_count: 20,
                 detail_list: vec![],
+                hp_volume: None,
             }],
             svr_recv_time_bid: None,
             svr_recv_time_bid_timestamp: None,

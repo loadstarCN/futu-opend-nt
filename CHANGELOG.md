@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Decode high-precision volumes on order books, snapshots and basic quotes. Preserve fractional sizes and sub-tick prices in level-one quotes, depth and book updates. Ignore empty or invalid levels even when the legacy volume is positive.
 - Preserve fractional positions, order quantities and execution prices across live events and reconciliation. Use exchange-local order and fill times when epoch fields are absent. Keep the reported average cost separate from diluted cost.
 - Query per-security market phases and scheduled trading dates without subscribing. Preserve unknown state codes and half days, validate batch replies and enforce per-connection query limits. Add optional `doctor --market-state` and `--calendar` checks with redacted summaries.
 - Share OpenD subscriptions across data clients and reject incompatible session settings. Retry failed removals on the original connection and release unused streams when a data client stops while execution stays connected.

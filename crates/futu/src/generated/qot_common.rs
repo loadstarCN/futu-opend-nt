@@ -258,6 +258,9 @@ pub struct BasicQot {
     /// 夜盘数据
     #[prost(message, optional, tag = "25")]
     pub overnight: ::core::option::Option<PreAfterMarketData>,
+    /// 高精度成交量
+    #[prost(double, optional, tag = "26")]
+    pub hp_volume: ::core::option::Option<f64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct TimeShare {
@@ -473,6 +476,9 @@ pub struct OrderBook {
     /// 订单信息，SF行情特有
     #[prost(message, repeated, tag = "4")]
     pub detail_list: ::prost::alloc::vec::Vec<OrderBookDetail>,
+    /// 高精度委托数量
+    #[prost(double, optional, tag = "5")]
+    pub hp_volume: ::core::option::Option<f64>,
 }
 /// 持股变动
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -688,6 +688,7 @@ message BasicQot
 	optional FutureBasicQotExData futureExData = 22; //期货特有字段
 	optional WarrantBasicQotExData warrantExData = 23; //窝轮特有字段
 	optional PreAfterMarketData overnight = 25; //夜盘数据
+	optional double hpVolume = 26; //高精度成交量
 }
 
 message TimeShare
@@ -791,6 +792,7 @@ message OrderBook
 	required int64 volume = 2; //委托数量
 	required int32 orderCount = 3; //委托订单个数
 	repeated OrderBookDetail detailList = 4; //订单信息，SF行情特有
+	optional double hpVolume = 5; //高精度委托数量
 }
 
 //持股变动

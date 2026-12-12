@@ -215,11 +215,16 @@ def event_time_ns(row: dict, instrument_id: InstrumentId, default: int, prefix: 
     return ns
 
 
-def _market_volume(row: dict, instrument: Instrument | None) -> Quantity | None:
-    """Preserve reported fractions regardless of the order quantity increment."""
-    value = row.get("hp_volume")
+def _volume_value(row: dict, field: str = "volume") -> int | float | None:
+    """Prefer an explicit high-precision value, including zero."""
+    value = row.get(f"hp_{field}")
     if value is None:
-        value = row.get("volume")
+        value = row.get(field)
+    return value
+
+
+def _market_volume(row: dict, instrument: Instrument | None) -> Quantity | None:
+    value = _volume_value(row)
     if not _finite_number(value) or value < 0:
         return None
     return make_qty(value, instrument)
@@ -308,6 +313,8 @@ def _quote_tick(
 ) -> QuoteTick:
     # Nautilus requires identical precision on both sides. A price such as
     # 2.50 arrives as 2.5, so inferring each side independently loses scale.
+    if not all(_finite_number(v) for v in (bid, ask, bid_vol, ask_vol)) or bid_vol < 0 or ask_vol < 0:
+        raise ValueError("Invalid OpenD quote price or volume")
     price_precision = max(infer_precision(bid), infer_precision(ask), instrument.price_precision if instrument else 0)
     size_precision = max(infer_precision(bid_vol), infer_precision(ask_vol), instrument.size_precision if instrument else 0)
     bid_price = Price(bid, price_precision)
@@ -337,23 +344,19 @@ def parse_futu_quote_tick(
     (present in ``get_security_snapshot``).  Falls back to ``cur_price`` and
     ``price_spread`` for BasicQot payloads, which carry no bid/ask.
     """
-    ts_event = seconds_to_ns(data.get("update_timestamp"), ts_init)
+    ts_event = event_time_ns(data, instrument_id, ts_init, "update_")
 
     bid = data.get("bid_price")
     ask = data.get("ask_price")
     if bid and ask:
-        bid_vol = data.get("bid_vol") or 0
-        ask_vol = data.get("ask_vol") or 0
+        bid_vol = _volume_value(data, "bid_vol") or 0
+        ask_vol = _volume_value(data, "ask_vol") or 0
     else:
         bid = float(data.get("cur_price") or 0)
         spread = float(data.get("price_spread") or 0)
-        precision = (
-            instrument.price_precision
-            if instrument is not None
-            else max(infer_precision(bid), infer_precision(spread))
-        )
+        precision = max(infer_precision(bid), infer_precision(spread), instrument.price_precision if instrument else 0)
         ask = round(bid + spread, precision)
-        bid_vol = ask_vol = data.get("volume") or 0
+        bid_vol = ask_vol = _volume_value(data) or 0
     return _quote_tick(instrument_id, instrument, bid, ask, bid_vol, ask_vol, ts_event, ts_init)
 
 
@@ -383,12 +386,17 @@ def parse_order_book_to_quote_tick(
         return None
     best_bid = bids[0]
     best_ask = asks[0]
+    if not isinstance(best_bid, dict) or not isinstance(best_ask, dict):
+        return None
+    bid_vol, ask_vol = _volume_value(best_bid), _volume_value(best_ask)
+    if not _finite_number(bid_vol) or not _finite_number(ask_vol) or bid_vol <= 0 or ask_vol <= 0:
+        return None
     if not _finite_number(best_bid.get("price")) or not _finite_number(best_ask.get("price")):
         return None
     ts_event = _book_timestamp(data, ts_init)
     return _quote_tick(
         instrument_id, instrument, best_bid["price"], best_ask["price"],
-        best_bid.get("volume") or 0, best_ask.get("volume") or 0, ts_event, ts_init,
+        bid_vol, ask_vol, ts_event, ts_init,
     )
 
 
@@ -490,7 +498,9 @@ def parse_futu_bars(
 
 
 def _book_order(level: dict, side: OrderSide, instrument: Instrument | None) -> BookOrder | None:
-    volume = level.get("volume") or 0
+    if not isinstance(level, dict):
+        return None
+    volume = _volume_value(level)
     if not _finite_number(volume) or volume <= 0 or not _finite_number(level.get("price")):
         return None
     return BookOrder(

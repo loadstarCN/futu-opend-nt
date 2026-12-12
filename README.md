@@ -290,6 +290,8 @@ data_config = FutuDataClientConfig(us_session="ETH", rehab_type=0)
 
 在策略中调用 `self.subscribe_order_book_depth(instrument_id, depth=10)`，通过 `on_order_book_depth` 接收 `OrderBookDepth10`。盘口按实际权限返回，缺失档位使用空委托填充。每档的委托笔数来自 OpenD。同一证券的一档报价、十档快照和 L2 增量共用一次盘口订阅。OpenD 不提供历史十档回放，历史深度请求返回空列表。
 
+网关提供高精度数量时，盘口各档优先使用 `hp_volume`，报价快照优先使用 `hp_bid_vol`、`hp_ask_vol`。字段缺失时才回退到整数数量。零数量或无效的盘口档位不会被当成仍有挂单。一档报价的买卖两侧使用一致的小数位数。
+
 ### 共享连接与退订
 
 多个行情客户端使用同一条 OpenD 连接时，相同证券和行情类型只订阅一次。美股时段或 K 线复权设置冲突时，后来的订阅会失败并记录原因。需要同时使用不同设置时可给两个客户端配置不同的 `client_id`，使用独立连接。

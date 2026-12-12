@@ -934,6 +934,9 @@ impl PyFutuClient {
                 dict.set_item("low_price", basic.low_price)?;
                 dict.set_item("last_close_price", basic.last_close_price)?;
                 dict.set_item("volume", basic.volume)?;
+                dict.set_item("hp_volume", basic.hp_volume)?;
+                dict.set_item("hp_ask_vol", basic.hp_ask_vol)?;
+                dict.set_item("hp_bid_vol", basic.hp_bid_vol)?;
                 dict.set_item("turnover", basic.turnover)?;
                 dict.set_item("update_time", &basic.update_time)?;
                 dict.set_item("update_timestamp", basic.update_timestamp)?;

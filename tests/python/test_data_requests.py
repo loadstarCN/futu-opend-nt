@@ -21,9 +21,13 @@ from futu_opend_nt.parsing.market_data import (
     bar_spec_to_futu_sub_type,
     futu_kl_type_to_bar_spec,
     futu_sub_type_to_kl_type,
+    parse_futu_quote_tick,
+    parse_order_book_depth,
+    parse_order_book_to_quote_tick,
+    parse_push_order_book,
 )
-from tests.python.fake_opend import FakeOpenD, f_bytes, f_double, f_str, f_varint
-from tests.python.test_data_live import IID, Harness, book_push, kl_push
+from tests.python.fake_opend import FakeOpenD, basic_qot_push, f_bytes, f_double, f_str, f_varint
+from tests.python.test_data_live import HK, IID, Harness, book_push, kl_push
 
 START = pd.Timestamp("2024-06-14T01:30:00Z")
 END = START + timedelta(minutes=1)
@@ -359,3 +363,79 @@ def test_trade_bars_must_not_be_mapped_to_another_price_type(price_type):
     spec = BarSpecification(5, BarAggregation.MINUTE, price_type)
     assert bar_spec_to_futu_kl_type(spec) is None
     assert bar_spec_to_futu_sub_type(spec) is None
+
+
+def test_fractional_levels_match_for_tcp_query_push_and_all_consumers(h, gateway):
+    client, server = gateway
+
+    def level(price, precise_qty, count):
+        return f_double(1, price) + f_varint(2, int(precise_qty)) + f_varint(3, count) + f_double(5, precise_qty)
+
+    asks = [level(345.2001 + i / 10, i + 0.25, i + 1) for i in range(10)]
+    bids = [level(345.1999 - i / 10, i + 0.125625, 2 * i + 1) for i in range(10)]
+    body = response(b"".join(f_bytes(2, a) + f_bytes(3, b) for a, b in zip(asks, bids, strict=True)))
+    server.handlers[3012] = lambda _: body
+    ch = client.start_push([3013])
+    raw = client.get_order_book(1, "00700", 10)
+    server.push(3013, body)
+    pushed = client.poll_push(ch, 2000)["data"]
+    assert pushed == raw
+    assert raw["bids"][0]["volume"] == 0 and raw["bids"][0]["hp_volume"] == 0.125625
+    c = h.client
+    c._subscribed_quote_ticks.add(IID)
+    c._depth_snapshots[IID] = c._subscribed_order_books[IID] = 10
+    c._handle_push_order_book(pushed)
+    tick, updates, snapshot = h.data
+    assert str(tick.bid_price) == "345.1999" and str(tick.ask_price) == "345.2001"
+    assert str(tick.bid_size) == "0.125625" and str(tick.ask_size) == "0.250000"
+    assert len(updates.deltas) == 21
+    for i in range(10):
+        bid, ask = snapshot.bids[i], snapshot.asks[i]
+        assert str(bid.size) == f"{i}.125625" and str(ask.size) == f"{i}.25"
+        assert snapshot.bid_counts[i] == 2 * i + 1 and snapshot.ask_counts[i] == i + 1
+        assert updates.deltas[1 + i].order == bid
+        assert updates.deltas[11 + i].order == ask
+
+
+@pytest.mark.parametrize("hp", [0.0, -1.0, float("nan"), float("inf")])
+def test_empty_or_invalid_hp_level_never_uses_stale_integer_volume(hp):
+    data = book_push()
+    data["bids"][0]["hp_volume"] = hp
+    assert parse_order_book_to_quote_tick(data, IID, 1, HK) is None
+    updates = parse_push_order_book(data, IID, 1, HK)
+    depth = parse_order_book_depth(data, IID, 1, HK)
+    assert len(updates.deltas) == 2
+    assert int(depth.bids[0].size) == 0 and depth.bid_counts[0] == 0
+    assert depth.asks[0] == updates.deltas[1].order
+
+
+def test_hp_snapshot_and_basic_quote_fallback_over_tcp(gateway):
+    client, server = gateway
+    security = f_varint(1, 1) + f_str(2, "00700")
+    basic = (
+        f_bytes(1, security)
+        + f_str(7, "2024-06-14 09:30:00.123")
+        + f_double(18, 345.2001)
+        + f_double(19, 345.2)
+        + f_varint(20, 9)
+        + f_varint(21, 8)
+        + f_double(43, 2222.125625)
+        + f_double(44, 0.25)
+        + f_double(45, 0.0)
+    )
+    server.handlers[3203] = lambda _: f_varint(1, 0) + f_bytes(4, f_bytes(1, f_bytes(1, basic)))
+    (row,) = client.get_security_snapshot([(1, "00700")])
+    assert (row["hp_volume"], row["ask_vol"], row["bid_vol"]) == (2222.125625, 9, 8)
+    tick = parse_futu_quote_tick(row, IID, 1, HK)
+    assert str(tick.ask_price) == "345.2001" and str(tick.bid_price) == "345.2000"
+    assert str(tick.bid_size) == "0.00" and str(tick.ask_size) == "0.25"
+    assert tick.ts_event == START.value + 123_000_000
+    payload = basic_qot_push(extra=f_double(26, 1200.333333))
+    server.handlers[3004] = lambda _: payload
+    ch = client.start_push([3005])
+    (original,) = client.get_basic_qot([(1, "00700")])
+    server.push(3005, payload)
+    assert client.poll_push(ch, 2000)["data"] == [original]
+    basic_tick = parse_futu_quote_tick(original, IID, 1, HK)
+    assert str(basic_tick.bid_size) == "1200.333333"
+    assert basic_tick.bid_size == basic_tick.ask_size
