@@ -12,7 +12,7 @@
 
 Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautilus_trader) — 通过富途 OpenD 网关接入港股、美股、沪深港通等市场的量化交易适配器。
 
-> **当前分支为 `1.0.0rc1` 验证版。** PyPI 的发布基线仍是 `0.7.0`。已通过真实 OpenD 核实港股模拟委托的提交、改价、带挂单重连及撤单。盘中连续行情和中断恢复仍待验证。详见[验收清单](docs/1.0-readiness.md)。
+> **1.0.0rc1 是预发布版本。** 已通过真实 OpenD 核实港股模拟委托的提交、改价、带挂单重连及撤单。盘中连续行情和中断恢复仍待验证。详见[验收清单](https://github.com/loadstarCN/futu-opend-nt/blob/v1.0.0rc1/docs/1.0-readiness.md)。
 
 ## 特性
 
@@ -38,23 +38,30 @@ Futu OpenD adapter for [NautilusTrader](https://github.com/nautechsystems/nautil
 
 ## 前置条件
 
-- Python 3.12 或 3.13，当前源码还支持标准 CPython 3.14。已发布的 [0.7.0 安装包](https://pypi.org/project/futu-opend-nt/0.7.0/#files) 覆盖 3.12 和 3.13。
+- 标准 CPython 3.12、3.13 或 3.14。[1.0.0rc1 安装包](https://pypi.org/project/futu-opend-nt/1.0.0rc1/#files) 覆盖以上三个版本。Intel Mac 仅验证了原生传输层。
 - NautilusTrader 1.x（最低 1.222.0）。Python 3.14 可搭配 [1.231.0](https://pypi.org/project/nautilus-trader/1.231.0/)。原生期权事件取决于 NautilusTrader 的接口版本。
 - [Futu OpenD](https://openapi.futunn.com/futu-api-doc/opend/opend-cmd.html) 网关运行中（默认 `127.0.0.1:11111`）
 - Rust 工具链（从源码安装时需要）
 
 ## 安装
 
-从 PyPI 安装（若对应平台的安装包尚未发布，请使用下方的源码安装方式）：
+在独立虚拟环境中从 PyPI 安装本页介绍的候选版，并核对版本号。
+
+```bash
+python -m pip install "futu-opend-nt==1.0.0rc1"
+python -I -c "from futu_opend_nt import __version__; print(__version__)"
+```
+
+如需稳定版，可在新环境中省略版本号。稳定版 [0.7.0](https://pypi.org/project/futu-opend-nt/0.7.0/#files) 提供 CPython 3.12 和 3.13 的安装包。
 
 ```bash
 python -m pip install futu-opend-nt
 ```
 
-如需试用候选版，请在独立虚拟环境中从验证分支安装。该分支会继续更新。可用 `git rev-parse HEAD` 记录此次安装对应的提交。
+如需从源码构建同一版本，请检出发布标签。
 
 ```bash
-git clone --single-branch --branch verify/1.0-rc https://github.com/loadstarCN/futu-opend-nt.git
+git clone --single-branch --branch v1.0.0rc1 https://github.com/loadstarCN/futu-opend-nt.git
 cd futu-opend-nt
 python -m pip install .
 python -I -c "from futu_opend_nt import __version__; print(__version__)"
@@ -90,9 +97,9 @@ git remote set-url origin git@github.com:loadstarCN/futu-opend-nt.git
 
 如需接收[新版本通知](https://docs.github.com/en/subscriptions-and-notifications/get-started/configuring-notifications)，可在 [GitHub 仓库](https://github.com/loadstarCN/futu-opend-nt)选择 **Watch → Custom → Releases**。迁移遇到问题时，欢迎到 [Issues](https://github.com/loadstarCN/futu-opend-nt/issues) 反馈，请先隐去账号和密钥等敏感信息。
 
-### 从 0.7.0 升级到当前源码
+### 从 0.7.0 升级到 1.0.0rc1
 
-- 保留 Python 3.12 和 3.13，新增标准 CPython 3.14。可先运行 `python examples/full_example.py --all` 检查应用导入和节点构建，全程离线。
+- 保留 Python 3.12 和 3.13，新增标准 CPython 3.14。可在源码仓库中运行 `python examples/full_example.py --all` 检查应用导入和节点构建，全程离线。
 - `FutuDataClientConfig` 保留 0.7.0 的位置参数顺序。新增选项建议按名称传入，例如 `us_session="ALL"`、`publish_bar_updates=True`。省略时沿用网关默认行情时段，不发送未完成 K 线的本地通知。
 - 配置项在创建时校验。请明确指定模拟或实盘环境、账户类型、所需交易市场和连接参数。模拟客户端不会调用交易解锁接口。重连状态见[观察会话恢复](#观察会话恢复)。
 - **模拟证券委托请显式设置 `time_in_force=TimeInForce.DAY`**。NautilusTrader 默认的 `GTC` 在模拟账户会被本地拒绝。实盘限价委托仍可使用 `GTC`。
@@ -213,7 +220,7 @@ self.cancel_all_orders(instrument_id)
 
 不要同时设置 `FUTU_RTH` 或 `fill_outside_rth=True`。行情配置 `us_session` 不改变订单。适配器以[富途更新日志](https://openapi.futunn.com/futu-api-doc/changelog/changelog.html)列出的全时段支持版本 9.4.5408 为下限。连接到 9.4 时，首次显式指定委托时段会只读查询全局状态以核实构建号。成功结果只在该连接有效。版本过低或无法核实就不发单。底层订单查询、历史订单和推送保留 `session` 返回码，缺失时为 `None`。本功能已通过本地协议测试，未用实盘委托验收。
 
-**委托约束（当前源码）** 单笔委托到达适配器时，数量必须是证券数量或合约张数。仍按金额计量的 `quote_quantity`、只减仓 `reduce_only`、只挂单 `post_only`、指定展示量、尚未释放的本地模拟触发单，以及无法映射的触发价格来源或跨合约触发条件，都会在本地拒绝。美股时段标签可用 `FUTU_RTH:0` 或 `FUTU_RTH:1`，互相矛盾或格式错误的值会导致拒单。
+**委托约束** 单笔委托到达适配器时，数量必须是证券数量或合约张数。仍按金额计量的 `quote_quantity`、只减仓 `reduce_only`、只挂单 `post_only`、指定展示量、尚未释放的本地模拟触发单，以及无法映射的触发价格来源或跨合约触发条件，都会在本地拒绝。美股时段标签可用 `FUTU_RTH:0` 或 `FUTU_RTH:1`，互相矛盾或格式错误的值会导致拒单。
 
 执行客户端仅发送正整数股数或张数，收到的碎股持仓和成交仍保留小数。普通单限价和触发价须为正。根据[下单](https://openapi.futunn.com/futu-api-doc/trade/place-order.html)及[改单](https://openapi.futunn.com/futu-api-doc/trade/modify-order.html)的接口约束，超出下表精度的数值会在本地拒绝。末尾补零不占有效小数位。通过校验仍需满足交易所的报价档位和账户权限。
 
@@ -277,9 +284,9 @@ finally:
     client.disconnect()
 ```
 
-## 行情与连接诊断（尚未发布）
+## 行情与连接诊断
 
-本节使用当前源码，PyPI 的 `0.7.0` 尚未包含这些更新。
+本节示例使用 `1.0.0rc1`，部分选项在 `0.7.0` 中不可用。
 
 ### 只读检查
 
@@ -376,13 +383,13 @@ msgbus.subscribe(topic=FutuDataRequestFailure.TOPIC, handler=on_failure)
 
 同一连接上的客户端按接口共享滚动 30 秒的请求额度。[快照](https://openapi.futunn.com/futu-api-doc/quote/get-market-snapshot.html)、[历史 K 线首页](https://openapi.futunn.com/futu-api-doc/quote/request-history-kline.html)和[期权到期日](https://openapi.futunn.com/futu-api-doc/quote/get-option-expiration-date.html)各 60 次，[板块成分](https://openapi.futunn.com/futu-api-doc/quote/get-plate-stock.html)和[期权链](https://openapi.futunn.com/futu-api-doc/quote/get-option-chain.html)各 10 次。超出后等待可用额度。历史翻页不重复计数。其他连接、独立进程和直接调用 `PyFutuClient` 的流量不计入这些本地计数器，网关仍可能拒绝请求。
 
-### 逐笔成交与重放（尚未发布）
+### 逐笔成交与重放
 
 - 对每个订阅中的合约保留最近 512 笔有有效序号的成交标识。相同成交序号和事件时间的重复推送只发一次。相同时间的不同成交、此前未见的迟到成交仍会传递。没有有效序号时不按价格或时间猜测重复。主动查询单独去重，退订后释放该合约的记录。
 - [OpenD 推送](https://openapi.futunn.com/futu-api-doc/quote/update-ticker.html)和最近逐笔查询保留序号、类型和推送来源。逐笔与 K 线优先读取 `hp_volume`，缺少时使用 `volume`。价格和成交量按行情精度保留，订单最小价位及数量规则保持不变。
 - 优先使用网关的时间戳。仅有时间字符串时按市场当地时区解释。夏令时切换造成的歧义时间需要明确时间戳。重连不会自动补齐断线期间的全部成交。
 
-### 美股行情时段与 K 线复权（尚未发布）
+### 美股行情时段与 K 线复权
 
 在行情配置中选择[美股时段](https://openapi.futunn.com/futu-api-doc/quote/quote.html)。以下配置获取盘前、盘中、盘后的逐笔成交与不复权 K 线。
 
@@ -504,7 +511,7 @@ self.subscribe_option_chain(series, strike_range=strikes)
 `{"venues": ["HKEX"]}`、`{"markets": [1, 11]}`、`{"plates": [(1, "HK.BK1001")]}`、
 `{"option_chains": [{"instrument_id": "00700.HKEX", "begin": "2026-10-01", "end": "2026-12-31"}]}`。
 
-当前源码在同一事件循环中复用连接。行情和交易配置的主机、端口、客户端 ID、版本、密钥路径和超时均相同时共享一条连接。不同配置会分别建连。使用 [OpenD 加密通信](https://openapi.futunn.com/futu-api-doc/ftapi/protocol.html) 时，请在两个配置中都指定相同的 `rsa_key_path`。不指定密钥时沿用明文模式。
+适配器在同一事件循环中复用连接。行情和交易配置的主机、端口、客户端 ID、版本、密钥路径和超时均相同时共享一条连接。不同配置会分别建连。使用 [OpenD 加密通信](https://openapi.futunn.com/futu-api-doc/ftapi/protocol.html) 时，请在两个配置中都指定相同的 `rsa_key_path`。不指定密钥时沿用明文模式。
 
 行情和交易各自按 OpenD 送达顺序接收推送。停止一个客户端不会停止另一个。每个推送通道最多缓存 4096 帧，超过上限会断开共享连接，避免无提示地漏掉成交。启用 `reconnect` 后会重新订阅并对账。重连会丢弃旧会话的积压消息，断线期间的逐笔行情不会自动补齐。
 
@@ -573,7 +580,7 @@ msgbus.subscribe(topic=FutuOrderCommandIssue.TOPIC, handler=on_issue)
 
 取消 Python 任务不能撤销已经发出的委托。若任务在发送前取消，适配器会拒绝尚未发出的新单，或让已获接受的原单退出改撤等待状态。任务在发送后取消时，客户端只读回查，不会补发交易指令。如需撤单，请发送明确的撤单命令。
 
-### 主动查询余额（尚未发布）
+### 主动查询余额
 
 已连接的执行客户端支持 NautilusTrader 的 `QueryAccount`。通过 `query_account(command)` 提交命令，余额会作为 `AccountState` 事件送达。命令的交易者、账户及可选客户端标识必须匹配。该查询不会解锁交易。
 
@@ -589,7 +596,7 @@ msgbus.subscribe(topic=FutuOrderCommandIssue.TOPIC, handler=on_issue)
 | `available_balance` | 优先使用分币种明细，以现金余额和现金可提金额中的较小值作近似，差额列入冻结。可提金额受结算等因素影响，不能据此推断订单实际占用或购买力 |
 | `cash_only` | 回报只提供现金，沿用现金总额，无法识别已冻结部分 |
 
-### 历史对账（尚未发布）
+### 历史对账
 
 单笔或批量委托、成交和持仓报告也接受 `params={"refresh_cache": True}`。该选项只刷新当前快照，历史区间仍由历史接口提供。默认使用 OpenD 的同步缓存。原生客户端在重连及补查未确认回报时会主动刷新。并发刷新只在同一会话、市场和接口内共享请求，不复用已结束的请求。等待期间连接发生变化时丢弃原请求结果。
 
@@ -634,7 +641,7 @@ NautilusTrader 的订单和成交报告请求可携带 `start` 和 `end`。两�
 
 持仓报告的 `avg_px_open` 优先读取[持仓接口](https://openapi.futunn.com/futu-api-doc/trade/get-position-list.html)的 `average_cost_price`。该字段缺失时兼容旧字段 `cost_price`，两者均缺失时为 `None`。底层接口单独返回 `diluted_cost_price`（摊薄成本），不会将其作为开仓均价。
 
-### 按订单查询费用（尚未发布）
+### 按订单查询费用
 
 在已连接的实盘 `FutuLiveExecutionClient` 上调用 `query_order_fees`。传入 NautilusTrader 的订单标识即可，适配器负责查找 OpenD 的 `orderIDEx`。历史订单可传 `start` 和 `end`，时间范围按订单最后更新时间计算。
 
@@ -688,7 +695,7 @@ futu-opend-nt/
 
 ## 开发
 
-从 0.7.0 到 1.0 的候选迭代、兼容性矩阵和待验证项见[验收清单](docs/1.0-readiness.md)。适配器负责协议转换、数据映射与会话恢复。策略、仓位管理和风险预算由上层处理。
+从 0.7.0 到 1.0 的候选迭代、兼容性矩阵和待验证项见[验收清单](https://github.com/loadstarCN/futu-opend-nt/blob/v1.0.0rc1/docs/1.0-readiness.md)。适配器负责协议转换、数据映射与会话恢复。策略、仓位管理和风险预算由上层处理。
 
 ```bash
 # 创建并激活虚拟环境

@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.0.0rc1 (2026-12-13)
 
-### 1.0.0rc1 · Verification branch
+Install this release candidate with `python -m pip install "futu-opend-nt==1.0.0rc1"`. It includes the 0.8 market data and 0.9 execution milestones below. The [readiness checklist](docs/1.0-readiness.md) tracks the outstanding intraday streaming and reconnect checks.
 
-The candidate includes the 0.8 market data and 0.9 execution milestones below. The remaining gateway checks are tracked in the [readiness checklist](docs/1.0-readiness.md). This candidate has not been published to PyPI.
+### Candidate changes
 
 - Keep a higher-precision submission or cancellation notice from hiding a broker decision with a whole-second timestamp. Cover HK paper limits reported as absolute limits through amendment, reconnect and cancellation.
 - Require explicit `DAY` validity and `LIMIT` or `MARKET` for ordinary paper securities orders. Reject ambiguous account identifiers and stop reconnect if a confirmed simulation account changes product type.
@@ -21,9 +21,7 @@ The candidate includes the 0.8 market data and 0.9 execution milestones below. T
 - Recheck missing or contradictory cumulative quantities before applying a terminal push. A `FutuFillGap` with an unconfirmed total carries `reported_qty=None` and preserves the last confirmed delivery.
 - Check native architectures, wheel records, source contents and dependencies before upload. Install each built wheel outside the checkout and restrict publication to version tags.
 
-### 0.9.0 · Local verification build
-
-This build includes the 0.8 market data work and the 0.9 execution changes. The public release baseline is 0.7.0. See [the acceptance record](docs/1.0-readiness.md) for the tested environments and remaining gateway checks.
+### Changes since 0.7.0 from the 0.8 and 0.9 milestones
 
 - Reject order quantities and prices that would change in transit. Check simulation account products, trading sessions and the Stock Connect amendment restriction before dispatch. Retain fractional quantities on incoming reports.
 - Reject ambiguous position sides, contradictory order totals, unknown order constraints and missing execution averages during reconciliation. Keep new submissions disabled until a complete reconnect snapshot is available.
